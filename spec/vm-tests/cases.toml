@@ -5433,14 +5433,14 @@ method = "vm"
 group = "sharing-diag"
 isolation = "fresh-clone"
 cuts_network = false
-requires = ["console", "own_cstp", "tls_cert", "guarded_run"]
+requires = ["console", "own_cstp", "tls_cert", "local_net_perm", "guarded_run"]
 entry = "py:sharing_cases:case_cfg_12"
 timeout_sec = 360
 harness = "batch"
 title = "分享导入与撤销同步更新代理、暂停的出口规则和 DNS"
 actions = ["config.export", "egress.rule.set"]
 steps = [
-  "在设置中预览含完整代理链接、出口保护规则和自建 DNS 的分享文件，勾选替换 DNS",
+  "如来宾弹出本地网络授权，处理来宾弹窗后，在设置中预览含完整代理链接、出口保护规则和自建 DNS 的分享文件，勾选替换 DNS",
   "连上隔离自建隧道，预热系统 DNS 并建立两条连接，完成导入",
   "手动开启新增出口规则，核对实际拦截，再用分享界面里的撤销回滚",
 ]
@@ -5449,7 +5449,7 @@ expect = [
   "开启新增规则立即结束受保护的旧连接并拦截新连接，另一条连接持续可用",
   "撤销还原导入前的代理、出口规则和 DNS，原先受保护的网站恢复可访问",
 ]
-refs = ["DESIGN §75.3", "DESIGN §九十三", "L54"]
+refs = ["DESIGN §75.3", "DESIGN §九十三", "DESIGN §97.5", "L54"]
 
 [[case]]
 id = "RUN-17"

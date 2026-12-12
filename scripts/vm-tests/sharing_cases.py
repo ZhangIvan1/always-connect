@@ -113,9 +113,21 @@ class _ShareImportConsole:
             x, y = map(float, button)
         except (subprocess.CalledProcessError, ValueError):
             x, y = 0.767, 0.018  # Baseline position used by host.ui_test.
-        if not self.visible("分流直连和断线保护"):
-            self.click({"x": x, "y": y})
-        footer = self.wait("分流直连和断线保护", 9)
+        menu = {"x": x, "y": y}
+        footer_label = "分流直连和断线保护"
+        if not self.visible(footer_label):
+            self.click(menu)
+
+        def unobstructed_footer():
+            # An active proxy/exit fixture can trigger the guest's native
+            # permission prompt over the open panel before import starts.
+            approved = self.guest.approve_local_network_prompt()
+            footer = self.visible(footer_label)
+            if approved and footer is None:
+                self.click(menu)
+            return footer
+
+        footer = self.host.await_condition(9, f"Guest did not display {footer_label}", unobstructed_footer)
         fallback = self.offset({"x": x, "y": footer["y"]}, dx=-224, dy=86)
         row_y = fallback["y"]
         settings = next((row for row in self.rows("设置") if abs(row["y"] - row_y) < 0.012), None)
