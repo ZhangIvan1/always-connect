@@ -31,13 +31,26 @@ check() { if [ "$2" = yes ]; then echo "PASS $1"; else echo "FAIL $1"; FAILS=$((
 has() { grep -q -- "$1" "$W/$2.out" && echo yes || echo no; }
 hasnt() { grep -q -- "$1" "$W/$2.out" && echo no || echo yes; }
 
-# run <name> <port> <attempts> <mock flags...>: engine output in $W/<name>.out
+# run <name> <attempts> <mock flags...>: engine output in $W/<name>.out
 run() {
-    local name=$1 port=$2 attempts=$3; shift 3
-    python3 -I "$REPO/core/scripts/mock-anyconnect.py" "$port" "$W/cert.pem" "$W/key.pem" "$W/ca.pem" "$@" \
+    local name=$1 attempts=$2 port; shift 2
+    # The mock keeps the OS-assigned port bound from launch through the test.
+    python3 -I "$REPO/core/scripts/mock-anyconnect.py" 0 "$W/cert.pem" "$W/key.pem" "$W/ca.pem" "$@" \
         > "$W/$name.mock" 2>&1 &
     local mp=$!
-    for _ in $(seq 1 20); do nc -z 127.0.0.1 "$port" 2>/dev/null && break; sleep 0.3; done
+    for _ in $(seq 1 20); do
+        port=$(sed -n 's/^MOCK listening on 127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$W/$name.mock")
+        [ -n "$port" ] && break
+        kill -0 "$mp" 2>/dev/null || break
+        sleep 0.3
+    done
+    if [ -z "$port" ]; then
+        echo "FAIL $name: mock gateway did not start"
+        cat "$W/$name.mock"
+        kill "$mp" 2>/dev/null || true
+        wait "$mp" 2>/dev/null || true
+        return 1
+    fi
     mkdir -p "$W/$name"
     ( printf 'testpass\n' | ALWAYSCONNECT_TEST_APPROVAL_MIN=${APPROVAL_MIN:-2} ALWAYSCONNECT_TEST_PUSH_BACKOFF=1 \
         "$HELPER" run-once --server "https://127.0.0.1:$port" --user testuser --cafile "$W/ca.pem" \
@@ -45,17 +58,21 @@ run() {
         > "$W/$name.out" 2>&1 ) &
     local rp=$!
     ( sleep 60; kill $rp 2>/dev/null ) & local wp=$!
-    wait $rp 2>/dev/null; kill $wp $mp 2>/dev/null; wait $mp 2>/dev/null
+    wait $rp 2>/dev/null
+    kill $wp $mp 2>/dev/null
+    wait $mp 2>/dev/null || true
 }
 
 # The five scenarios share nothing (own port, directory and output), so
 # they run at once; the checks below read their outputs afterwards.
-run approved 4471 1 --approval-hold 6 &
-run quick 4472 1 &
-run expired 4473 2 --approval-expire 4 &
-run rejected 4474 3 --reject-password &
-APPROVAL_MIN=60 run declined 4475 3 --approval-expire 4 &
-wait
+run approved 1 --approval-hold 6 & approval_pids=("$!")
+run quick 1 & approval_pids+=("$!")
+run expired 2 --approval-expire 4 & approval_pids+=("$!")
+run rejected 3 --reject-password & approval_pids+=("$!")
+APPROVAL_MIN=60 run declined 3 --approval-expire 4 & approval_pids+=("$!")
+setup_failed=0
+for pid in "${approval_pids[@]}"; do wait "$pid" || setup_failed=1; done
+[ "$setup_failed" -eq 0 ] || exit 1
 
 check "approved: the held password shows as waiting for the phone" "$(has '^STATE awaiting-approval' approved)"
 check "approved: the answer ends the wait" "$(grep -A1 '^STATE awaiting-approval' "$W/approved.out" | grep -q 'approval answered' && echo yes || echo no)"

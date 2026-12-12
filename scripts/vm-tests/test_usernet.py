@@ -40,6 +40,7 @@ class UserNetworkTests(unittest.TestCase):
         network = usernet.UserNetwork("/w", "/w/log", "86:95:e7:17:c6:8c")
         network.process = subprocess.Popen((sys.executable, "-c",
                                             "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"))
+        self.addCleanup(network.process.wait, timeout=3)
         self.addCleanup(network.process.kill)
         time.sleep(0.3)  # let the child install its handler
         with patch.object(usernet, "STOP_GRACE", 0.2), \

@@ -129,9 +129,11 @@ class UserNetwork:
             config = self.directory / "gvproxy.json"  # YAML accepts JSON
             config.write_text(json.dumps(configuration(self.mac, self.ssh_port)))
             with self.log.open("ab") as stream:
+                # Stay in the dedicated batch process group so a forced stop
+                # can reap the network process along with its guest.
                 self.process = subprocess.Popen(
                     (str(gvproxy), "-config", str(config), "-listen-vfkit", f"unixgram://{listening}"),
-                    stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+                    stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
             end = time.monotonic() + 10
             while not listening.exists():
                 if self.process.poll() is not None:

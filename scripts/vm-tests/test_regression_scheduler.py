@@ -33,7 +33,7 @@ class RegressionSchedulerTests(unittest.TestCase):
             ],
         }
 
-    def run_worker(self, case_ids, runner, *, keep_going=False):
+    def run_worker(self, case_ids, runner, *, keep_going=False, cancelled=None, slots=2):
         checkpoints = []
         with (
             patch.object(batch, "require_batch_parent"),
@@ -45,7 +45,8 @@ class RegressionSchedulerTests(unittest.TestCase):
             patch.object(batch.regression, "checkpoint",
                          side_effect=lambda _work, _state, report: checkpoints.append(set(report["cases"]))),
         ):
-            code = batch.worker(self.host, None, 2, self.work / "worker.json", runner, unattended=True)
+            code = batch.worker(self.host, None, slots, self.work / "worker.json", runner,
+                                unattended=True, cancelled=cancelled)
         return code, checkpoints
 
     def test_longest_group_runs_beside_smoke_and_uninstall_waits(self):
@@ -60,14 +61,13 @@ class RegressionSchedulerTests(unittest.TestCase):
                 record_boot(group, 11.0)
             if group in ("smoke", "dns"):
                 # The measured longest group starts on slot 2 while smoke runs.
-                self.assertEqual(cancelled is None, group == "smoke")
+                self.assertFalse(cancelled())
                 beside_smoke.wait()
             if group == "dns":
                 self.assertFalse(cancelled())
                 two_slots.wait()
             if group == "proxy":
                 self.assertIn("smoke", group_ends)
-                self.assertIsNone(cancelled)
                 two_slots.wait()
             if group == "service-security":
                 self.assertTrue({"proxy", "dns"} <= group_ends)
@@ -87,12 +87,33 @@ class RegressionSchedulerTests(unittest.TestCase):
         self.assertIn('"proxy": 11.0', (self.work / "worker.boots.json").read_text())
 
     def test_resume_queues_only_unfinished_case_ids(self):
-        def runner(group, rows, *, record_boot):
+        def runner(group, rows, *, record_boot, cancelled):
             self.assertEqual(group, "dns")
             self.assertEqual([row["id"] for row in rows], ["DNS"])
             return {"guest_macos": None, "cases": {"DNS": {"priority": "P1", "status": "pass"}}}
 
         self.assertEqual(self.run_worker(["DNS"], runner), (0, [{"DNS"}]))
+
+    def test_interruption_keeps_checkpoint_and_never_starts_service_wave(self):
+        interrupted = Event()
+        seen = []
+        (self.work / "duration-history.json").write_text(json.dumps({"cases": {"DNS": 300, "PROXY": 20}}))
+
+        def runner(group, rows, *, record_boot, cancelled):
+            seen.append(group)
+            self.assertFalse(cancelled())
+            if group == "proxy":
+                interrupted.set()
+            return {"guest_macos": None, "cases": {rows[0]["id"]: {"priority": "P0", "status": "pass"}}}
+
+        code, checkpoints = self.run_worker(["DNS", "PROXY", "UNINSTALL"], runner,
+                                            cancelled=interrupted.is_set, slots=1)
+        self.assertEqual(code, 130)
+        self.assertEqual(seen, ["dns", "proxy"])
+        self.assertEqual(checkpoints, [{"DNS"}])
+        report = json.loads((self.work / "worker.json").read_text())
+        self.assertEqual(set(report["cases"]), {"DNS"})
+        self.assertNotIn("run_completed", report)
 
     def test_failed_p0_smoke_stops_and_discards_the_group_beside_it(self):
         started = Event()
@@ -132,7 +153,7 @@ class RegressionSchedulerTests(unittest.TestCase):
                 early_checkpointed.wait(timeout=8)
             checkpoint({"cases": {case_id: {"status": "pass"} for case_id in ids}})
             order.append(ids)
-            if cancelled is not None:
+            if ids != ["SMOKE"]:
                 early_checkpointed.set()
             return {"guest_macos": None, "cases": {case_id: {"priority": "P0", "status": "pass"} for case_id in ids}}
 

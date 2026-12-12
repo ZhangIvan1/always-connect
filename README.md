@@ -86,7 +86,7 @@
 
 Cisco 自启连接的定期手动复跑见 [启动时序用例](spec/vm-tests/README.md#cisco-启动时序复跑)。
 
-可能影响网络的测试用 `scripts/alwaysconnect run -- <命令>` 包起来。它需要支持配置回滚和恢复网络的 App，以及与其匹配的后台服务。测试前保存本机设置并登记断网兜底，测试结束后恢复设置、确认外网可用。`scripts/drop-test.sh` 已使用这个入口。
+维护者在场的宿主机实测由 `scripts/alwaysconnect run -- <命令>` 保存设置、登记断网兜底，并在测试结束后恢复设置和确认外网。`scripts/drop-test.sh` 已使用这个入口。自动化回归在来宾内执行，批次的宿主机预检与收尾只读取系统网络和专用 Tart 存储。[来宾执行指南](spec/vm-tests/README.md#无人值守回归)
 
 ## 截图
 
