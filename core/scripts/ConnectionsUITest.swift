@@ -144,13 +144,22 @@ struct ConnectionsUITest {
         check(health.summary([first]).text == "正常 · 80 ms", "single proxy retains its latency")
         let connectedOnly = ProxyCheck.decode(json: #"{"level":"ok","text":"代理握手通过，未检测网站","millis":null}"#)
         let measured = ProxyCheck.decode(json: #"{"level":"ok","text":"网站已回应","millis":120}"#)
-        check(connectedOnly.short == "可连接", "a handshake gives no website latency")
+        check(connectedOnly.short == "已连上，未测网站", "a handshake gives no website latency")
         check(measured.short == "正常 · 120 ms", "a site reply gives website latency")
         health.preview([first.id: connectedOnly, second.id: measured])
-        check(health.summary([first]).text == "可连接", "panel gives no latency for a handshake")
-        check(health.summary([first, second]).text == "1 个正常 · 1 个可连接", "panel distinguishes checks with and without a site reply")
+        check(health.summary([first]).text == "已连上，未测网站", "panel gives no latency for a handshake")
+        check(health.summary([first, second]).text == "1 个正常 · 1 个已连上，未测网站", "panel distinguishes checks with and without a site reply")
         let traffic = ProxyCheck(level: .ok, text: "最近经它的连接正常", at: Date(), fromTraffic: true)
         check(traffic.short == "正常", "successful real traffic gives status without a latency sample")
+        var withDNS = first
+        withDNS.sites = ["keyword:x", "s.example"]
+        withDNS.dns = DNSOverride(primary: "198.51.100.53", backup: nil, doh: false, fallback: nil)
+        let probeLines = withDNS.probeRules.split(separator: "\n").map(String.init)
+        check(probeLines.prefix(2) == ["keyword:x", "s.example"] && probeLines.count == 3
+              && probeLines[2].hasPrefix("proxydns:0 {") && probeLines[2].contains("198.51.100.53"),
+              "a check keeps the site and resolves it with the route's own DNS")
+        withDNS.dns = nil
+        check(withDNS.probeRules == "keyword:x\ns.example", "without its own DNS the proxy resolves the site")
         checkEgressEditing()
         checkEgressDomainException()
         checkTextTrim()

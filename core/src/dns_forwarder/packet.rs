@@ -435,7 +435,7 @@ pub(crate) fn same_id(answer: &[u8], query: &[u8]) -> bool {
 
 /// Only addresses belonging to this question's validated IN CNAME chain.
 /// Strip the query's EDNS trailer for the shared bounded decoder.
-pub(super) fn answer_addresses(answer: &[u8], query: &[u8]) -> Option<Vec<Ipv4Addr>> {
+pub(crate) fn answer_addresses(answer: &[u8], query: &[u8]) -> Option<Vec<Ipv4Addr>> {
     // The overwhelmingly common single IN A answer needs no name maps. The
     // general CNAME/section decoder remains the oracle for every other shape.
     if answer.len()>=12 && query.len()>=12 && query[2]&0xf8==0 && answer[2]&0xfa==0x80
@@ -458,7 +458,7 @@ pub(super) fn answer_addresses(answer: &[u8], query: &[u8]) -> Option<Vec<Ipv4Ad
     strict_answer_addresses(answer,query)
 }
 
-pub(super) fn address_query(name: &str) -> Option<Vec<u8>> {
+pub(crate) fn address_query(name: &str) -> Option<Vec<u8>> {
     let mut query = vec![0x51, 0x7a, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in name.trim_matches('.').split('.') {
         if label.is_empty() || label.len() > 63 { return None; }
@@ -483,7 +483,7 @@ pub(super) fn answer_ttl(answer: &[u8]) -> Option<u32> {
     Some(ttl)
 }
 
-pub(super) fn needs_fallback(query: &[u8], reply: Option<&[u8]>) -> bool {
+pub(crate) fn needs_fallback(query: &[u8], reply: Option<&[u8]>) -> bool {
     let Some(reply) = reply else { return true };
     reply[3] & 0x0f == 3 || (question(query).is_some_and(|q| q.qtype == TYPE_A)
         && answer_addresses(reply, query).is_none_or(|addresses| addresses.is_empty()))

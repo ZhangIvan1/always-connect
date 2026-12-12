@@ -42,8 +42,9 @@ pub use upstream::{exchange, gateway_system_bootstrap, loopback_dns_busy, read_f
     resolve_gateway, write_framed, GatewayPermit};
 pub(crate) use upstream::{dhcp_dns, read_framed_result, resolve_gateway_with};
 
-use packet::{a_answer, address_query, answer_addresses, answer_succeeded, answer_ttl, is_service,
-    needs_fallback, sanitize_service_answer, service_reply, PROTECTED_TTL};
+pub(crate) use packet::{address_query, answer_addresses, needs_fallback};
+use packet::{a_answer, answer_succeeded, answer_ttl, is_service, sanitize_service_answer, service_reply,
+    PROTECTED_TTL};
 use rules::trim_dots;
 use upstream::{check_bound_dns, exchange_bound, read_framed_until, tunnel_dns_query, write_framed_until,
     InterfaceBinding, PREFER_BACKUP_FOR};
