@@ -482,7 +482,7 @@ def _speed_regions(rows):
     if len(columns) == 2 and abs(columns["代理"]["y"] - columns["直连"]["y"]) < 0.01:
         # The labels anchor the download line. Crop out the arrows and the
         # upload line so Vision cannot read an arrow as a leading digit.
-        return {label: (r["x"] + (0 if label == "代理" else -0.003), r["y"] + 0.01, 0.085, 0.026)
+        return {label: (r["x"] + (0 if label == "代理" else -0.009), r["y"] + 0.01, 0.085, 0.026)
                 for label, r in columns.items()}
     return {}
 

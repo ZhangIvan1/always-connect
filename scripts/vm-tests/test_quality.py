@@ -21,6 +21,7 @@ class QualityObservations(unittest.TestCase):
         self.assertEqual(set(regions), {"代理", "直连"})
         self.assertGreater(regions["代理"][1], 0.34)
         self.assertLess(regions["代理"][1] + regions["代理"][3], 0.38)
+        self.assertAlmostEqual(regions["直连"][0], 0.721)
         self.assertEqual(_parse_rate("2.1 MB/s"), 2_100_000)
         self.assertEqual(_parse_rate("0 B/S"), 0)
         self.assertIsNone(_parse_rate("↑ 6 KB/s"))
