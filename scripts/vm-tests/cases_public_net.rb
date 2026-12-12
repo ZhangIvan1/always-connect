@@ -551,3 +551,135 @@ def case_pub_06(scratch)
     end
   end
 end
+
+# Third batch (DESIGN §109.7): connections opened before a route change, to
+# real servers over the physical interface. The in-guest origins all live on
+# lo0, and DESIGN §93.2 leaves loopback connections to the proxy relay, so
+# only a real server shows an application's own direct connection being
+# reset. Plain HTTP on port 80 of the listed names keeps the stream simple;
+# the TLS path is already covered by PUB-01 and PUB-02.
+PUBLIC_NET_STREAM_PORT = 80
+
+# Sends one keep-alive HEAD request and reads the reply headers. Any HTTP
+# status will do: the case only needs a live connection to a real server.
+def public_net_stream_request(socket, host)
+  Timeout.timeout(6) do
+    socket.write("HEAD / HTTP/1.1\r\nHost: #{host}\r\nConnection: keep-alive\r\n\r\n")
+    return false unless socket.gets.to_s.start_with?('HTTP/1.1 ')
+
+    while (line = socket.gets)
+      return true if line == "\r\n"
+    end
+    false
+  end
+rescue Timeout::Error, SystemCallError, IOError
+  false
+end
+
+def public_net_stream(host, address)
+  socket = Socket.tcp(address.to_s, PUBLIC_NET_STREAM_PORT, connect_timeout: 5)
+  return socket if public_net_stream_request(socket, host)
+
+  socket.close
+  public_net_blocked("The real server for #{host} did not answer a keep-alive request")
+rescue SystemCallError, IOError => error
+  socket&.close
+  public_net_blocked("A plain HTTP connection to #{host} failed", error_type: error.class.name)
+end
+
+# :reset when a TCP reset arrived, :eof when the peer closed, :open otherwise.
+def public_net_stream_state(socket, seconds)
+  return :open unless IO.select([socket], nil, nil, seconds)
+
+  socket.read_nonblock(1)
+  :data
+rescue IO::WaitReadable
+  :open
+rescue EOFError
+  :eof
+rescue Errno::ECONNRESET
+  :reset
+end
+
+# The product ends an affected connection with a TCP reset (DESIGN §93.2). A
+# real server that closes an idle keep-alive sends a FIN instead, which says
+# nothing about the product, so it counts as an environment block.
+def public_net_expect_reset(socket, host, message)
+  state = public_net_stream_state(socket, 4)
+  public_net_blocked("The real server for #{host} closed the idle connection first") if state == :eof
+  check(state == :reset, message)
+  state
+end
+
+def public_net_expect_kept(socket, host)
+  state = public_net_stream_state(socket, 0)
+  public_net_blocked("The real server for #{host} closed the idle control connection") if state == :eof
+  check(state == :open && public_net_stream_request(socket, host),
+        'The connection to the unmatched public site did not stay usable')
+end
+
+def public_net_direct_streams(host, other)
+  address = public_net_addresses(host).first
+  interface = public_net_route_interface(address).to_s
+  check(interface.start_with?('en'), 'The proxied site did not route through the physical interface before the change')
+  affected = public_net_stream(host, address)
+  control = public_net_stream(other, public_net_addresses(other).first)
+  [affected, control, interface]
+end
+
+def case_pub_07(scratch)
+  affected = control = nil
+  public_net_case do
+    host = PUBLIC_TEST_ENDPOINTS.fetch(:proxied)
+    other = PUBLIC_TEST_ENDPOINTS.fetch(:direct)
+    public_net_forward(scratch, host)
+    with_proxy_fixture(scratch, sites: ["full:#{host}"]) do
+      check(!proxy_running?, 'Only-proxy mode was already running before the case opened its connections')
+      affected, control, interface = public_net_direct_streams(host, other)
+      public_net_start_proxy
+      synthetic = address_after_rule_change(host, synthetic: true)
+      public_net_expect_reset(affected, host, 'The direct connection opened before the proxy started survived it')
+      public_net_expect_kept(control, other)
+      reply = public_net_https(host)
+      check(reply[:ok] && SYNTHETIC.include?(IPAddr.new(reply[:remote_ip])),
+            "The next HTTPS request did not go through the proxy (curl #{reply[:exit]}, HTTP #{reply[:http_code]})")
+      { physical_interface: interface, synthetic_ipv4: synthetic.to_s, old_tcp: 'reset',
+        control_tcp: 'kept', proxied_http_code: reply[:http_code], certificate_verified: true }
+    end
+  ensure
+    affected&.close
+    control&.close
+  end
+end
+
+def case_pub_08(scratch)
+  affected = control = nil
+  public_net_case do
+    host = PUBLIC_TEST_ENDPOINTS.fetch(:proxied)
+    other = PUBLIC_TEST_ENDPOINTS.fetch(:direct)
+    unrelated = ['full:vm-unmatched.example']
+    public_net_forward(scratch, host)
+    with_proxy_fixture(scratch, sites: unrelated) do
+      public_net_start_proxy
+      check(public_net_forwarder_in_resolver?, 'The system resolver did not list the local DNS forwarder')
+      # The forwarder answers both names with their real addresses now.
+      affected, control, interface = public_net_direct_streams(host, other)
+      proxy_config('proxy.rules', unrelated + ["full:#{host}"])
+      synthetic = address_after_rule_change(host, synthetic: true)
+      public_net_expect_reset(affected, host, 'The direct connection survived adding its site to the proxy rules')
+      public_net_expect_kept(control, other)
+      reply = public_net_https(host)
+      check(reply[:ok] && SYNTHETIC.include?(IPAddr.new(reply[:remote_ip])),
+            "The next HTTPS request did not go through the proxy (curl #{reply[:exit]}, HTTP #{reply[:http_code]})")
+
+      proxy_config('proxy.rules', unrelated)
+      real = address_after_rule_change(host, synthetic: false)
+      check(public_ipv4?(real), 'Removing the rule did not restore the real address')
+      { physical_interface: interface, synthetic_ipv4: synthetic.to_s, old_tcp: 'reset', control_tcp: 'kept',
+        proxied_http_code: reply[:http_code], certificate_verified: true, restored_public_address: true }
+    end
+  ensure
+    affected&.close
+    control&.close
+  end
+end
