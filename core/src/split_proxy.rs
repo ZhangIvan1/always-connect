@@ -246,6 +246,13 @@ impl Table {
 
     pub fn is_empty(&self) -> bool { self.groups.is_empty() }
 
+    /// The proxy rules' whole names, each once, in rule order (§93.3).
+    pub(crate) fn exact_names(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.groups.iter().flat_map(|(_, rules)| rules.exact_names())
+            .filter(|name| seen.insert(*name)).map(str::to_owned).collect()
+    }
+
     /// Which proxy takes `name` by its name rules (trimmed, lowercased).
     fn named_route(&self, name: &str, addresses: &[Ipv4Addr]) -> Option<(usize, bool)> {
         self.groups.iter().find(|(_, rules)| rules.matches_name(name)

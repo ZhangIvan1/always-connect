@@ -425,7 +425,7 @@ mac_proof = "L78"
 [[feature]]
 id = "immediate-routing"
 title = "规则和开关立即生效"
-design = ["93", "94.7", "94.11"]
+design = ["93", "93.3", "94.7", "94.11"]
 settings = "随分流、DNS、出口保护和断线保护的保存或开关自动执行"
 panel = "最近一次线路切换结果"
 panel_status = ["routingChange"]

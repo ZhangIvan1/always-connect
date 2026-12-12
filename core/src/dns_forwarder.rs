@@ -31,6 +31,7 @@ use crate::rule_dns::{exchange_endpoint, Endpoint, FallbackTarget, QueryError, R
 pub(crate) mod candidate;
 mod packet;
 mod rules;
+mod warm;
 mod upstream;
 
 pub use packet::{empty_answer, ipv4_answers, is_truncated, question, read_name, without_addresses,
@@ -178,6 +179,7 @@ pub struct Inner {
     path_inflight: [AtomicUsize; 3],
     tunnel_https: crate::rule_dns::HttpsPool,
     pool: Pool,
+    warm: Mutex<warm::Warm>,
 }
 
 struct PathSlot<'a>(&'a AtomicUsize);
@@ -755,6 +757,7 @@ impl Forwarder {
                 path_inflight: Default::default(),
                 tunnel_https,
                 pool: Pool::default(),
+                warm: Mutex::default(),
             }),
             listen,
             listening: Mutex::new(None),

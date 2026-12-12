@@ -553,20 +553,19 @@ end
 def case_imm_01(scratch)
   vm_case_proxy_fixture(scratch) do |fixture|
     explicit = vm_proxy_fixture_ip(PROXY_HOST, VM_PROXY_DIRECT_IP)
-    affected = vm_proxy_direct_stream(scratch, PROXY_HOST, explicit)
-    # A separate loopback origin serves the unmatched site's control stream.
+    # The direct origin lives on lo0, which DESIGN §93.2 leaves alone, so the
+    # reset of an old direct connection is checked against a real server in
+    # PUB-07. A separate loopback origin serves the unmatched site's control stream.
     unchanged = Socket.tcp('127.0.0.1', fixture.fetch('http'), connect_timeout: 3)
     vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
 
     vm_proxy_on
     after = address_after_rule_change(PROXY_HOST, synthetic: true)
-    check(stream_ended?(affected), 'The direct TCP connection survived enabling its proxy route')
     vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
     https_exit = vm_proxy_https(scratch, PROXY_HOST, after)
-    { cached_address: explicit, resolved_address: after.to_s, old_tcp: 'closed',
+    { cached_address: explicit, resolved_address: after.to_s, old_direct_tcp: 'PUB-07',
       same_direct_control_responses: 2, proxied_https_exit: https_exit }
   ensure
-    affected&.close
     unchanged&.close
   end
 end
@@ -588,10 +587,14 @@ def vm_reroute_step(scratch, key, value, from, unchanged, synthetic:)
   proxy_config(key, value)
   to = address_after_rule_change(PROXY_HOST, synthetic: synthetic).to_s
   check(synthetic || to == VM_PROXY_DIRECT_IP, 'Rule change did not restore the staged direct address')
-  check(stream_ended?(affected), "Established connection survived #{key} change")
+  # A proxied stream goes through the relay, which must end it. A direct
+  # stream reaches the lo0 origin, which DESIGN §93.2 leaves alone; PUB-08
+  # checks that half against a real server.
+  relayed = SYNTHETIC.include?(IPAddr.new(from))
+  check(stream_ended?(affected), "Established proxied connection survived #{key} change") if relayed
   vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
   vm_reroute_stream(scratch, to).close
-  [to, { before: from, after: to, old_tcp: 'closed', same_control_stream_responses: 2 }]
+  [to, { before: from, after: to, old_tcp: relayed ? 'closed' : 'PUB-08', same_control_stream_responses: 2 }]
 ensure
   affected&.close
 end

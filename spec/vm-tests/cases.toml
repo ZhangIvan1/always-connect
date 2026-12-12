@@ -3284,9 +3284,10 @@ steps = [
 ]
 expect = [
   "不手动清缓存就拿到合成地址",
-  "旧 TCP 被结束，对照连接持续可用",
+  "对照连接持续可用；经代理的 HTTPS 正常",
 ]
 refs = ["DESIGN §九十三", "L53"]
+notes = "直连源站在 lo0 上，DESIGN §93.2 有意不处理回环连接，所以开代理前已建立的直连是否被结束改由 PUB-07 对真实网站验证。"
 
 [[case]]
 id = "IMM-02"
@@ -3331,10 +3332,11 @@ steps = [
   "依次：新增代理规则、删除规则、加例外、改代理线路 DNS；每次前后各保持一条受影响和一条不受影响的连接",
 ]
 expect = [
-  "每次改动后系统解析立即是新结果，受影响的连接被结束",
+  "每次改动后系统解析立即是新结果，经代理的受影响连接被结束",
   "不受影响的连接持续可用",
 ]
 refs = ["L54"]
+notes = "直连源站在 lo0 上，DESIGN §93.2 有意不处理回环连接；新增规则时已建立的直连是否被结束改由 PUB-08 对真实网站验证。"
 
 [[case]]
 id = "IMM-04"
@@ -6042,3 +6044,59 @@ expect = [
 ]
 refs = ["DESIGN §109", "DESIGN §28.1", "DESIGN §72.1", "L33"]
 notes = "同一网关断开再回来，DHCP 的 DNS 消失后再出现。换到另一个网关的网络仍需真机 L22、L33。"
+
+[[case]]
+id = "PUB-07"
+feature = "immediate-routing"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "public-net"
+isolation = "shared"
+cuts_network = false
+requires = ["guarded_run", "public_net"]
+entry = "ruby:cases_public_net:case_pub_07"
+timeout_sec = 180
+harness = "batch"
+title = "开代理前已建立的真实直连被结束"
+actions = ["split.proxy.set"]
+steps = [
+  "公网预检同 PUB-01；夹具转发 example.com，规则 full:example.com，代理先不开",
+  "用真实 DNS 解析 example.com 与 example.org，经物理网卡各建一条 80 端口的 keep-alive 连接并各收一次应答",
+  "split proxy on；立即解析 example.com，读两条连接的状态，再在对照连接上发一次请求；最后访问 https://example.com/",
+]
+expect = [
+  "example.com 立即解析为合成地址",
+  "到 example.com 的旧连接 4 秒内收到 TCP 重置；服务器自己发 FIN 关掉空闲连接记为环境阻塞",
+  "到 example.org 的对照连接仍可用；下一次 HTTPS 经代理且证书校验通过",
+]
+refs = ["DESIGN §九十三", "DESIGN §109.7", "L53"]
+notes = "真实网站经物理网卡的连接。真实代理服务器与真实网关下的效果仍见真机 L53。"
+
+[[case]]
+id = "PUB-08"
+feature = "immediate-routing"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "public-net"
+isolation = "shared"
+cuts_network = false
+requires = ["guarded_run", "public_net"]
+entry = "ruby:cases_public_net:case_pub_08"
+timeout_sec = 180
+harness = "batch"
+title = "新增代理规则时已建立的真实直连被结束"
+actions = ["config.set"]
+steps = [
+  "公网预检同 PUB-01；夹具转发 example.com，规则只有 full:vm-unmatched.example，split proxy on",
+  "经本机转发器解析 example.com 与 example.org，经物理网卡各建一条 80 端口的 keep-alive 连接",
+  "proxy.rules 加入 full:example.com；读两条连接的状态并在对照连接上再发一次请求；访问 https://example.com/；再删掉该规则",
+]
+expect = [
+  "example.com 立即解析为合成地址，旧连接 4 秒内收到 TCP 重置；服务器自己发 FIN 记为环境阻塞",
+  "到 example.org 的对照连接仍可用；下一次 HTTPS 经代理且证书校验通过",
+  "删掉规则后 example.com 立即回到公网地址",
+]
+refs = ["DESIGN §九十三", "DESIGN §109.7", "L54"]
+notes = "真实网站经物理网卡的连接。真实代理服务器与真实网关下的效果仍见真机 L54。"
