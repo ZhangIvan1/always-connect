@@ -8,14 +8,14 @@ use super::process::{
 use super::{resolve_host_ipv4, shared, HostResolver, HysteriaSpec};
 use std::io::{BufRead, BufReader};
 use std::process::Child;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const PROBE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A saved check follows its exact configured slot, even while a settings
 /// update is still in flight. It never starts a temporary test client.
 pub fn probe_saved(key: &str, site: Option<&str>) -> Probe {
-    let waiting = |text: &str| Probe { level: Level::Pending, text: text.into(), millis: 0 };
+    let waiting = |text: &str| Probe { level: Level::Pending, text: text.into(), millis: None };
     let Some(key) = parse_health_key(key) else { return waiting("正在等代理配置生效"); };
     let server = {
         let st = shared().inner.lock().unwrap();
@@ -32,7 +32,7 @@ pub fn probe_saved(key: &str, site: Option<&str>) -> Probe {
     match server {
         Ok(server) => probe_socks(&server, site),
         Err(reason) if reason == "正在连接 Hysteria2 代理" => waiting(&reason),
-        Err(text) => Probe { level: Level::Fail, text, millis: 0 },
+        Err(text) => Probe { level: Level::Fail, text, millis: None },
     }
 }
 
@@ -44,12 +44,7 @@ pub fn probe_hysteria(
     site: Option<&str>,
     resolver: Option<&HostResolver>,
 ) -> Probe {
-    let started = Instant::now();
-    let done = |level: Level, text: String| Probe {
-        level,
-        text,
-        millis: started.elapsed().as_millis() as u64,
-    };
+    let failed = |text: String| Probe { level: Level::Fail, text, millis: None };
 
     if let Some(existing) = shared().running_socks_for(spec) {
         return probe_socks(&existing, site);
@@ -57,27 +52,27 @@ pub fn probe_hysteria(
 
     let bin = match resolve_verified_binary() {
         Ok(b) => b,
-        Err(msg) => return done(Level::Fail, msg.to_string()),
+        Err(msg) => return failed(msg.to_string()),
     };
     let active_resolver = resolver.cloned().or_else(|| shared().active_resolver());
     let Some(resolved_ip) = resolve_host_ipv4(&spec.host, active_resolver.as_ref()) else {
-        return done(Level::Fail, "服务器地址无法解析".into());
+        return failed("服务器地址无法解析".into());
     };
     let Ok(port) = free_loopback_port() else {
-        return done(Level::Fail, "无法分配本机端口".into());
+        return failed("无法分配本机端口".into());
     };
     let (Ok(user), Ok(pass)) = (random_hex(12), random_hex(16)) else {
-        return done(Level::Fail, "无法生成临时凭据".into());
+        return failed("无法生成临时凭据".into());
     };
     let cfg_json = spec.client_config_json(resolved_ip, port, &user, &pass);
     let as_nobody = nobody_ids();
     let cfg_dir = match PrivateConfigDir::create(&cfg_json, as_nobody) {
         Ok(d) => d,
-        Err(_) => return done(Level::Fail, "无法准备 Hysteria2 临时配置".into()),
+        Err(_) => return failed("无法准备 Hysteria2 临时配置".into()),
     };
     let mut child = match spawn_hysteria(&bin, &cfg_dir.config_file, as_nobody) {
         Ok(c) => c,
-        Err(_) => return done(Level::Fail, "Hysteria2 客户端启动失败".into()),
+        Err(_) => return failed("Hysteria2 客户端启动失败".into()),
     };
     struct ChildGuard(Option<Child>);
     impl Drop for ChildGuard {
@@ -127,7 +122,7 @@ pub fn probe_hysteria(
             // happens once: comparable with the other proxies (§70.7).
             probe_socks(&local, site)
         }
-        Ok(Err(reason)) => done(Level::Fail, reason.to_string()),
-        Err(_) => done(Level::Fail, "UDP 出不去".into()),
+        Ok(Err(reason)) => failed(reason.to_string()),
+        Err(_) => failed("UDP 出不去".into()),
     }
 }

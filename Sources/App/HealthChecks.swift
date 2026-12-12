@@ -22,8 +22,13 @@ struct ProxyCheck: Equatable, Codable {
     /// failed (user 2026-11-25: "代理连不上就说连不上"). The reason is
     /// `text`, shown on hover and in the editor.
     var short: String {
+        if level == .ok, let millis { return "正常 · \(millis) ms" }
+        return statusLabel
+    }
+
+    var statusLabel: String {
         switch level {
-        case .ok: return millis.map { "正常 · \($0) ms" } ?? "正常"
+        case .ok: return millis != nil || fromTraffic ? "正常" : "可连接"
         case .pending: return text
         case .warn: return "部分网站打不开"
         case .fail: return "连不上"
@@ -31,7 +36,7 @@ struct ProxyCheck: Equatable, Codable {
     }
 
     static func decode(json: String) -> ProxyCheck {
-        struct Out: Decodable { var level: String; var text: String; var millis: Int }
+        struct Out: Decodable { var level: String; var text: String; var millis: Int? }
         guard let out = try? JSONDecoder().decode(Out.self, from: Data(json.utf8)) else {
             return ProxyCheck(level: .fail, text: "检测没有结果", at: Date())
         }
@@ -184,23 +189,26 @@ final class ProxyHealth: ObservableObject {
     func summary(_ routes: [ProxyRoute]) -> (text: String, level: ProxyCheck.Level?) {
         guard !routes.isEmpty else { return ("未启用", nil) }
         let results = routes.map { checks[$0.id] }
+        let allOK = results.allSatisfy { $0?.level == .ok }
         if results.count > 1 {
-            let levels: [(ProxyCheck.Level?, String)] = [(.ok, "正常"), (.fail, "连不上"),
-                (.warn, "部分网站打不开"), (.pending, "等待连接"), (nil, "检测中")]
-            let groups = levels.compactMap { level, label -> String? in
-                let count = results.filter { $0?.level == level }.count
+            let labels = results.map { check in
+                check?.level == .pending ? "等待连接" : check?.statusLabel ?? "检测中"
+            }
+            let groups = ["正常", "可连接", "连不上", "部分网站打不开", "等待连接", "检测中"].compactMap { label -> String? in
+                let count = labels.filter { $0 == label }.count
                 return count > 0 ? "\(count) 个\(label)" : nil
             }
             if groups.count > 1 {
-                return (groups.joined(separator: " · "), results.contains { $0?.level == .fail || $0?.level == .warn } ? .warn : .pending)
+                let hasIssue = results.contains { $0?.level == .fail || $0?.level == .warn }
+                return (groups.joined(separator: " · "), allOK ? .ok : hasIssue ? .warn : .pending)
             }
         }
         if results.contains(where: { $0?.level == .fail }) { return ("连不上", .fail) }
         if results.contains(where: { $0?.level == .warn }) { return ("部分网站打不开", .warn) }
         if let waiting = results.compactMap({ $0 }).first(where: { $0.level == .pending }) { return (waiting.short, .pending) }
-        if results.allSatisfy({ $0?.level == .ok }) {
+        if allOK {
             let fastest = results.compactMap { $0?.millis }.min()
-            return ("正常" + (fastest.map { " · \($0) ms" } ?? ""), .ok)
+            return (fastest.map { "正常 · \($0) ms" } ?? results[0]?.statusLabel ?? "正常", .ok)
         }
         return ("检测中…", nil)
     }
