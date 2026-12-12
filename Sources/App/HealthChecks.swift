@@ -28,12 +28,16 @@ struct ProxyCheck: Equatable, Codable {
 
     var statusLabel: String {
         switch level {
-        case .ok: return millis != nil || fromTraffic ? "正常" : "可连接"
+        case .ok: return millis != nil || fromTraffic ? "正常" : Self.reachedOnly
         case .pending: return text
         case .warn: return "部分网站打不开"
         case .fail: return "连不上"
         }
     }
+
+    /// Only the proxy answered: its rules have no plain name to open, so
+    /// there is no website time to show (§69.22).
+    static let reachedOnly = "已连上，未测网站"
 
     static func decode(json: String) -> ProxyCheck {
         struct Out: Decodable { var level: String; var text: String; var millis: Int? }
@@ -46,7 +50,7 @@ struct ProxyCheck: Equatable, Codable {
     /// Blocks up to ~20 s: never on the main thread. For SOCKS5/HTTP only.
     static func run(_ route: ProxyRoute, password: String?, obfsPassword: String? = nil) -> ProxyCheck {
         let line = route.serverLine(password: password, obfsPassword: obfsPassword)
-        let rules = route.dns == nil ? route.sites.joined(separator: "\n") : ""
+        let rules = route.probeRules
         guard let raw = ac_proxy_probe(line, rules) else {
             return ProxyCheck(level: .fail, text: "代理地址无效", at: Date())
         }
@@ -60,7 +64,7 @@ struct ProxyCheck: Equatable, Codable {
                          completion: @escaping (ProxyCheck) -> Void) {
         if route.kind == .hysteria2 {
             let line = route.serverLine(password: password, obfsPassword: obfsPassword)
-            let rules = route.dns == nil ? route.sites.joined(separator: "\n") : ""
+            let rules = route.probeRules
             HelperClient.shared.probeHysteriaProxy(serverLine: line, rules: rules, completion: completion)
             return
         }
@@ -68,6 +72,17 @@ struct ProxyCheck: Equatable, Codable {
             let result = run(route, password: password, obfsPassword: obfsPassword)
             DispatchQueue.main.async { completion(result) }
         }
+    }
+}
+
+extension ProxyRoute {
+    /// What a check is given: the rules (their first plain name is the
+    /// site) and the route's own DNS in the service's "proxydns:" form, so
+    /// the check resolves the site the way traffic does (§八十三, §69.22).
+    var probeRules: String {
+        var lines = sites
+        if let dns = dns?.wire { lines.append("proxydns:0 " + dns) }
+        return lines.joined(separator: "\n")
     }
 }
 
@@ -158,7 +173,7 @@ final class ProxyHealth: ObservableObject {
                 // The service already has the saved credentials. Asking by
                 // revision also distinguishes two routes to the same server.
                 HelperClient.shared.probeHysteriaProxy(serverLine: "saved-hysteria2 " + key,
-                    rules: route.dns == nil ? route.sites.joined(separator: "\n") : "", completion: finish)
+                    rules: route.probeRules, completion: finish)
             } else {
                 ProxyCheck.runAsync(route, password: ProxyPasswords.password(for: route), completion: finish)
             }
@@ -194,7 +209,7 @@ final class ProxyHealth: ObservableObject {
             let labels = results.map { check in
                 check?.level == .pending ? "等待连接" : check?.statusLabel ?? "检测中"
             }
-            let groups = ["正常", "可连接", "连不上", "部分网站打不开", "等待连接", "检测中"].compactMap { label -> String? in
+            let groups = ["正常", ProxyCheck.reachedOnly, "连不上", "部分网站打不开", "等待连接", "检测中"].compactMap { label -> String? in
                 let count = labels.filter { $0 == label }.count
                 return count > 0 ? "\(count) 个\(label)" : nil
             }

@@ -171,6 +171,8 @@ struct Behaviour {
     unspecified_relay: bool,
     /// HTTP: leave the tunnel silent until the origin speaks.
     no_early_bytes: bool,
+    /// SOCKS5: where a CONNECT to "<host>:<port>" goes (default: the origin).
+    targets: Option<Arc<dyn Fn(&str) -> SocketAddr + Send + Sync>>,
 }
 
 struct TestProxy { port: u16, asked: mpsc::Receiver<String> }
@@ -262,10 +264,11 @@ fn socks_proxy(origin: SocketAddr, behaviour: Behaviour) -> TestProxy {
                 let _ = s.read_to_end(&mut rest);
                 return;
             }
+            let to = behaviour.targets.as_ref().map_or(origin, |route| route(&address));
             tx.send(address).unwrap();
             if behaviour.refuse { s.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap(); return; }
             s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
-            splice_test(s, TcpStream::connect(origin).unwrap());
+            splice_test(s, TcpStream::connect(to).unwrap());
         });
     });
     TestProxy { port, asked }
@@ -794,7 +797,7 @@ fn a_check_tells_reach_password_and_site_apart() {
     let unused = TcpListener::bind("127.0.0.1:0").unwrap();
     let down = unused.local_addr().unwrap().port();
     drop(unused);
-    let check = |line: String, site: Option<&str>| probe(&Server::parse(&line).unwrap(), site);
+    let check = |line: String, site: Option<&str>| probe(&Server::parse(&line).unwrap(), site, None);
     for (line, site, level, expect) in [
         (format!("socks5 127.0.0.1 {} alice pw", socks.port), Some("s.example"), Level::Ok, "经代理打开 s.example 正常"),
         (format!("socks5 127.0.0.1 {} alice pw", socks.port), None, Level::Ok, "用户名密码正确"),
@@ -826,7 +829,7 @@ fn a_check_waits_for_the_site_to_answer_a_tls_hello() {
     let closing_address = closing.local_addr().unwrap();
     std::thread::spawn(move || for stream in closing.incoming() { drop(stream); });
     let socks = socks_proxy(closing_address, Behaviour::default());
-    let result = probe(&Server::parse(&format!("socks5 127.0.0.1 {}", socks.port)).unwrap(), Some("s.example"));
+    let result = probe(&Server::parse(&format!("socks5 127.0.0.1 {}", socks.port)).unwrap(), Some("s.example"), None);
     assert_eq!(result.level, Level::Warn, "{}", result.text);
     assert!(result.text.contains("网站没有回应"), "{}", result.text);
     assert_eq!(result.millis, None);
@@ -842,7 +845,7 @@ fn a_check_waits_for_the_site_to_answer_a_tls_hello() {
         std::thread::sleep(reply_delay);
         stream.write_all(&[0x16]).unwrap();
     });
-    let result = probe(&Server::parse(&format!("socks5 127.0.0.1 {}", socks.port)).unwrap(), Some("s.example"));
+    let result = probe(&Server::parse(&format!("socks5 127.0.0.1 {}", socks.port)).unwrap(), Some("s.example"), None);
     mock.join().unwrap();
     assert_eq!(result.level, Level::Ok, "{}", result.text);
     assert!(result.millis.unwrap() >= reply_delay.as_millis() as u64, "{result:?}");
@@ -854,6 +857,95 @@ fn a_check_waits_for_the_site_to_answer_a_tls_hello() {
     assert_eq!(hello[5], 0x01, "client hello");
     assert_eq!(u32::from_be_bytes([0, hello[6], hello[7], hello[8]]) as usize, hello.len() - 9);
     assert!(hello.windows(9).any(|w| w == b"s.example"));
+}
+
+/// A DNS server over TCP: "missing.example" does not exist, every other
+/// name is 203.0.113.7.
+fn tcp_dns_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || for stream in listener.incoming() {
+        let Ok(mut s) = stream else { continue };
+        std::thread::spawn(move || {
+            let mut length = [0u8; 2];
+            if s.read_exact(&mut length).is_err() { return; }
+            let mut query = vec![0u8; u16::from_be_bytes(length) as usize];
+            s.read_exact(&mut query).unwrap();
+            let missing = query.windows(7).any(|w| w == b"missing");
+            let mut reply = query[..2].to_vec();
+            reply.extend_from_slice(if missing { &[0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0] } else { &[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0] });
+            reply.extend_from_slice(&query[12..]);
+            if !missing { reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 7]); }
+            let mut framed = (reply.len() as u16).to_be_bytes().to_vec();
+            framed.extend_from_slice(&reply);
+            s.write_all(&framed).unwrap();
+        });
+    });
+    address
+}
+
+/// A site that answers a TLS hello with one handshake byte.
+fn tls_site() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || for stream in listener.incoming() {
+        let Ok(mut s) = stream else { continue };
+        let mut first = [0u8; 1];
+        if s.read_exact(&mut first).is_ok() && first[0] == 0x16 { let _ = s.write_all(&[0x16]); }
+    });
+    address
+}
+
+#[test]
+fn a_check_with_custom_dns_asks_that_dns_through_the_proxy_then_the_address() {
+    // §69.22 / §八十三 (user 2026-12-12: "这个分流代理延迟1毫秒 明显不合理啊"):
+    // with the route's own DNS the check opens the site the way traffic
+    // does, and only then reports a time.
+    let (dns, site) = (tcp_dns_server(), tls_site());
+    let socks = socks_proxy(site, Behaviour {
+        targets: Some(Arc::new(move |asked: &str| if asked.ends_with(":53") { dns } else { site })),
+        ..Default::default()
+    });
+    let server = Server::parse(&format!("socks5 127.0.0.1 {}", socks.port)).unwrap();
+    let config = |json: &str| serde_json::from_str::<crate::rule_dns::Config>(json).unwrap();
+    let asked = || -> Vec<String> { socks.asked.try_iter().collect() };
+
+    let plain = config(r#"{"primary":"198.51.100.53","doh":false}"#);
+    let result = probe(&server, Some("s.example"), Some(&plain));
+    assert_eq!(result.level, Level::Ok, "{}", result.text);
+    assert!(result.millis.is_some(), "{result:?}");
+    assert!(result.text.contains("经代理打开 s.example 正常") && result.text.contains("自定义 DNS 查询"), "{}", result.text);
+    assert_eq!(asked(), ["198.51.100.53:53", "203.0.113.7:443"], "the answered address, never the name");
+
+    // No such name: the proxy works, the DNS says so; no site request.
+    let result = probe(&server, Some("missing.example"), Some(&plain));
+    assert_eq!((result.level, result.millis), (Level::Warn, None), "{}", result.text);
+    assert!(result.text.contains("自定义 DNS 查不到 missing.example：域名不存在"), "{}", result.text);
+    assert!(!asked().iter().any(|a| a.ends_with(":443")));
+
+    // The fallback to the proxy's own resolution sends the name, as traffic does.
+    let fallback = config(r#"{"primary":"198.51.100.53","doh":false,"fallback":{"target":"routeDefault"}}"#);
+    let result = probe(&server, Some("missing.example"), Some(&fallback));
+    assert_eq!(result.level, Level::Ok, "{}", result.text);
+    assert_eq!(asked(), ["198.51.100.53:53", "missing.example:443"]);
+
+    // A proxy that is down is "unreachable", not a DNS problem.
+    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+    let down = Server::parse(&format!("socks5 127.0.0.1 {}", unused.local_addr().unwrap().port())).unwrap();
+    drop(unused);
+    let result = probe(&down, Some("s.example"), Some(&plain));
+    assert_eq!(result.level, Level::Fail, "{}", result.text);
+}
+
+#[test]
+fn the_app_passes_the_route_dns_with_the_rules() {
+    let rules = ["keyword:x", "s.example", r#"proxydns:0 {"primary":"198.51.100.53","doh":false}"#];
+    let (site, dns) = site_and_dns(&rules);
+    assert_eq!(site.as_deref(), Some("s.example"));
+    assert_eq!(dns.unwrap().primary, "198.51.100.53");
+    assert_eq!(site_and_dns(&["s.example"]), (Some("s.example".into()), None));
+    // A DNS line that does not parse never turns into proxy-side resolution.
+    assert_eq!(site_and_dns(&["s.example", "proxydns:0 {broken"]), (None, None));
 }
 
 /// Run by hand (network): a real HTTPS server answers the hello.
@@ -1014,20 +1106,20 @@ fn interop_with_a_reference_hysteria2_server() {
     };
 
     // 1. Pre-save probe succeeds with valid config
-    let ok_probe = hysteria::probe_hysteria(&spec, None, None);
+    let ok_probe = hysteria::probe_hysteria(&spec, None, None, None);
     assert_eq!(ok_probe.level, Level::Ok, "probe ok failed: {ok_probe:?}");
 
     // 2. Wrong password fails with "密码不对"
     let mut bad_auth = spec.clone();
     bad_auth.auth = "wrong-password-123".into();
-    let auth_probe = hysteria::probe_hysteria(&bad_auth, None, None);
+    let auth_probe = hysteria::probe_hysteria(&bad_auth, None, None, None);
     assert_eq!(auth_probe.level, Level::Fail, "wrong auth should fail: {auth_probe:?}");
     assert_eq!(auth_probe.text, "密码不对", "unexpected auth reason: {auth_probe:?}");
 
     // 3. Wrong certificate pin fails with "证书对不上"
     let mut bad_pin = spec.clone();
     bad_pin.pin_sha256 = Some("0".repeat(64));
-    let pin_probe = hysteria::probe_hysteria(&bad_pin, None, None);
+    let pin_probe = hysteria::probe_hysteria(&bad_pin, None, None, None);
     assert_eq!(pin_probe.level, Level::Fail, "wrong pin should fail: {pin_probe:?}");
     assert_eq!(pin_probe.text, "证书对不上", "unexpected pin reason: {pin_probe:?}");
 
@@ -1037,7 +1129,7 @@ fn interop_with_a_reference_hysteria2_server() {
     drop(dead_udp);
     let mut dead_spec = spec.clone();
     dead_spec.ports = dead_port.to_string();
-    let dead_probe = hysteria::probe_hysteria(&dead_spec, None, None);
+    let dead_probe = hysteria::probe_hysteria(&dead_spec, None, None, None);
     assert_eq!(dead_probe.level, Level::Fail, "dead server should fail: {dead_probe:?}");
     assert!(
         dead_probe.text == "UDP 出不去" || dead_probe.text == "服务器没回应",
@@ -1063,7 +1155,7 @@ fn interop_with_a_reference_hysteria2_server() {
     specs.insert(0, spec.clone());
     let manager = hysteria::shared();
     manager.sync_on_path(specs.clone(), routing.clone(), None, None);
-    let waiting = hysteria::probe_saved(saved, None);
+    let waiting = hysteria::probe_saved(saved, None, None);
     assert_eq!(waiting.text, "正在等本地网络就绪");
     assert!(manager.running_socks_for(&spec).is_none());
     let path = Some(("wifi", "router-a"));
@@ -1079,8 +1171,8 @@ fn interop_with_a_reference_hysteria2_server() {
         std::thread::sleep(Duration::from_millis(50));
     };
 
-    assert_eq!(hysteria::probe_saved(saved, None).level, Level::Ok);
-    assert_eq!(hysteria::probe_saved("00000000-0000-0000-0000-000000000002", None).level, Level::Pending);
+    assert_eq!(hysteria::probe_saved(saved, None, None).level, Level::Ok);
+    assert_eq!(hysteria::probe_saved("00000000-0000-0000-0000-000000000002", None, None).level, Level::Pending);
     // TCP through managed Hysteria2 client's SOCKS5
     let (mut tcp_stream, _) = open_through(&local_socks, &Target::Ip(Ipv4Addr::LOCALHOST), tcp_origin.address.port())
         .expect("TCP via managed hysteria2");

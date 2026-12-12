@@ -21,9 +21,9 @@ pub extern "C" fn ac_egress_config_valid(json: *const c_char) -> bool {
 pub extern "C" fn ac_proxy_probe(server: *const c_char, rules: *const c_char) -> *mut c_char {
     let Some(line) = c_str(server) else { return std::ptr::null_mut() };
     let rules: Vec<String> = c_str(rules).unwrap_or_default().lines().map(str::to_owned).collect();
-    let site = crate::split_proxy::site_from_rules(&rules);
+    let (site, dns) = crate::split_proxy::site_and_dns(&rules);
     let result = match crate::split_proxy::Server::parse(&line) {
-        Some(server) => crate::split_proxy::probe(&server, site.as_deref()),
+        Some(server) => crate::split_proxy::probe(&server, site.as_deref(), dns.as_ref()),
         None => crate::split_proxy::Probe { level: crate::split_proxy::Level::Fail, text: "代理地址无效".into(), millis: None },
     };
     let json = serde_json::json!({"level": result.level.word(), "text": result.text, "millis": result.millis, "site": site});
@@ -350,11 +350,11 @@ pub extern "C" fn ac_hysteria_clean_runtime() {
 pub extern "C" fn ac_hysteria_probe(server: *const c_char, rules: *const c_char) -> *mut c_char {
     let Some(line) = c_str(server) else { return std::ptr::null_mut() };
     let rules: Vec<String> = c_str(rules).unwrap_or_default().lines().map(str::to_owned).collect();
-    let site = crate::split_proxy::site_from_rules(&rules);
+    let (site, dns) = crate::split_proxy::site_and_dns(&rules);
     let result = if let Some(key) = line.strip_prefix("saved-hysteria2 ") {
-        crate::split_proxy::hysteria::probe_saved(key, site.as_deref())
+        crate::split_proxy::hysteria::probe_saved(key, site.as_deref(), dns.as_ref())
     } else if let Some(spec) = crate::split_proxy::HysteriaSpec::parse_rule_line(&line) {
-        crate::split_proxy::hysteria::probe_hysteria(&spec, site.as_deref(), None)
+        crate::split_proxy::hysteria::probe_hysteria(&spec, site.as_deref(), dns.as_ref(), None)
     } else {
         crate::split_proxy::Probe {
             level: crate::split_proxy::Level::Fail,

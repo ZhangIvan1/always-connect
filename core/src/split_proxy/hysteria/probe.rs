@@ -9,12 +9,13 @@ use super::{resolve_host_ipv4, shared, HostResolver, HysteriaSpec};
 use std::io::{BufRead, BufReader};
 use std::process::Child;
 use std::time::Duration;
+use crate::rule_dns::Config as DnsConfig;
 
 const PROBE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A saved check follows its exact configured slot, even while a settings
 /// update is still in flight. It never starts a temporary test client.
-pub fn probe_saved(key: &str, site: Option<&str>) -> Probe {
+pub fn probe_saved(key: &str, site: Option<&str>, dns: Option<&DnsConfig>) -> Probe {
     let waiting = |text: &str| Probe { level: Level::Pending, text: text.into(), millis: None };
     let Some(key) = parse_health_key(key) else { return waiting("正在等代理配置生效"); };
     let server = {
@@ -30,7 +31,7 @@ pub fn probe_saved(key: &str, site: Option<&str>) -> Probe {
         routing.resolve_server(index)
     };
     match server {
-        Ok(server) => probe_socks(&server, site),
+        Ok(server) => probe_socks(&server, site, dns),
         Err(reason) if reason == "正在连接 Hysteria2 代理" => waiting(&reason),
         Err(text) => Probe { level: Level::Fail, text, millis: None },
     }
@@ -42,12 +43,13 @@ pub fn probe_saved(key: &str, site: Option<&str>) -> Probe {
 pub fn probe_hysteria(
     spec: &HysteriaSpec,
     site: Option<&str>,
+    dns: Option<&DnsConfig>,
     resolver: Option<&HostResolver>,
 ) -> Probe {
     let failed = |text: String| Probe { level: Level::Fail, text, millis: None };
 
     if let Some(existing) = shared().running_socks_for(spec) {
-        return probe_socks(&existing, site);
+        return probe_socks(&existing, site, dns);
     }
 
     let bin = match resolve_verified_binary() {
@@ -120,7 +122,7 @@ pub fn probe_hysteria(
             // The time of opening the site through the running client (what
             // every connection takes), not the client's own start, which
             // happens once: comparable with the other proxies (§70.7).
-            probe_socks(&local, site)
+            probe_socks(&local, site, dns)
         }
         Ok(Err(reason)) => failed(reason.to_string()),
         Err(_) => failed("UDP 出不去".into()),

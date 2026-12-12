@@ -43,7 +43,7 @@ mod relay;
 mod tun_packet;
 pub(crate) mod tunnel;
 pub use hysteria::HysteriaSpec;
-pub use probe::{probe, site_from_rules, Level, Probe};
+pub use probe::{probe, site_and_dns, site_from_rules, Level, Probe};
 pub use redirect::RedirectSession;
 pub use protocol::{http_connect, open_through, socks5_connect, udp_associate, udp_unwrap, udp_wrap};
 pub use relay::{Listener, Proto};
