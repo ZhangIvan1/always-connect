@@ -17,6 +17,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
@@ -2697,8 +2698,16 @@ def main():
     if args.action == "_batch-worker":
         if args.report is None or args.report.parent != WORK:
             parser.error("A private worker report inside the VM test directory is required")
+        interrupted = False
+
+        def interrupt(_signum, _frame):
+            nonlocal interrupted
+            interrupted = True
+
+        for signum in batch.INTERRUPT_SIGNALS:
+            signal.signal(signum, interrupt)
         return batch.worker(host, args.groups, args.slots, args.report, run_group, case_id=args.case,
-                            unattended=args.regression_worker)
+                            unattended=args.regression_worker, cancelled=lambda: interrupted)
     if args.action == "_legacy-worker":
         dispatch_legacy(args.legacy)
         return 0

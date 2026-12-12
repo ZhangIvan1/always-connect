@@ -200,7 +200,7 @@ python3 scripts/vm-tests/host.py regress resume --slots 2 --background
 python3 scripts/vm-tests/host.py regress rerun-failed --slots 2 --background
 ```
 
-从干净的提交启动。脚本检查或自动准备签名候选，执行登记的宿主机模拟，然后一次登记宿主机断网兜底。冒烟先跑，P0 冒烟失败就收尾。其他组失败会写入报告，独立组继续运行。卸载组最后跑。可用 `--continue-on-smoke-fail` 继续诊断，用 `--skip-mock` 只跑来宾，或用 `--groups`、`--features` 定向筛选。
+从干净的提交启动。脚本检查或自动准备签名候选，执行登记的宿主机模拟，再读取系统网络与 Tart 基线。冒烟先跑，P0 冒烟失败就收尾。其他组失败会写入报告，独立组继续运行。卸载组最后跑。可用 `--continue-on-smoke-fail` 继续诊断，用 `--skip-mock` 只跑来宾，或用 `--groups`、`--features` 定向筛选。
 
 `--changed-from` 读取与指定 Git 引用的共同祖先到 `HEAD` 的改动。预览也计入本地修改和未跟踪文件，正式运行仍须先提交。命中功能路径时先跑冒烟，再跑受影响的组。核心连接编排改动走全量。共享测试脚本、用例登记表、未匹配代码和无法读取的 Git 差异回退到 P0。纯文档或空差异无需执行来宾回归。可用 `--tier p0` 或 `--tier smoke` 进一步限制范围。`--changed-from` 与 `--groups`、`--features`、`--case` 只能选一个。
 
@@ -322,7 +322,7 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
 - **克隆从哪来（DESIGN §108.7）。** `batch` 先烘焙一台签名候选镜像（两个槽位时在槽位 2 与冒烟同时烘焙），冒烟之后的组从它克隆；冒烟组和 `fresh-base` 用例照旧从基线克隆并完整安装，因为它们验的就是安装。烘焙失败时回落到逐台安装，报告的 `candidate_image` 写明原因，批次不因此失败。镜像在批次收尾删除。
 - **生命周期。** 有用例才启动来宾。每组结束或失败后停止来宾并删除该克隆及其磁盘，中断后的外层收尾核对并删除已停机的测试克隆。只有脚本被强制终止、无机会收尾时才交给下一批预检回收。也可在闲置时运行 `python3 scripts/vm-tests/host.py cleanup`，基线与验收证据保留。
 - **同时最多 2 台来宾。** Apple 的虚拟化框架限制同一台 Mac 最多同时运行 2 台 macOS 虚拟机。`host-mock` 组在宿主机上跑，不起虚拟机，可以与来宾同时进行。`real-mac` 组不由 Codex 执行。
-- **来宾只用用户态网络（HOST-02、DESIGN §108）。** 每台来宾由自己的 gvproxy 经 `tart run --net-fd` 提供网卡，宿主机不建网桥、不开 IP 转发、不改防火墙。批次不调用宿主机 App 的 `run`，前后只读对照宿主机网络（HOST-03），有变化即以退出码 6 停止。
+- **来宾只用用户态网络（HOST-02、DESIGN §108）。** 每台来宾由自己的 gvproxy 经 `tart run --net-fd` 提供网卡，宿主机不建网桥、不开 IP 转发、不改防火墙。批次前后只读对照系统网络和 Tart（HOST-03），有网络变化即以退出码 6 停止。HOST-04 依赖宿主机 App 状态，始终记为未执行并说明原因。
 - **波次：**
   1. 先做 HOST-01，同时按 `--group host-mock` 跑无提权的命令。Dante 和真实 pf 的检查回读 CI；`split-test.sh` 随真实自建隧道的实测执行。
   2. `smoke` 组在槽位 1 跑；同时槽位 2 先跑预计最长的一组，它的结果先扣住，冒烟通过才记入，冒烟没过就停在下一条用例或克隆前并记为未执行（DESIGN §108.6）。
@@ -352,7 +352,7 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
   "sha": "<完整提交号>",
   "guest_macos": "<来宾版本>",
   "started_at": "<UTC 时间>",
-  "host_baseline": {"forwarding": "0", "matches_bundle": true},
+  "host_baseline": {"forwarding": "0", "check_interface": "1", "vm_interfaces": []},
   "cases": {
     "HY-02": {
       "group": "hysteria",
@@ -371,7 +371,7 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
 放行口径：
 
 - 来宾 P0 必须全部 `pass`，`flaky` 留待复测。真机 P0 以维护者记录的真机验收证据核对；
-- `host-batch` 组必须全部 `pass`；
+- `host-batch` 按入口核对适用的项目，`HOST-04` 记为未执行；
 - P1 失败要登记问题；
 - P2 只记录。
 

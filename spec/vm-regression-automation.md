@@ -189,6 +189,8 @@ flowchart TD
 
 ### 3.7 虚拟机生命周期、磁盘回收与宿主机安全
 
+预检、正常收尾和中断收尾均从系统与专用 Tart 存储取证。宿主机 App 的状态和设置不参与批次，依赖它的 HOST-04 记为未执行。来宾出网条件由用例自身预检。已落地契约见 DESIGN §108.8。
+
 1. **命名与三层回收**：
    - 所有临时对象严格限定在专用 Tart 存储（`TART_HOME=.local-build/virtualization/store`）并带固定前缀：
      - `alwaysconnect-cand-<sha8>-<nonce>`（临时候选预烘培镜像）

@@ -239,19 +239,14 @@ entry = "py:batch:launch"
 timeout_sec = 120
 harness = "batch"
 title = "批次前置：记录宿主机基线"
-actions = ["status"]
 steps = [
-  "scripts/alwaysconnect --json status，记录 helper.matches_bundle 与 connection.state",
-  "sysctl -n net.inet.ip.forwarding net.inet.ip.check_interface；ifconfig -l；pgrep -x InternetSharing bootpd gvproxy；df -g .",
+  "sysctl -n net.inet.ip.forwarding net.inet.ip.check_interface；ifconfig -l；分别核对 InternetSharing、bootpd 和 gvproxy；读取专用存储所在卷的可用空间",
   "TART_HOME=.local-build/virtualization/store tart list；pgrep -fl 'tart run'",
-  "curl -sS -o /dev/null -w '%{http_code}' https://www.apple.com/",
-  "codesign -dvvv /Applications/AlwaysConnect.app 2>&1 | grep CDHash",
 ]
 expect = [
-  "helper.matches_bundle 为 true；否则停止整批",
   "没有虚拟机网卡（bridge100 及以上、vmenet、feth），没有运行中的 tart run 或残留的 gvproxy",
-  "除基线外没有 alwaysconnect-test-* 克隆；有就先删，并在报告里记下",
-  "可用磁盘不少于 60 GiB，HTTPS 返回 2xx 或 3xx",
+  "专用基线存在；已停机的测试克隆与候选镜像按规则回收并记录",
+  "全量可用磁盘不少于 60 GiB",
   "以上数值全部写进批次报告的 host_baseline",
 ]
 refs = ["AGENTS.md 虚拟机规则", "DESIGN §108"]
@@ -275,7 +270,7 @@ steps = [
 ]
 expect = [
   "每台来宾的 tart run 带 --net-fd，由各自的 gvproxy 提供网络；宿主机不出现虚拟机网卡",
-  "批次不调用宿主机 App 的 run、config export/import 或恢复网络，宿主机的设置与连接不被改动",
+  "批次不访问宿主机 App、后台服务、控制套接字或配置",
   "执行进程正常结束，退出码 0",
 ]
 refs = ["DESIGN §108", "spec/vm-host-isolation.md"]
@@ -319,20 +314,15 @@ requires = []
 entry = "py:batch:launch"
 timeout_sec = 120
 harness = "batch"
-title = "宿主机的 App 与网络照常"
-actions = ["status"]
+title = "宿主机 App 状态核对（不在虚拟机批次执行）"
 steps = [
-  "宿主机分流代理开着时，在批次开始前对一个被代理的网站测 HTTP 状态码",
-  "批次结束后 scripts/alwaysconnect --json status",
-  "宿主机分流代理开着时，复测同一网站的 HTTP 状态码",
-  "重新取 /Applications/AlwaysConnect.app 的 CDHash",
+  "保留编号，用于标记宿主机 App 的实际连接、后台服务版本与代理可达性未经本批核验",
 ]
 expect = [
-  "连接状态与批次前一致，helper.matches_bundle 仍为 true",
-  "被代理的网站有 HTTP 状态码，不是 No route to host",
-  "CDHash 与批次前相同：批次没有替换宿主机的 App 或后台服务",
+  "报告始终记为 not-run，并说明该核对需要访问宿主机 App",
+  "HOST-03 继续独立核对宿主机系统网络与虚拟机残留",
 ]
-refs = ["AGENTS.md 构建与验证"]
+refs = ["AGENTS.md 虚拟机规则", "DESIGN §108.8"]
 
 [[case]]
 id = "HOST-05"

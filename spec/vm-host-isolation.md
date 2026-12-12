@@ -74,7 +74,7 @@ App 进程全程未退出。直接原因是虚拟机会话的保护层 `run`：�
 
 ### 4.2 虚拟机会话不再经过真实 App（对应第 2 项）
 
-- 删掉 `batch.py` 的 `run_guarded` 和 `require_guard_parent`，以及 `scheduled.py` 里的 `network_guard`。虚拟机会话不再调用宿主机 App 的控制通道：不导出导入设置，不登记断网兜底，不恢复直连。
+- 删掉 `batch.py` 的 `run_guarded` 和 `require_guard_parent`，以及 `scheduled.py` 里的 `network_guard`。批次只访问来宾里的 App。宿主机 App 的状态、代理配置、签名和控制套接字不参与预检与收尾，原核对项 HOST-04 记为未执行。连通性由需要出网的用例在来宾内预检。
 - 换成只读的宿主机网络哨兵，批次开始和结束各读一次，全部不需要 root：
   - `sysctl net.inet.ip.forwarding net.inet.ip.check_interface`；
   - 有没有虚拟机网卡：`bridge100` 及以上、`vmenet*`、`feth*`；

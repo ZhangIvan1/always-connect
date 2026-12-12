@@ -31,12 +31,15 @@ MIN_WORKER_TIMEOUT = 900
 HOST_NETWORK_CHANGED = 6
 # The worker ran past its time limit.
 WORKER_TIMED_OUT = 5
+INTERRUPT_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+INTERRUPT_GRACE = 180
 WORKER_ACTIONS = ("_batch-worker", "_legacy-worker", "_interrupt-worker")
 # Host processes that only run while macOS Internet Sharing serves a VM network.
 SHARING_PROCESSES = ("InternetSharing", "bootpd")
 BATCH_TIMEOUT = "21600"
 MIN_DISK_GIB = 60
 DIAGNOSTIC_CASE = "DIAG-01"
+REQUIRED_HOST_CHECKS = ("HOST-01", "HOST-02", "HOST-03", "HOST-05", "HOST-08")
 LONG_GROUPS = ("ui", "lifecycle", "fallback", "reboot", "network-faults", "protection")
 TEST_CLONE = re.compile(r"alwaysconnect-test-[0-9a-f]{10}")
 # Clone lifecycle phases that end before group fixtures and cases (host.py _clone_lifecycle).
@@ -178,37 +181,21 @@ def host_network_changes(before, after):
 
 
 def host_snapshot(host):
-    def read(*args):
-        return host.command(*args, capture_output=True, timeout=15).stdout.strip()
-
-    status = json.loads(read(host.REPO / "scripts/alwaysconnect", "--json", "status"))
-    signature = host.command("/usr/bin/codesign", "-dvvv", "/Applications/AlwaysConnect.app",
-                             capture_output=True, timeout=10).stderr
-    cdhash = re.search(r"^CDHash=([0-9a-f]+)$", signature, re.M)
-    if cdhash is None:
-        raise RuntimeError("The installed App has no readable code signature")
+    """Read the system and dedicated store without consulting the host App."""
     store = store_inventory(host)
+    disk = disk_snapshot(host, store)
     return {
-        "matches_bundle": status["helper"]["matches_bundle"],
-        "connection": status["connection"]["state"],
-        "proxy_running": status["split"]["proxy_running"],
         **host_network_state(host),
-        "available_gib": int(read("/bin/df", "-g", host.REPO).splitlines()[-1].split()[3]),
+        "available_gib": disk["available_bytes"] // (1 << 30),
         "running_vms": tart_processes(),
         "store": [{"name": item["Name"], "running": item["Running"]} for item in store],
-        "disk": disk_snapshot(host, store),
-        "https_status": int(read("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent",
-                                 "--show-error", "--max-time", "12", "--output", "/dev/null",
-                                 "--write-out", "%{http_code}", "https://www.apple.com/")),
-        "cdhash": cdhash[1],
+        "disk": disk,
     }
 
 
 def preflight(host, report, case_id=None, *, min_free_gib=None):
     baseline = host_snapshot(host)
     report["host_baseline"] = baseline
-    if baseline["matches_bundle"] is not True:
-        raise RuntimeError("The installed background service does not match the App")
     if baseline["vm_interfaces"] or baseline["running_vms"] or baseline["gvproxy"] or any(
         vm["running"] for vm in baseline["store"]
     ):
@@ -231,9 +218,8 @@ def preflight(host, report, case_id=None, *, min_free_gib=None):
         # allocated blocks. This run never enters the disk-fill group.
         minimum = (allocated + (1 << 30) - 1) // (1 << 30)
         baseline["diagnostic_clone_budget_gib"] = minimum
-    if baseline["available_gib"] < minimum or not 200 <= baseline["https_status"] < 400:
-        raise RuntimeError(f"Preflight needs {minimum} GiB free and HTTP 2xx/3xx; "
-                           f"found {baseline['available_gib']} GiB free and HTTP {baseline['https_status']}")
+    if baseline["available_gib"] < minimum:
+        raise RuntimeError(f"Preflight needs {minimum} GiB free; found {baseline['available_gib']} GiB")
 
 
 def _median(values):
@@ -345,7 +331,7 @@ def _exit_code(returncode):
 def _stop_worker(child):
     _signal_group(child, signal.SIGINT)
     try:
-        return child.wait(timeout=180)
+        return child.wait(timeout=INTERRUPT_GRACE)
     except subprocess.TimeoutExpired:
         _signal_group(child, signal.SIGKILL)
         return child.wait(timeout=30)
@@ -362,18 +348,27 @@ def run_worker(host, worker_args, log, *, interrupt_test=False, timeout=BATCH_TI
     with log.open("w") as stream, subprocess.Popen(args, stdout=stream, stderr=subprocess.STDOUT,
                                                   start_new_session=True) as child:
         previous = {}
+        cancelled_at = None
+
+        def interrupt(_signum, _frame):
+            nonlocal cancelled_at
+            if cancelled_at is None and child.poll() is None:
+                cancelled_at = time.monotonic()
+                _signal_group(child, signal.SIGINT)
+
         try:
-            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                previous[signum] = signal.signal(
-                    signum, lambda received, _frame: _signal_group(child, received)
-                    if child.poll() is None else None
-                )
+            for signum in INTERRUPT_SIGNALS:
+                previous[signum] = signal.signal(signum, interrupt)
             if not interrupt_test:
                 while True:
+                    until = deadline if cancelled_at is None else cancelled_at + INTERRUPT_GRACE
                     try:
-                        return _exit_code(child.wait(timeout=max(1.0, min(60.0, deadline - time.monotonic()))))
+                        return _exit_code(child.wait(timeout=max(1.0, min(10.0, until - time.monotonic()))))
                     except subprocess.TimeoutExpired:
-                        if time.monotonic() >= deadline:
+                        if cancelled_at is not None and time.monotonic() >= cancelled_at + INTERRUPT_GRACE:
+                            _signal_group(child, signal.SIGKILL)
+                            return _exit_code(child.wait(timeout=30))
+                        if cancelled_at is None and time.monotonic() >= deadline:
                             _stop_worker(child)
                             return WORKER_TIMED_OUT
             deadline = time.monotonic() + 150
@@ -419,38 +414,6 @@ def ordered_groups(data, requested):
     ))]))
 
 
-def host_proxy_target(host):
-    # Use one explicit host rule. The private name stays in memory and never
-    # enters a command line, log, report, or failure message.
-    config = host.command(host.REPO / "scripts/alwaysconnect", "--json", "config", "get",
-                          capture_output=True, timeout=10)
-    share = tomllib.loads(json.loads(config.stdout)["result"]["toml"])
-    for proxy in share.get("proxy", []):
-        if proxy.get("exceptions"):
-            continue
-        for rule in proxy.get("rules", []):
-            name = rule.removeprefix("full:")
-            if not re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z][A-Za-z0-9-]*", name):
-                continue
-            return name
-    return None
-
-
-def probe_host_proxy(name):
-    request = subprocess.run(
-        ("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--head",
-         "--max-time", "12", "--output", "/dev/null", "--write-out", "%{http_code}",
-         "--config", "-"),
-        input=f'url = "https://{name}/"\n', text=True, capture_output=True, timeout=15,
-    )
-    http = int(request.stdout) if request.stdout.isdecimal() else 0
-    return {"curl_exit": request.returncode, "http_status": http}
-
-
-def proxy_reachable(probe):
-    return probe["curl_exit"] == 0 and 100 <= probe["http_status"] < 600
-
-
 def diagnostic_group(data, case_id):
     for case in data["case"]:
         if case["id"] == case_id and case.get("harness") == "batch":
@@ -492,6 +455,7 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
     }
     if unattended:
         report["candidate"] = regression_state["candidate"]
+    record(report, "HOST-04", "not-run", notes="Requires access to the host App; VM batches do not inspect it")
     kind = "diagnostic" if case_id else "acceptance"
     report_path = host.WORK / f"{kind}-{uuid.uuid4().hex[:10]}.json"
     log = report_path.with_suffix(".log")
@@ -509,10 +473,6 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         else:
             record(report, "HOST-01", "pass", evidence=["host_baseline"])
         before = report["host_baseline"]
-        proxy_target = None
-        if before["proxy_running"]:
-            proxy_target = host_proxy_target(host)
-            before["proxy_probe"] = probe_host_proxy(proxy_target) if proxy_target else None
         guest_guard = subprocess.run(("/usr/bin/ruby", host.REPO / "scripts/vm-tests/guest.rb", "identity"),
                                      text=True, capture_output=True, timeout=8)
         refused = guest_guard.returncode == 2 and "dedicated virtual machine" in guest_guard.stderr
@@ -539,7 +499,9 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
                 if field in worker:
                     report[field] = worker[field]
         ran_normally = result == 0 or (unattended and worker_completed and result in (1, 3))
-        record(report, "HOST-02", "pass" if ran_normally else "fail", evidence=[log.name],
+        worker_status = "pass" if ran_normally else "not-run" if result == 130 else "fail"
+        record(report, "HOST-02", worker_status, evidence=[log.name],
+               notes="The worker was interrupted before normal completion" if result == 130 else None,
                observed={"exit": result})
         reclaimed = reclaim_stopped_clones(host)
         report["disk_cleanup"]["after_batch"] = reclaimed
@@ -553,23 +515,8 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
                evidence=["host_after", "host_network", "disk_cleanup"],
                notes="; ".join(changes) or None)
         if changes:
-            return HOST_NETWORK_CHANGED
-        app_ok = (after["matches_bundle"] and after["connection"] == before["connection"]
-                  and after["cdhash"] == before["cdhash"])
-        if not app_ok or after["proxy_running"] != before["proxy_running"]:
-            record(report, "HOST-04", "fail", evidence=["host_after"], notes="Host App state changed")
-        elif not after["proxy_running"]:
-            record(report, "HOST-04", "pass", evidence=["host_after"])
-        elif proxy_target is None:
-            record(report, "HOST-04", "blocked", evidence=["host_baseline", "host_after"],
-                   notes="No concrete hostname could be read from the proxy rules")
-        else:
-            after["proxy_probe"] = probe_host_proxy(proxy_target)
-            reachable = proxy_reachable(after["proxy_probe"])
-            record(report, "HOST-04", "pass" if reachable else "fail",
-                   evidence=["host_baseline", "host_after"], observed=after["proxy_probe"],
-                   notes=None if reachable or proxy_reachable(before["proxy_probe"])
-                   else "The same host split-proxy probe also failed before guest startup")
+            result = HOST_NETWORK_CHANGED
+            return result
         counts = [sample["count"] for sample in report.get("vm_counts", [])]
         if counts:
             peak = max(counts)
@@ -589,29 +536,30 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
             interrupt_changes = host_network_changes(before, interrupt_after)
             report["host_network"]["changes"] += interrupt_changes
             report["host_network"]["unchanged"] = not report["host_network"]["changes"]
-            interrupted = live and code == 130 and not interrupt_changes and not interrupt_after["running_vms"]
             left = interrupt_cleanup["test_clones"]
-            interrupted = interrupted and not left
+            interrupted = (live and code == 130 and not interrupt_changes and not interrupt_after["running_vms"]
+                           and not left and not interrupt_cleanup["candidate_images"])
             record(report, "HOST-07", "pass" if interrupted else "fail", evidence=[interrupt_log.name, "host_after_interrupt"],
                    observed={"exit": code, "interrupted_live_vm": live, "leftover_clones": left},
                    notes="; ".join(interrupt_changes) or None)
             if interrupt_changes:
-                return HOST_NETWORK_CHANGED
+                result = HOST_NETWORK_CHANGED
+                return result
         clean = not host.command("git", "status", "--porcelain", cwd=host.REPO, capture_output=True,
                                  timeout=8).stdout.strip()
         local_only = getpass.getuser() not in json.dumps(report, ensure_ascii=False)
         record(report, "HOST-08", "pass" if clean and local_only else "fail",
                observed={"git_clean": clean, "report_has_no_host_username": local_only})
         if unattended:
-            required = ("HOST-01", "HOST-02", "HOST-03", "HOST-04", "HOST-05", "HOST-08")
             result = result or int(not worker_completed or
-                                   any(report["cases"][key]["status"] != "pass" for key in required))
+                                   any(report["cases"][key]["status"] != "pass" for key in REQUIRED_HOST_CHECKS))
             return result
         if case_id:
-            checks = (case_id, "HOST-02", "HOST-03", "HOST-04", "HOST-05", "HOST-08")
-            return result or int(any(report["cases"][key]["status"] != "pass" for key in checks))
-        if not legacy and any(case["status"] != "pass" for case in report["cases"].values()
-                              if case["priority"] == "P0" or case["group"] == "host-batch"):
+            checks = (case_id, *REQUIRED_HOST_CHECKS[1:])
+            result = result or int(any(report["cases"][key]["status"] != "pass" for key in checks))
+            return result
+        if not legacy and any(case["status"] != "pass" for key, case in report["cases"].items()
+                              if key != "HOST-04" and (case["priority"] == "P0" or case["group"] == "host-batch")):
             result = result or 1
         return result
     except (RuntimeError, subprocess.SubprocessError, OSError, ValueError) as error:
@@ -657,7 +605,7 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         print(f"VM batch report: {report_path.name}", flush=True)
 
 
-def worker(host, requested, slots, path, run_group, case_id=None, unattended=False):
+def worker(host, requested, slots, path, run_group, case_id=None, unattended=False, *, cancelled=None):
     require_batch_parent()
     data = catalogue(host.REPO)
     groups = [diagnostic_group(data, case_id)] if case_id else ordered_groups(data, requested)
@@ -675,6 +623,7 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     if unattended:
         report.update(sha=regression_state["sha"], candidate=regression_state["candidate"])
     stop = Event()
+    batch_cancelled = cancelled or (lambda: False)
     boot_report = path.with_suffix(".boots.json")
     boot_lock = Lock()
     report_lock = Lock()
@@ -739,14 +688,16 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
         return task.rows if use_pool else rows[task]
 
     def with_slot(slot, task, *, sink=None, cancelled=None):
-        # Only the group that starts beside smoke gets a sink and a cancel check.
-        extra = {} if cancelled is None else {"cancelled": cancelled}
+        can_stop = cancelled or batch_cancelled
+        extra = {"cancelled": can_stop}
         if task in image_groups:
             image["ready"].wait()
             if image["name"] is not None:
                 extra["candidate"] = image["name"]
         try:
             with lock(host.WORK / f"automation.slot-{slot}.lock", wait=True):
+                if can_stop():
+                    return {"cases": {}}
                 if use_pool:
                     return host.run_regression_unit(task, candidate=candidate, record_boot=record_boot,
                                                     checkpoint=sink or collect, **extra)
@@ -764,6 +715,8 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
 
     def collect(group_report):
         with report_lock:
+            if batch_cancelled():
+                return
             report["guest_macos"] = group_report.get("guest_macos") or report["guest_macos"]
             report["cases"].update(deepcopy(group_report["cases"]))
             if unattended:
@@ -776,15 +729,19 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     monitor = Thread(target=sample, daemon=True)
     monitor.start()
     try:
+        if batch_cancelled():
+            return 130
         if case_id:
             collect(with_slot(1, groups[0]))
-            return int(report["cases"].get(case_id, {}).get("status") != "pass")
+            return 130 if batch_cancelled() else int(report["cases"].get(case_id, {}).get("status") != "pass")
         if use_pool and any(task.isolation != "fresh-base" for task in (*smoke, *parallel, *tail)):
             try:
                 from candidate_pool import prepare_candidate
 
                 candidate = prepare_candidate(host, record_boot=record_boot)
             except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+                if batch_cancelled():
+                    return 130
                 collect({"cases": {
                     row["id"]: {"group": row["group"], "priority": row["priority"], "status": "blocked",
                                 "notes": f"Could not prepare the signed guest image ({type(error).__name__})",
@@ -823,7 +780,7 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                 held.clear()
 
         def smoke_failed():
-            return verdict["smoke_passed"] is False
+            return batch_cancelled() or verdict["smoke_passed"] is False
 
         def early_start(task):
             if bake_beside:
@@ -842,6 +799,9 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
             except BaseException:
                 settle(False)
                 raise
+            if batch_cancelled():
+                settle(False)
+                return 130
             smoke_cases = [case for case_id, case in report["cases"].items() if case_id in smoke_ids]
             if unattended:
                 gate = bool(regression_state.get("options", {}).get("continue_on_smoke_fail")) or not any(
@@ -870,10 +830,14 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                 for task in completed:
                     slot = pending.pop(task)
                     collect(task.result())
-                    if queued:
+                    if queued and not batch_cancelled():
                         pending[pool.submit(with_slot, slot, queued.pop(0))] = slot
         for task in tail:
+            if batch_cancelled():
+                return 130
             collect(with_slot(1, task))
+        if batch_cancelled():
+            return 130
         if unattended:
             report["run_completed"] = True
             return int(any(case["status"] != "pass" for case in report["cases"].values()))

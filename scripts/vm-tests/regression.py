@@ -332,6 +332,9 @@ def _markdown(state):
                          f"可用 {disk['available_bytes'] / 2**30:.1f} GiB。")
         if host["error"]:
             lines.append(f"执行问题 · {plain(host['error'])}")
+        for case_id, row in host.get("host_cases", {}).items():
+            if row["status"] == "not-run" and row.get("notes"):
+                lines.append(f"- `{case_id}` · 未执行 · {plain(row['notes'])}")
         if host.get("artifact_cleanup"):
             artifacts = host["artifact_cleanup"]
             lines.append(f"历史产物回收 {artifacts['removed_count']} 项，已移除分配块 {artifacts['allocated_bytes']} 字节。")
