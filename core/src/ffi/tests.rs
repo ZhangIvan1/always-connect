@@ -12,6 +12,7 @@ fn proxy_probe_answers_json_and_rejects_bad_input() {
     assert_eq!(json["level"], "fail");
     assert_eq!(json["site"], "example.com");
     assert_eq!(json["text"], "代理地址无效");
+    assert_eq!(json.get("millis"), Some(&serde_json::Value::Null));
 }
 
 fn c(s: &str) -> CString {

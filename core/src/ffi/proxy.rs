@@ -14,7 +14,8 @@ pub extern "C" fn ac_egress_config_valid(json: *const c_char) -> bool {
 /// ("socks5|http <host> <port> [<user> <password>]", percent-encoded),
 /// `rules` the proxy's rules one per line (the first plain name is asked
 /// of the proxy). Blocks up to ~20 s: call off the main thread. Returns
-/// {"level":"ok|warn|fail","text":…,"millis":…,"site":…} for
+/// {"level":"ok|warn|fail","text":…,"millis":…,"site":…} (millis is
+/// null unless the site responded) for
 /// ac_string_free; null on bad input.
 #[no_mangle]
 pub extern "C" fn ac_proxy_probe(server: *const c_char, rules: *const c_char) -> *mut c_char {
@@ -23,7 +24,7 @@ pub extern "C" fn ac_proxy_probe(server: *const c_char, rules: *const c_char) ->
     let site = crate::split_proxy::site_from_rules(&rules);
     let result = match crate::split_proxy::Server::parse(&line) {
         Some(server) => crate::split_proxy::probe(&server, site.as_deref()),
-        None => crate::split_proxy::Probe { level: crate::split_proxy::Level::Fail, text: "代理地址无效".into(), millis: 0 },
+        None => crate::split_proxy::Probe { level: crate::split_proxy::Level::Fail, text: "代理地址无效".into(), millis: None },
     };
     let json = serde_json::json!({"level": result.level.word(), "text": result.text, "millis": result.millis, "site": site});
     CString::new(json.to_string()).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
@@ -344,7 +345,7 @@ pub extern "C" fn ac_hysteria_clean_runtime() {
 
 /// Probes one Hysteria2 candidate proxy in the background service (§七十):
 /// `server` is `"hysteria2 <host> <ports> auth=... ..."`, `rules` one per line.
-/// Returns `{"level":"ok|warn|fail","text":…,"millis":…,"site":…}` for `ac_string_free`.
+/// Returns the same JSON as `ac_proxy_probe`, with an additional pending level.
 #[no_mangle]
 pub extern "C" fn ac_hysteria_probe(server: *const c_char, rules: *const c_char) -> *mut c_char {
     let Some(line) = c_str(server) else { return std::ptr::null_mut() };
@@ -358,7 +359,7 @@ pub extern "C" fn ac_hysteria_probe(server: *const c_char, rules: *const c_char)
         crate::split_proxy::Probe {
             level: crate::split_proxy::Level::Fail,
             text: "代理地址无效".into(),
-            millis: 0,
+            millis: None,
         }
     };
     let json = serde_json::json!({

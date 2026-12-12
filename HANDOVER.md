@@ -4,6 +4,7 @@ AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自�
 
 ## 当前状态
 
+- **0.7.11（构建 51）** 分流代理收到网站回应才显示延迟。只连到代理时，面板与设置显示「可连接」。[DESIGN §69.22](DESIGN.md#6922-分流代理只显示测到的网站延迟2026-12-12)
 - **0.7.10（构建 50）**
   - 命令行 `run` 保留断网兜底，去掉宿主机网络指纹、`--require-host-network-restore` 和退出码 `6`、`7`；旧版留下的指纹文件在下次登记或撤防时删除。[PR #173](https://github.com/weiazm/always-connect/pull/173) · [DESIGN §108.5](DESIGN.md#1085-保留-run退役宿主机网络指纹)
   - 虚拟机测试改用用户态网络，批次不再调用宿主机 App，前后只读对照宿主机网络。[PR #172](https://github.com/weiazm/always-connect/pull/172) · [DESIGN §一百零八](DESIGN.md#一百零八虚拟机测试不改宿主机网络2026-12-12)

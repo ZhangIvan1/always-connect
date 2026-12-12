@@ -38,8 +38,8 @@ impl Level {
 pub struct Probe {
     pub level: Level,
     pub text: String,
-    /// From the first packet to the last answer.
-    pub millis: u64,
+    /// Time to the site's first TLS response, if measured.
+    pub millis: Option<u64>,
 }
 
 /// The port asked of the proxy for the site: the common one.
@@ -47,7 +47,12 @@ const SITE_PORT: u16 = 443;
 
 pub fn probe(server: &Server, site: Option<&str>) -> Probe {
     let started = Instant::now();
-    let done = |level: Level, text: String| Probe { level, text, millis: started.elapsed().as_millis() as u64 };
+    let done = |level, text| Probe { level, text, millis: None };
+    let answered = |site| Probe {
+        level: Level::Ok,
+        text: format!("经代理打开 {site} 正常"),
+        millis: Some(started.elapsed().as_millis() as u64),
+    };
     let site = site.map(str::trim).filter(|s| !s.is_empty());
     let mut stream = match connect_proxy(server) {
         Ok(stream) => stream,
@@ -57,22 +62,22 @@ pub fn probe(server: &Server, site: Option<&str>) -> Probe {
         Kind::Socks5 => {
             if let Err(reason) = socks5_hello(&mut stream, server.auth.as_ref()) { return done(Level::Fail, reason); }
             let Some(site) = site else {
-                return done(Level::Ok, if server.auth.is_some() { "代理可用，用户名密码正确".into() } else { "代理可用".into() });
+                return done(Level::Ok, if server.auth.is_some() { "代理握手通过，用户名密码正确，未检测网站".into() } else { "代理握手通过，未检测网站".into() });
             };
             match socks5_request(&mut stream, 1, &Target::Name(site.to_owned()), SITE_PORT)
                 .and_then(|_| site_answers(&mut stream, &[], site)) {
-                Ok(()) => done(Level::Ok, format!("经代理打开 {site} 正常")),
+                Ok(()) => answered(site),
                 Err(reason) => done(Level::Warn, format!("代理可用，但它打不开 {site}：{reason}")),
             }
         }
         Kind::Http => {
             // An HTTP proxy checks the password only with a request.
             let Some(site) = site else {
-                return done(Level::Ok, "代理端口能连上（规则里没有可试的网站名，密码要等用时才核对）".into());
+                return done(Level::Ok, "代理端口能连上，未检测网站，密码要等用时才核对".into());
             };
             match http_connect(&mut stream, server.auth.as_ref(), &Target::Name(site.to_owned()), SITE_PORT) {
                 Ok(early) => match site_answers(&mut stream, &early, site) {
-                    Ok(()) => done(Level::Ok, format!("经代理打开 {site} 正常")),
+                    Ok(()) => answered(site),
                     Err(reason) => done(Level::Warn, format!("代理可用，但它打不开 {site}：{reason}")),
                 },
                 Err(reason) if reason.contains("用户名") || reason == HTTP_NOT_A_PROXY || reason == PROXY_CLOSED => done(Level::Fail, reason),
@@ -83,16 +88,17 @@ pub fn probe(server: &Server, site: Option<&str>) -> Probe {
 }
 
 /// Sends a TLS hello for `site` through the open tunnel and waits for the
-/// first byte of any answer (a server hello, a retry request or an alert:
-/// the site answered). `early`: bytes already read past the proxy's reply.
+/// first byte of a TLS handshake or alert. `early` is data read with the
+/// proxy's reply, before the hello reached the site.
 fn site_answers(stream: &mut TcpStream, early: &[u8], site: &str) -> Result<(), String> {
-    if !early.is_empty() { return Ok(()); }
+    if !early.is_empty() { return Err("收到非预期的网站回应".into()); }
     let _ = stream.set_write_timeout(Some(SITE_ANSWER));
     let _ = stream.set_read_timeout(Some(SITE_ANSWER));
     stream.write_all(&client_hello(site)).map_err(|e| format!("网站没有回应（{e}）"))?;
     let mut first = [0u8; 1];
     match stream.read(&mut first) {
-        Ok(1) => Ok(()),
+        Ok(1) if matches!(first[0], 0x15 | 0x16) => Ok(()),
+        Ok(1) => Err("收到非预期的网站回应".into()),
         Ok(_) => Err("网站没有回应（连接被关闭）".into()),
         Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Err("网站没有回应".into()),
         Err(e) => Err(format!("网站没有回应（{e}）")),

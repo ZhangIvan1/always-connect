@@ -169,6 +169,8 @@ struct Behaviour {
     refuse: bool,
     /// SOCKS5: answer UDP ASSOCIATE with 0.0.0.0 as the relay.
     unspecified_relay: bool,
+    /// HTTP: leave the tunnel silent until the origin speaks.
+    no_early_bytes: bool,
 }
 
 struct TestProxy { port: u16, asked: mpsc::Receiver<String> }
@@ -224,7 +226,10 @@ fn socks_proxy(origin: SocketAddr, behaviour: Behaviour) -> TestProxy {
                 None => s.write_all(&[5, 0]).unwrap(),
             }
             let mut request = [0u8; 4];
-            s.read_exact(&mut request).unwrap();
+            if let Err(err) = s.read_exact(&mut request) {
+                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+                return;
+            }
             let address = read_socks_address(&mut s, request[3]);
             if request[1] == 3 {
                 let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -278,7 +283,13 @@ fn http_proxy(origin: SocketAddr, behaviour: Behaviour) -> TestProxy {
         std::thread::spawn(move || {
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
-            while !head.ends_with(b"\r\n\r\n") { s.read_exact(&mut byte).unwrap(); head.push(byte[0]); }
+            while !head.ends_with(b"\r\n\r\n") {
+                if let Err(err) = s.read_exact(&mut byte) {
+                    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+                    return;
+                }
+                head.push(byte[0]);
+            }
             let head = String::from_utf8(head).unwrap();
             let line = head.lines().next().unwrap().to_owned();
             tx.send(line.split_whitespace().nth(1).unwrap().to_owned()).unwrap();
@@ -291,7 +302,12 @@ fn http_proxy(origin: SocketAddr, behaviour: Behaviour) -> TestProxy {
                 }
             }
             if behaviour.refuse { s.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").unwrap(); return; }
-            s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nearly:").unwrap();
+            let reply = if behaviour.no_early_bytes {
+                b"HTTP/1.1 200 Connection established\r\n\r\n".as_slice()
+            } else {
+                b"HTTP/1.1 200 Connection established\r\n\r\nearly:".as_slice()
+            };
+            s.write_all(reply).unwrap();
             splice_test(s, TcpStream::connect(origin).unwrap());
         });
     });
@@ -771,7 +787,8 @@ print(c.recv(16).decode() or 'closed', flush=True)\n";
 fn a_check_tells_reach_password_and_site_apart() {
     let site = origin();
     let socks = socks_proxy(site.address, Behaviour { password: Some(("alice", "pw")), ..Default::default() });
-    let http = http_proxy(site.address, Behaviour { password: Some(("alice", "pw")), ..Default::default() });
+    let http = http_proxy(site.address, Behaviour { password: Some(("alice", "pw")), no_early_bytes: true, ..Default::default() });
+    let unsolicited_http = http_proxy(site.address, Behaviour::default());
     let refusing_socks = socks_proxy(site.address, Behaviour { refuse: true, ..Default::default() });
     let refusing_http = http_proxy(site.address, Behaviour { refuse: true, ..Default::default() });
     let unused = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -788,6 +805,7 @@ fn a_check_tells_reach_password_and_site_apart() {
         (format!("http 127.0.0.1 {} alice pw", http.port), Some("h.example"), Level::Ok, "经代理打开 h.example 正常"),
         (format!("http 127.0.0.1 {} alice wrong", http.port), Some("h.example"), Level::Fail, "拒绝了用户名或密码"),
         (format!("http 127.0.0.1 {}", refusing_http.port), Some("h.example"), Level::Warn, "403"),
+        (format!("http 127.0.0.1 {}", unsolicited_http.port), Some("h.example"), Level::Warn, "收到非预期的网站回应"),
         (format!("http 127.0.0.1 {}", http.port), None, Level::Ok, "密码要等用时才核对"),
         // Something that is not a proxy at all (the echo server).
         (format!("socks5 127.0.0.1 {}", site.address.port()), Some("s.example"), Level::Fail, "不支持的认证方式"),
@@ -796,6 +814,7 @@ fn a_check_tells_reach_password_and_site_apart() {
         let result = check(line.clone(), site);
         assert_eq!(result.level, level, "{line}: {}", result.text);
         assert!(result.text.contains(expect), "{line}: {}", result.text);
+        assert_eq!(result.millis.is_some(), level == Level::Ok && site.is_some(), "{line}");
     }
 }
 
@@ -810,6 +829,24 @@ fn a_check_waits_for_the_site_to_answer_a_tls_hello() {
     let result = probe(&Server::parse(&format!("socks5 127.0.0.1 {}", socks.port)).unwrap(), Some("s.example"));
     assert_eq!(result.level, Level::Warn, "{}", result.text);
     assert!(result.text.contains("网站没有回应"), "{}", result.text);
+    assert_eq!(result.millis, None);
+
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socks = socks_proxy(origin.local_addr().unwrap(), Behaviour::default());
+    let reply_delay = Duration::from_millis(120);
+    let mock = std::thread::spawn(move || {
+        let (mut stream, _) = origin.accept().unwrap();
+        let mut first = [0];
+        stream.read_exact(&mut first).unwrap();
+        assert_eq!(first[0], 0x16);
+        std::thread::sleep(reply_delay);
+        stream.write_all(&[0x16]).unwrap();
+    });
+    let result = probe(&Server::parse(&format!("socks5 127.0.0.1 {}", socks.port)).unwrap(), Some("s.example"));
+    mock.join().unwrap();
+    assert_eq!(result.level, Level::Ok, "{}", result.text);
+    assert!(result.millis.unwrap() >= reply_delay.as_millis() as u64, "{result:?}");
+
     // The hello: one TLS handshake record, lengths consistent, naming the site.
     let hello = super::probe::client_hello("s.example");
     assert_eq!(&hello[..3], &[0x16, 0x03, 0x01]);
