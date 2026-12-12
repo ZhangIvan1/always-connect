@@ -315,6 +315,7 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
   - 业务请求计数（trace 之外的请求）；
   - UDP 443 监听计数。
 - 代理夹具需要这几种模式：正常、停止、错密码、只 accept 不回应。DNS 夹具需要：正常、停止、延迟、坏包、超过 512 字节并设 TC 位。
+- 手机确认模拟网关（OWN-04、APR-02）直接绑定系统分配的回环端口，TLS 就绪后把端口交给 OpenConnect，见 DESIGN §108.9。
 
 ## 七、并发怎么跑
 

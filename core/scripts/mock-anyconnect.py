@@ -23,6 +23,7 @@ CONNECT request carries the cookie).
 
 Usage:
   mock-anyconnect.py <port> <cert.pem> <key.pem> <ca-cert.pem> [--require-client-cert]
+  Use port 0 to bind an available loopback port and read it from the listening message.
     (cert/key are the server identity; ca-cert is only echoed for
     the caller, the client passes it via --cafile. With
     --require-client-cert the handshake demands a client certificate
@@ -204,7 +205,7 @@ def main():
         ctx.verify_mode = ssl.CERT_REQUIRED
         ctx.load_verify_locations(sys.argv[4])
     server.socket = ctx.wrap_socket(server.socket, server_side=True)
-    sys.stderr.write("MOCK listening on 127.0.0.1:%d\n" % port)
+    print(f"MOCK listening on 127.0.0.1:{server.server_port}", file=sys.stderr, flush=True)
     server.serve_forever()
 
 

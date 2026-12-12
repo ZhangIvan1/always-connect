@@ -1529,7 +1529,7 @@ timeout_sec = 600
 title = "证书转接、DTLS、等手机批准、网关登录（模拟）"
 run = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh", "scripts/login-gateway-test.sh", "scripts/gateway-resolution-test.sh"]
 expect = ["全绿；CI rust-linux 的 ocserv 认证全绿"]
-refs = ["DESIGN §二十三", "DESIGN §26.10"]
+refs = ["DESIGN §二十三", "DESIGN §26.10", "DESIGN §108.9"]
 
 [[case]]
 id = "OWN-05"
@@ -4918,7 +4918,7 @@ timeout_sec = 600
 title = "等批准与提醒气泡（模拟）"
 run = ["scripts/approval-wait-test.sh", "scripts/approval-prompt-test.sh"]
 expect = ["全绿"]
-refs = ["DESIGN §29.1", "DESIGN §四十三"]
+refs = ["DESIGN §29.1", "DESIGN §四十三", "DESIGN §108.9"]
 
 [[case]]
 id = "APR-03"
