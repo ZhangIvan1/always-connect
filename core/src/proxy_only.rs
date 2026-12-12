@@ -138,6 +138,8 @@ impl ProxyOnly {
         if !no_routes {
             me.reroute = Some(me.forwarder.register_reroute(false));
             crate::reroute::request(crate::reroute::CONNECTION);
+            // Connections opened while the proxy was off (§93.3).
+            me.forwarder.warm_proxy_names();
         }
         network_guard::log("proxy only: started");
         Ok(me)
@@ -148,7 +150,10 @@ impl ProxyOnly {
         let change = (self.lines != lines).then_some(crate::reroute::RULES);
         self.lines = lines;
         self.sync_all(change);
-        if let Some(reason) = change { self.request_reroute(reason); }
+        if let Some(reason) = change {
+            self.request_reroute(reason);
+            if !self.no_routes { self.forwarder.warm_proxy_names(); }
+        }
     }
 
     /// Update exit-protection configuration in place (§71).

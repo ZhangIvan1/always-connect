@@ -228,6 +228,13 @@ impl SplitRules {
         r
     }
 
+    /// The names written out whole: each "full:" name and the apex of each
+    /// suffix rule, minus the exceptions (§93.3). Keywords, expressions and
+    /// subdomains cannot be listed.
+    pub(crate) fn exact_names(&self) -> impl Iterator<Item = &str> {
+        self.fulls.iter().chain(&self.suffixes).map(String::as_str).filter(|name| !self.excludes_name(name))
+    }
+
     pub fn has_ranges(&self) -> bool {
         !self.ranges.is_empty()
     }

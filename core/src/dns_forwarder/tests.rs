@@ -999,3 +999,4 @@ fn free_port() -> u16 {
     panic!("no available loopback test listener port");
 }
 mod forwarding_tests;
+mod warm_tests;
