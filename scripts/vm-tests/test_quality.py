@@ -11,21 +11,42 @@ def row(text, x, y):
 
 class QualityObservations(unittest.TestCase):
     def test_speed_uses_download_from_each_column(self):
+        width, height = 2048, 1536
+        pixels = bytearray([155]) * (width * height * 3)
+
+        def ink(left, right, top=0.551, bottom=0.565):
+            for y in range(round(top * height), round(bottom * height)):
+                for x in range(round(left * width), round(right * width)):
+                    pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] = b"\x30\x30\x30"
+
+        # "↓ 2.1 MB/s" and "↓ 0 B/s": an arrow, a space, then the value.
+        for arrow, value in ((0.625, 0.6377), (0.7651, 0.7783)):
+            ink(arrow, arrow + 0.0073)
+            ink(value, value + 0.04)
+        frame = (bytes(pixels), width, height)
         screen = [
             row("分流代理", 0.66, 0.23),
-            row("代理", 0.66, 0.34), row("直连", 0.73, 0.34),
-            row("↓ 2.1 MB/s", 0.675, 0.35), row("↓ 0 B/s", 0.74, 0.35),
-            row("↑ 6 KB/s", 0.675, 0.36), row("↑ 0 B/s", 0.74, 0.36),
+            row("• 代理", 0.6374, 0.5349), row("直连", 0.7849, 0.5349),
+            row("小 2.1 MB/s", 0.658, 0.558), row("$ 0 B/s", 0.795, 0.558),
+            row("↑ 6 KB/s", 0.643, 0.578), row("↑ 0 B/s", 0.785, 0.578),
         ]
-        regions = _speed_regions(screen)
+        regions = _speed_regions(screen, frame)
         self.assertEqual(set(regions), {"代理", "直连"})
-        self.assertGreater(regions["代理"][1], 0.34)
-        self.assertLess(regions["代理"][1] + regions["代理"][3], 0.38)
-        self.assertAlmostEqual(regions["直连"][0], 0.721)
+        self.assertGreater(regions["代理"][1], 0.5349)
+        self.assertLess(regions["代理"][1] + regions["代理"][3], 0.572)
+        for label, arrow_end, value in (("代理", 0.6323, 0.6377), ("直连", 0.7724, 0.7783)):
+            self.assertTrue(arrow_end < regions[label][0] < value)
+        # Vision may or may not merge the colored dot into a label's box.
+        # The crop follows the drawn arrow, not the label's center.
+        for shift in (-0.006, 0.006):
+            moved = [row(r["text"], r["x"] + shift, r["y"]) if r["y"] == 0.5349 else r for r in screen]
+            self.assertEqual(_speed_regions(moved, frame), regions)
+        self.assertEqual(_speed_regions(screen, (bytes([155]) * (width * height * 3), width, height)), {})
         self.assertEqual(_parse_rate("2.1 MB/s"), 2_100_000)
         self.assertEqual(_parse_rate("0 B/S"), 0)
         self.assertIsNone(_parse_rate("↑ 6 KB/s"))
-        self.assertEqual(_speed_regions([r for r in screen if r["text"] != "直连"]), {})
+        self.assertIsNone(_parse_rate("• O B/s"))
+        self.assertEqual(_speed_regions([r for r in screen if r["text"] != "直连"], frame), {})
 
     def test_proxy_health_is_associated_with_the_named_row(self):
         rows = [row("VM SOCKS5", 0.35, 0.27), row("正常", 0.33, 0.3),
