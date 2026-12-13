@@ -102,6 +102,7 @@ public def case_dns_21(scratch)
   end
 rescue StandardError => error
   status = error.is_a?(VMFaults::Error) ? error.status : 'fail'
+  observed.merge!(error.observed) if error.is_a?(VMFaults::Error) && error.observed.is_a?(Hash)
   raise VMFaults::Error.new(status, safe_error(error.message), observed)
 end
 

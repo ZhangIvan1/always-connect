@@ -90,7 +90,13 @@ def own_tun_protect_and_wait_for_lookup(directory)
   end
   sleep 1
   cli('server', 'switch', 'VM CSTP')
-  wait_until(15, 'The App did not look up the gateway after the server was chosen') { seen.call > before }
+  begin
+    wait_until(15, 'The App did not look up the gateway after the server was chosen') { seen.call > before }
+  rescue StandardError => error
+    lines = cli_json('logs', '--source', 'app', '--since', '3m').fetch('result').fetch('lines')
+    tail = lines.last(30).map { |line| line.gsub(/\b(?:\d{1,3}\.){3}\d{1,3}\b/, 'ADDR')[0, 200] }
+    raise VMFaults::Error.new('fail', error.message, { app_log_tail: tail })
+  end
   sleep 1
 end
 
