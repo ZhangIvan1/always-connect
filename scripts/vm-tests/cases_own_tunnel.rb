@@ -67,6 +67,20 @@ def own_tun_configure(scratch, endpoint)
   cli('config', 'import', snapshot, '--snapshot')
 end
 
+# Turning on drop protection starts the App's gateway lookup while direct.
+# A first protected login has a 2.5-second budget (DESIGN §68.4, §108.13), so
+# connect only after the lookup reached the gateway, as a user would after
+# the panel reports the server ready.
+def own_tun_protect_and_wait_for_lookup(directory)
+  seen = lambda do
+    %w[tls-handshake-failed tls-established].sum { |event| own_tun_events(directory, event).size }
+  end
+  before = seen.call
+  cli('drop-protection', 'on')
+  wait_until(15, 'The App did not look up the gateway after drop protection was turned on') { seen.call > before }
+  sleep 1
+end
+
 def own_tun_state
   cli_json('status').fetch('connection').values_at('engine', 'state')
 end

@@ -8,7 +8,7 @@ public def case_own_02(scratch)
   own_tun_gateway(directory) do |endpoint, options, _probes|
     own_tun_configure(scratch, endpoint)
     check(protection_https(options.fetch('public_probe'), seconds: 5).zero?, 'The normal HTTPS control failed')
-    cli('drop-protection', 'on')
+    own_tun_protect_and_wait_for_lookup(directory)
     baseline = own_helper_log
     cli('connect')
     wait_until(25, 'Rejected components did not leave the guest disconnected with protection active') do

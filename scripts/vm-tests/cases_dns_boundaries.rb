@@ -56,7 +56,7 @@ public def case_dns_21(scratch)
   own_tun_gateway(gateway) do |endpoint, _options, _probes|
     own_tun_configure(scratch, endpoint)
     rule = vm_egress_fixture_rule('VM DNS failover', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS)
-    cli('drop-protection', 'on')
+    own_tun_protect_and_wait_for_lookup(gateway)
     vm_egress_set_rules(rule)
     cli('egress', 'set', 'on')
     cli('connect')
