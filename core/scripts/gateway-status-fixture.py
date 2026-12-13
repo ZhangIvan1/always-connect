@@ -51,7 +51,7 @@ final class Service {
     }
 }
 final class HelperClient {
-    enum GatewayReadiness { case idle, ready }
+    enum GatewayReadiness: Equatable { case idle, ready, networkUnknown }
     let service = Service()
     var state = State.connected
     var detail = ""

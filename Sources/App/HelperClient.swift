@@ -449,7 +449,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 guard let held else { return }
                 self.networkHeld = held
                 if held && self.loginGatewayReadiness != .idle { self.resetGatewayPreparation() }
-                if !held && self.loginGatewayReadiness == .idle { self.prepareGatewayWhileDirect() }
+                // A lookup that ended as "network unknown" (a late service reply or a
+                // passing hold) starts again once the service confirms direct (DESIGN §68.4).
+                if !held && [.idle, .networkUnknown].contains(self.loginGatewayReadiness) { self.prepareGatewayWhileDirect() }
             } else if let held, self.networkHeld != held {
                 self.networkHeld = held
             }
