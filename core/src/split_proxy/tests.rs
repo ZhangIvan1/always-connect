@@ -445,7 +445,7 @@ fn close_waits_until_the_peer_has_acknowledged_everything() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let started = Instant::now();
-    close_when_delivered(&sender, Duration::from_millis(300));
+    close_when_delivered(&[&sender], Duration::from_millis(300));
     assert!(started.elapsed() >= Duration::from_millis(300), "returned while data was still unread");
     let reader = std::thread::spawn(move || {
         let mut peer = peer;
@@ -454,7 +454,7 @@ fn close_waits_until_the_peer_has_acknowledged_everything() {
         got.len()
     });
     let started = Instant::now();
-    close_when_delivered(&sender, Duration::from_secs(10));
+    close_when_delivered(&[&sender], Duration::from_secs(10));
     assert!(started.elapsed() < Duration::from_secs(5), "the acknowledged FIN ends the wait");
     assert_eq!(reader.join().unwrap(), sent);
 }
@@ -493,6 +493,38 @@ fn after_the_app_half_closes_the_relay_fin_trails_the_last_bytes() {
     let last_bytes = Instant::now();
     assert_eq!(app.read(&mut tail).unwrap(), 0);
     assert!(last_bytes.elapsed() >= Duration::from_millis(40), "FIN came {:?} after the data", last_bytes.elapsed());
+}
+
+/// DESIGN §95.13: the same in the other direction. When the site has
+/// half-closed first, the relay's FIN to the upstream trails the app's last
+/// bytes, since local-network routes and remote proxies pass the filter too.
+#[test]
+fn after_the_site_half_closes_the_relay_fin_trails_the_apps_last_bytes() {
+    let site = TcpListener::bind("127.0.0.1:0").unwrap();
+    let site_address = site.local_addr().unwrap();
+    let (seen, report) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = site.accept().unwrap();
+        stream.write_all(b"bye").unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut tail = [0u8; 4];
+        stream.read_exact(&mut tail).unwrap();
+        let last_bytes = Instant::now();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).unwrap();
+        let _ = seen.send((tail, rest.len(), last_bytes.elapsed()));
+    });
+    let proxy = socks_proxy(site_address, Behaviour::default());
+    let r = rig(&list(&[&format!("proxy:0 socks5 127.0.0.1 {}", proxy.port), "via:0:domain:site.example"]));
+    let mut app = r.open("www.site.example", 443);
+    let mut first = Vec::new();
+    app.read_to_end(&mut first).unwrap();
+    assert_eq!(first, b"bye");
+    app.write_all(b"tail").unwrap();
+    app.shutdown(Shutdown::Write).unwrap();
+    let (tail, extra, gap) = report.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!((&tail, extra), (b"tail", 0));
+    assert!(gap >= Duration::from_millis(40), "FIN came {gap:?} after the data");
 }
 
 #[test]
