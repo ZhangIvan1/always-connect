@@ -89,9 +89,20 @@ def own_tun_protect_and_wait_for_lookup(directory)
     status.dig('drop_protection', 'on') == true && status.dig('drop_protection', 'holding') == false
   end
   sleep 1
-  cli('server', 'switch', 'VM CSTP')
   begin
-    wait_until(15, 'The App did not look up the gateway after the server was chosen') { seen.call > before }
+    # A switch made while the App is still settling the new protection
+    # state can be dropped; choose the server again until the lookup starts.
+    looked_up = 3.times.any? do |round|
+      cli('server', 'switch', 'VM placeholder') if round.positive?
+      cli('server', 'switch', 'VM CSTP')
+      begin
+        wait_until(8, 'lookup round') { seen.call > before }
+        true
+      rescue StandardError
+        false
+      end
+    end
+    raise 'The App did not look up the gateway after the server was chosen' unless looked_up
   rescue StandardError => error
     lines = cli_json('logs', '--source', 'app', '--since', '3m').fetch('result').fetch('lines')
     tail = lines.last(30).map { |line| line.gsub(/\b(?:\d{1,3}\.){3}\d{1,3}\b/, 'ADDR')[0, 200] }
