@@ -1612,7 +1612,6 @@ def _verify_active_uninstall_start(guest):
     deadline = lifecycle_cases._lease(guest, lifecycle_cases._boot(guest))
     remaining = deadline - int(lifecycle_cases._guest_time(guest))
     lifecycle_cases._require(remaining >= 110, "Insufficient live guest fallback time for uninstall")
-    guest.root("/bin/test", "-f", f"{lifecycle_cases.SUPPORT}/network-fallback/host-network.json")
 
     reply = guest.call(guest.cli, "--json", "status", capture_output=True, timeout=8)
     status = json.loads(reply.stdout)

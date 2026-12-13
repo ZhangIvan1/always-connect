@@ -4073,12 +4073,12 @@ timeout_sec = 480
 harness = "batch"
 title = "代理、出口保护和兜底都在时卸载"
 steps = [
-  "只开代理、出口保护开、Hysteria2 在跑、有一个兜底登记时执行卸载"
+  "只开代理、出口保护开、Hysteria2 在跑、本次开机的兜底登记至少还剩 110 秒时执行卸载"
 ]
 expect = [
   "没有 hysteria 进程和目录残留，network-fallback 目录（含 host-network.json）已删除，项目锚点为空"
 ]
-refs = ["DESIGN §三十一", "L24"]
+refs = ["DESIGN §三十一", "DESIGN §31.6", "L24"]
 
 [[case]]
 id = "UNI-03"
@@ -4100,7 +4100,7 @@ steps = [
 expect = [
   "SVC-01 的判定全部通过"
 ]
-refs = ["I17"]
+refs = ["DESIGN §31.6", "I17"]
 
 [[case]]
 id = "UNI-04"
