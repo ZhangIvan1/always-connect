@@ -25,10 +25,10 @@ const UDP_CHECK: Duration = Duration::from_secs(10);
 /// A proxy that refused a flow is not asked again for this long.
 const UDP_RETRY: Duration = Duration::from_secs(15);
 const HYSTERIA_REPLY_GRACE: Duration = Duration::from_secs(1);
-/// After the app has half-closed, a Mac socket filter lets the FIN we send
+/// After one end has half-closed, a Mac socket filter lets the FIN we send it
 /// overtake the last bytes it still holds (about 1 ms, at most 6 ms measured)
-/// and then drops them. Wait this long before passing the upstream's EOF on
-/// (DESIGN §95.12). The app has stopped sending; only its EOF is later.
+/// and then drops them. Wait this long before passing the other end's EOF on
+/// (DESIGN §95.12–95.13). That end has stopped sending; only its EOF is later.
 const FIN_GRACE: Duration = Duration::from_millis(50);
 const STACK: usize = 128 * 1024;
 /// Return to the readiness check after a bounded burst so neither another
@@ -403,7 +403,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
     use crate::route_owner::proxy::{PROBE, PROBE_PORT, PROBE_REPLY};
     if *destination.ip() == PROBE && destination.port() == PROBE_PORT {
         if (&client).write_all(&[PROBE_REPLY]).is_ok() {
-            close_when_delivered(&client, DELIVERY_WAIT);
+            close_when_delivered(&[&client], DELIVERY_WAIT);
         }
         return;
     }
@@ -797,6 +797,7 @@ fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg:
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
             let [client_events, upstream_events] = fds.map(|fd| fd.revents);
+            upload.fin_grace = download.read_eof;
             let sent = upload.forward(client, upstream, client_events, upstream_events)?;
             if sent != 0 { count_upload(sent); }
             download.fin_grace = upload.read_eof;
@@ -806,9 +807,10 @@ fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg:
                 if let Some(leg) = leg { routing.count(leg, true, received); }
             }
         }
-        // Hold the socket until the app has acknowledged the download's
-        // last bytes and FIN: closing earlier can drop them (DESIGN §95.12).
-        close_when_delivered(client, DELIVERY_WAIT);
+        // Hold both sockets until each end has acknowledged its last bytes
+        // and FIN: closing earlier can drop them. The upstream is not
+        // loopback for local-network routes and remote proxies (§95.12–95.13).
+        close_when_delivered(&[client, upstream], DELIVERY_WAIT);
         Ok(())
     })();
     if result.is_err() {

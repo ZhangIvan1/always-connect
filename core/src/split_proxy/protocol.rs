@@ -60,16 +60,16 @@ pub(super) fn no_sigpipe(stream: &TcpStream) {
 /// The longest a finished connection waits for its last bytes to arrive.
 pub(super) const DELIVERY_WAIT: Duration = Duration::from_secs(2);
 
-/// Half-close, then return once the peer has acknowledged our FIN, and so
-/// every byte before it, or after `limit`; the caller closes afterwards.
-/// A socket-filter network extension on the Mac can still hold bytes the
-/// app-facing socket has written: close() then drops them and the app reads
-/// EOF without its last data (DESIGN §95.11–95.12).
-pub(super) fn close_when_delivered(stream: &TcpStream, limit: Duration) {
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+/// Half-close each stream, then return once every peer has acknowledged our
+/// FIN, and so every byte before it, or after `limit`; the caller closes
+/// afterwards. A socket-filter network extension on the Mac can still hold
+/// bytes a non-loopback socket has written: close() then drops them and the
+/// peer reads EOF without its last data (DESIGN §95.11–95.13).
+pub(super) fn close_when_delivered(streams: &[&TcpStream], limit: Duration) {
+    for stream in streams { let _ = stream.shutdown(std::net::Shutdown::Write); }
     let deadline = std::time::Instant::now() + limit;
     let mut pause = Duration::from_millis(1);
-    while !fin_acknowledged(stream) {
+    while !streams.iter().all(|stream| fin_acknowledged(stream)) {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() { return; }
         std::thread::sleep(pause.min(left));
