@@ -62,6 +62,8 @@ FALLBACK_JOB = "system/com.alwaysconnect.app.network-fallback"
 FALLBACK_FILE = "/Library/Application Support/AlwaysConnect/network-fallback/pending/deadline.json"
 PROTECTION_ANCHOR = "com.apple/300.AlwaysConnect"
 DNS_JOB = "com.alwaysconnect.vm-tests.dns"
+# Right after the console login the first Ruby start can take longer than one dig.
+DNS_PEER_START_SECONDS = 30
 DNS_SWITCH_JOB = "com.alwaysconnect.vm-tests.dns-switch"
 DNS_SWITCH_ADDRESS = "192.0.2.54"
 DIRECT_ORIGIN_IP = "203.0.113.31"
@@ -676,13 +678,18 @@ printf '%s\\n' "$exit_code" > {temporary_marker} && /bin/mv {temporary_marker} {
 
 @contextmanager
 def guest_socket_job(guest, label, argv, sockets):
+    fixture = f"{guest.inputs}/scripts/vm-tests/fixtures.rb"
+    # A clone that installs nothing (UPD-03) never reads the shared input
+    # volume or runs Ruby before this job. Read and compile the fixture over
+    # SSH first, as installing or verifying the App does (DESIGN §111).
+    guest.call("/usr/bin/ruby", "-c", fixture, capture_output=True, timeout=30)
     private_dir = guest.root("/usr/bin/mktemp", "-d", "/var/root/alwaysconnect-vm.XXXXXXXX").stdout.strip()
     if not re.fullmatch(r"/var/root/alwaysconnect-vm\.[A-Za-z0-9]{8}", private_dir):
         raise RuntimeError("Expected a private directory for the guest launchd job")
     plist = f"{private_dir}/socket.plist"
     job = {
         "Label": label, "UserName": "vmtest", "GroupName": "staff",
-        "ProgramArguments": ["/usr/bin/ruby", f"{guest.inputs}/scripts/vm-tests/fixtures.rb", *argv],
+        "ProgramArguments": ["/usr/bin/ruby", fixture, *argv],
         "Sockets": sockets,
     }
     content = base64.b64encode(plistlib.dumps(job)).decode("ascii")
@@ -709,6 +716,42 @@ def launch_dns_peer(guest, label, address, baseline, control_dir=None):
         args += (control_dir,)
         sockets["TestDNSTCP"] = guest_socket(address, 53, "stream")
     return guest_socket_job(guest, label, args, sockets)
+
+
+def socket_job_state(guest, label):
+    """Summarize launchd's run record of a guest socket job for a failure message."""
+    try:
+        printed = guest.root("/bin/launchctl", "print", f"system/{label}").stdout
+    except subprocess.SubprocessError:
+        return "launchd state unavailable"
+    fields = {}
+    for key, value in re.findall(r"^\s*(state|runs|last exit code|last terminating signal) = (.+)$", printed, re.M):
+        fields.setdefault(key, value.strip())
+    return ", ".join(f"{key} = {value}" for key, value in fields.items()) or "launchd printed no run record"
+
+
+def await_dns_peer(guest, address, label, seconds=DNS_PEER_START_SECONDS):
+    """Wait for the first answer; launchd starts the peer on the first query."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            answer = guest.call("/usr/bin/dig", "+time=2", "+tries=1", "+short", f"@{address}",
+                                "example.com", "A", capture_output=True, timeout=8).stdout.strip()
+        except subprocess.CalledProcessError as error:
+            # dig exits 9 when no reply came back; anything else is a real failure.
+            if error.returncode != 9:
+                raise
+            answer = ""
+        except subprocess.TimeoutExpired:
+            answer = ""
+        if answer == "203.0.113.32":
+            return
+        if answer:
+            raise RuntimeError("The guest DNS fixture did not return its test address")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"The guest DNS fixture did not answer within {seconds} s "
+                               f"({socket_job_state(guest, label)})")
+        time.sleep(0.5)
 
 
 @contextmanager
@@ -812,10 +855,7 @@ def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None,
     original = guest.root("/usr/sbin/networksetup", "-getdnsservers", service).stdout.split()
     original = [item for item in original if re.fullmatch(r"[0-9a-fA-F:.]+", item) and ("." in item or ":" in item)]
     with launch_dns_peer(guest, DNS_JOB, address, baseline, control_dir):
-        answer = guest.call("/usr/bin/dig", "+time=3", "+tries=2", "+short", f"@{address}",
-                            "example.com", "A", capture_output=True, timeout=10).stdout.strip()
-        if answer != "203.0.113.32":
-            raise RuntimeError("The guest DNS fixture did not return its test address")
+        await_dns_peer(guest, address, DNS_JOB)
         guest.root("/usr/sbin/networksetup", "-setdnsservers", service, address)
         try:
             def resolver_ready():
