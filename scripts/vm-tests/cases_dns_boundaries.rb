@@ -90,8 +90,15 @@ public def case_dns_21(scratch)
           vm_egress_status.fetch('level') == 'ok', 'Diagnostics and exit status did not agree on recovery')
     observed.merge(primary_doh_failed: true, backup_doh_answered: true)
   ensure
-    cli('disconnect')
-    cli('wait', '--until', 'direct', '--timeout', '20')
+    # Keep the original failure; a cleanup error alone still fails the case.
+    pending = $!
+    begin
+      cli('disconnect')
+      cli('wait', '--until', 'direct', '--timeout', '20')
+    rescue StandardError => cleanup
+      raise cleanup unless pending
+      observed[:cleanup_error] = safe_error(cleanup.message)
+    end
   end
 rescue StandardError => error
   status = error.is_a?(VMFaults::Error) ? error.status : 'fail'

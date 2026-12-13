@@ -20,8 +20,11 @@ public def case_own_02(scratch)
           'Rejected components released the guest firewall hold')
     check(own_attempts(own_new_log(baseline)).empty? && own_tun_events(directory, 'login-username-form').empty?,
           'A connection process was launched after the component was rejected')
+    last_error = cli_json('status')['last_error']
     evidence.merge!(protection_held: true, https_blocked: true, component_stayed_unlaunched: true,
-                    status_included_a_terminal_error: !cli_json('status')['last_error'].nil?)
+                    status_included_a_terminal_error: !last_error.nil?,
+                    terminal_error: last_error && safe_error(last_error.to_s),
+                    service_log: own_log_excerpt(own_new_log(baseline)))
     lifecycle_mark(id, 'component-rejected')
     lifecycle_wait(id, 'rejection-observed', 18)
     check(own_attempts(own_new_log(baseline)).empty? && own_tun_events(directory, 'login-username-form').empty?,
