@@ -298,7 +298,7 @@ impl Pfctl {
 
     fn load(&mut self, anchor_text: &str, connected: bool, inputs: &Inputs) -> Result<(), String> {
         self.acquire_enable()?;
-        let result = self.run_input(&["-a", ANCHOR, "-f", "-"], Some(anchor_text));
+        let result = self.run_input(&["-a", ANCHOR, "-o", "none", "-f", "-"], Some(anchor_text));
         crate::network_log::guard_load(anchor_text, connected, inputs, result.is_ok());
         result.map(|_| ())
     }
@@ -316,7 +316,7 @@ impl Pfctl {
                 return Err(());
             }
         }
-        let result = self.audit_input(&["-a", ANCHOR, "-f", "-"], Some(anchor_text), deadline);
+        let result = self.audit_input(&["-a", ANCHOR, "-o", "none", "-f", "-"], Some(anchor_text), deadline);
         crate::network_log::guard_load(anchor_text, false, inputs, result.is_ok());
         result.map(|_| ())
     }
@@ -1202,7 +1202,7 @@ if [ -f "$d/fail" ] && [ "$*" = '-a com.apple/301.AlwaysConnectProxy -F rules' ]
         std::fs::write(&tool,r#"#!/bin/sh
 D=$(dirname "$0")
 if [ "$1" = -E ];then echo 'Token : 123' >&2;exit 0;fi
-if [ "$3" = -f ];then cat > "$D/rules"; : > "$D/table";exit 0;fi
+if [ "$5" = -f ];then cat > "$D/rules"; : > "$D/table";exit 0;fi
 if [ "$5" = -T ];then
   op=$6;shift 6
   case "$op" in

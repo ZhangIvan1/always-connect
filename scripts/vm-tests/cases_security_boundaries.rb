@@ -6,9 +6,9 @@ public def case_own_02(scratch)
   directory = own_tun_dir(id)
   evidence = {}
   own_tun_gateway(directory) do |endpoint, options, _probes|
-    own_tun_configure(scratch, endpoint)
+    own_tun_configure(scratch, endpoint, placeholder: true)
     check(protection_https(options.fetch('public_probe'), seconds: 5).zero?, 'The normal HTTPS control failed')
-    cli('drop-protection', 'on')
+    own_tun_protect_and_wait_for_lookup(directory)
     baseline = own_helper_log
     cli('connect')
     wait_until(25, 'Rejected components did not leave the guest disconnected with protection active') do
@@ -20,8 +20,14 @@ public def case_own_02(scratch)
           'Rejected components released the guest firewall hold')
     check(own_attempts(own_new_log(baseline)).empty? && own_tun_events(directory, 'login-username-form').empty?,
           'A connection process was launched after the component was rejected')
+    last_error = cli_json('status')['last_error']
     evidence.merge!(protection_held: true, https_blocked: true, component_stayed_unlaunched: true,
-                    status_included_a_terminal_error: !cli_json('status')['last_error'].nil?)
+                    status_included_a_terminal_error: !last_error.nil?,
+                    terminal_error: last_error && safe_error(last_error.to_s),
+                    service_log: own_log_excerpt(own_new_log(baseline)),
+                    app_log: own_log_excerpt(cli_json('logs', '--source', 'app', '--since', '3m')
+                                               .fetch('result').fetch('lines'),
+                                             pattern: /gateway|prepar|protected|login|网关|登录/i))
     lifecycle_mark(id, 'component-rejected')
     lifecycle_wait(id, 'rejection-observed', 18)
     check(own_attempts(own_new_log(baseline)).empty? && own_tun_events(directory, 'login-username-form').empty?,
@@ -62,7 +68,8 @@ public def case_own_02(scratch)
   evidence
 rescue StandardError => error
   status = error.is_a?(VMFaults::Error) ? error.status : 'fail'
-  raise VMFaults::Error.new(status, safe_error(error.message), evidence || {})
+  extra = error.is_a?(VMFaults::Error) && error.observed.is_a?(Hash) ? error.observed : {}
+  raise VMFaults::Error.new(status, safe_error(error.message), (evidence || {}).merge(extra))
 end
 
 public def case_sec_02(_scratch)

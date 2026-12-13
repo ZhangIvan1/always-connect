@@ -54,9 +54,9 @@ public def case_dns_21(scratch)
   FileUtils.touch(File.join(gateway, 'serve-doh'))
   FileUtils.touch(File.join(gateway, 'primary-doh-down'))
   own_tun_gateway(gateway) do |endpoint, _options, _probes|
-    own_tun_configure(scratch, endpoint)
+    own_tun_configure(scratch, endpoint, placeholder: true)
     rule = vm_egress_fixture_rule('VM DNS failover', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS)
-    cli('drop-protection', 'on')
+    own_tun_protect_and_wait_for_lookup(gateway)
     vm_egress_set_rules(rule)
     cli('egress', 'set', 'on')
     cli('connect')
@@ -90,11 +90,19 @@ public def case_dns_21(scratch)
           vm_egress_status.fetch('level') == 'ok', 'Diagnostics and exit status did not agree on recovery')
     observed.merge(primary_doh_failed: true, backup_doh_answered: true)
   ensure
-    cli('disconnect')
-    cli('wait', '--until', 'direct', '--timeout', '20')
+    # Keep the original failure; a cleanup error alone still fails the case.
+    pending = $!
+    begin
+      cli('disconnect')
+      cli('wait', '--until', 'direct', '--timeout', '20')
+    rescue StandardError => cleanup
+      raise cleanup unless pending
+      observed[:cleanup_error] = safe_error(cleanup.message)
+    end
   end
 rescue StandardError => error
   status = error.is_a?(VMFaults::Error) ? error.status : 'fail'
+  observed.merge!(error.observed) if error.is_a?(VMFaults::Error) && error.observed.is_a?(Hash)
   raise VMFaults::Error.new(status, safe_error(error.message), observed)
 end
 

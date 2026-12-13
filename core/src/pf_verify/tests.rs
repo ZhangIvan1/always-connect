@@ -524,7 +524,7 @@ fn runner_real_floating_state_flush() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let rule = format!("pass out quick on lo0 proto tcp from any to 127.0.0.1 port {port} keep state (floating)\n");
-    let mut load = crate::child_io::spawn(Command::new("/sbin/pfctl").args(["-a", ANCHOR, "-f", "-"])
+    let mut load = crate::child_io::spawn(Command::new("/sbin/pfctl").args(["-a", ANCHOR, "-o", "none", "-f", "-"])
         .stdin(Stdio::piped())).unwrap();
     load.stdin.take().unwrap().write_all(rule.as_bytes()).unwrap();
     assert!(load.wait().unwrap().success());

@@ -328,7 +328,7 @@ case "$*" in
     "-s info") if [ -f "$d/disabled" ]; then echo 'Status: Disabled'; else echo 'Status: Enabled'; fi ;;
     "-s rules") echo 'anchor "com.apple/300.AlwaysConnect" all' ;;
     "-vv -s states") cat "$d/states" ;;
-    "-a com.apple/300.AlwaysConnect -f -") cat > "$d/anchor" ;;
+    "-a com.apple/300.AlwaysConnect -o none -f -") cat > "$d/anchor" ;;
     "-a com.apple/300.AlwaysConnect -s rules") cat "$d/anchor" ;;
 esac
 "#;
@@ -691,7 +691,7 @@ exit 1
         std::fs::write(&tool,r#"#!/bin/sh
 D=$(dirname "$0")
 if [ "$1" = -E ];then echo 'Token : 123' >&2;exit 0;fi
-if [ "$3" = -f ];then cat > "$D/rules";exit 0;fi
+if [ "$5" = -f ];then cat > "$D/rules";exit 0;fi
 if [ "$5" = -T ];then
  op=$6;shift 6
  case "$op" in replace|flush) : > "$D/table";;esac

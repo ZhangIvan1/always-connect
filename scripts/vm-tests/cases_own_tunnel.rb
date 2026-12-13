@@ -52,19 +52,63 @@ ensure
   end
 end
 
-def own_tun_configure(scratch, endpoint)
+# `placeholder:` adds a second server and starts on it, so a later
+# `server switch` to the test gateway starts the App's gateway lookup.
+def own_tun_configure(scratch, endpoint, placeholder: false)
   snapshot = File.join(scratch, 'tunnel-settings.json')
   cli('config', 'export', snapshot, '--snapshot')
   configuration = JSON.parse(File.read(snapshot))
+  servers = [{ 'id' => SecureRandom.uuid, 'name' => 'VM CSTP', 'address' => endpoint }]
+  servers << { 'id' => SecureRandom.uuid, 'name' => 'VM placeholder', 'address' => OWN_TUN_PLACEHOLDER } if placeholder
   configuration.fetch('profile').merge!(
-    'server' => endpoint, 'group' => '', 'autoConnectOnLaunch' => false, 'allowNetworks' => [],
-    'servers' => [{ 'id' => SecureRandom.uuid, 'name' => 'VM CSTP', 'address' => endpoint }]
+    'server' => placeholder ? OWN_TUN_PLACEHOLDER : endpoint, 'group' => '', 'autoConnectOnLaunch' => false,
+    'allowNetworks' => [], 'servers' => servers
   )
   settings = configuration.fetch('settings')
   settings.merge!('connectionMode' => 'own', 'dropProtection' => false, 'egressProtection' => nil,
                   'directSites' => [], 'directExceptions' => [], 'tunnelDNS' => nil, 'onDemandEnabled' => false)
   File.write(snapshot, JSON.generate(configuration))
   cli('config', 'import', snapshot, '--snapshot')
+end
+
+OWN_TUN_PLACEHOLDER = 'https://vm-placeholder.invalid'
+
+# A first protected own-engine login without a prepared gateway address has
+# a 2.5-second budget (DESIGN §68.4, §108.13). Choose the server after
+# turning on protection, as a user does in the panel, and connect once the
+# App's lookup reached the gateway. Requires `own_tun_configure(placeholder: true)`.
+def own_tun_protect_and_wait_for_lookup(directory)
+  seen = lambda do
+    %w[tls-handshake-failed tls-established].sum { |event| own_tun_events(directory, event).size }
+  end
+  before = seen.call
+  cli('drop-protection', 'on')
+  # The App starts a lookup only once it sees protection on and the network direct.
+  wait_until(10, 'Drop protection did not turn on') do
+    status = cli_json('status')
+    status.dig('drop_protection', 'on') == true && status.dig('drop_protection', 'holding') == false
+  end
+  sleep 1
+  begin
+    # A switch made while the App is still settling the new protection
+    # state can be dropped; choose the server again until the lookup starts.
+    looked_up = 3.times.any? do |round|
+      cli('server', 'switch', 'VM placeholder') if round.positive?
+      cli('server', 'switch', 'VM CSTP')
+      begin
+        wait_until(8, 'lookup round') { seen.call > before }
+        true
+      rescue StandardError
+        false
+      end
+    end
+    raise 'The App did not look up the gateway after the server was chosen' unless looked_up
+  rescue StandardError => error
+    lines = cli_json('logs', '--source', 'app', '--since', '3m').fetch('result').fetch('lines')
+    tail = lines.last(30).map { |line| line.gsub(/\b(?:\d{1,3}\.){3}\d{1,3}\b/, 'ADDR')[0, 200] }
+    raise VMFaults::Error.new('fail', error.message, { app_log_tail: tail })
+  end
+  sleep 1
 end
 
 def own_tun_state

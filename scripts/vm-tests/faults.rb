@@ -853,11 +853,19 @@ module VMFaults
       subnet = IPAddr.new(@address).mask(IPAddr.new(Integer(mask, 16), Socket::AF_INET).to_s)
       verify(subnet.private? && subnet.include?(@gateway), 'Expected an isolated guest NAT subnet')
       recorded = read('/usr/sbin/arp', '-an')
-      peer = (1..8).map do |offset|
-        host = IPAddr.new(subnet.to_range.last.to_i - offset, Socket::AF_INET)
-        host.to_s if subnet.include?(host) && ![@address, @gateway].include?(host.to_s) && !recorded.include?("(#{host})")
-      end.compact.first
-      verify(peer, 'No unused address in the guest NAT subnet')
+      # gvproxy answers ARP for its own host mapping (the top address of the
+      # user-mode subnet), so an address is only "unused" once it stays
+      # unanswered: ping it once and require the ARP entry to stay incomplete.
+      peer = (1..8).lazy.map do |offset|
+        host = IPAddr.new(subnet.to_range.last.to_i - offset, Socket::AF_INET).to_s
+        next if !subnet.include?(IPAddr.new(host)) || [@address, @gateway].include?(host) || recorded.include?("(#{host})")
+        capture('/sbin/ping', '-n', '-c', '1', '-W', '500', host, limit: 3)
+        entry, = capture('/usr/sbin/arp', '-n', host, limit: 3)
+        answered = entry.match?(/ at (?:[0-9a-f]{1,2}:){5}[0-9a-f]{1,2}\b/i)
+        capture('/usr/sbin/arp', '-d', host, limit: 3) unless answered
+        host unless answered
+      end.reject(&:nil?).first
+      verify(peer, 'No unanswered address in the guest NAT subnet')
       @checks << -> { physical_restored }
       restore = -> { execute('undo:restore-default-gateway', ROUTE, '-n', 'change', 'default', @gateway) }
       change('replace-default-gateway', restore, ROUTE, '-n', 'change', 'default', peer)

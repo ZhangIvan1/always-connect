@@ -1,6 +1,8 @@
 #!/bin/bash
 D=$(dirname "$0")
 printf "%s\n" "$*" >> "$D/pfctl.log"
+# Anchor loads run without the rule optimizer (DESIGN §110).
+if [ "$1" = "-a" ] && [ "$3" = "-o" ] && [ "$4" = "none" ]; then set -- "$1" "$2" "${@:5}"; fi
 # The rule text of each load, for checks on what a set lets through.
 if [ "$3" = "-f" ]; then
     [ "$4" = "-" ] || exit 1

@@ -51,7 +51,7 @@ case "$*" in
         fi
         [ ! -f "$D/reject-enable" ] || exit 1
         echo 'Token : 10' >&2 ;;
-    '-a com.apple/300.AlwaysConnect -f -')
+    '-a com.apple/300.AlwaysConnect -o none -f -')
         if [ -f "$D/stall-load" ]; then exec /bin/sleep 20; fi
         if [ -f "$D/reject-next-load" ]; then rm "$D/reject-next-load"; exit 1; fi
         cat > "$D/rules"
