@@ -271,10 +271,35 @@ pub(crate) fn confirm_login_rules(pfctl: &str, expected: &str) -> Result<(), Str
     let info = get(pfctl, &["-s", "info"]);
     if !info.ok || !info.text.contains("Status: Enabled") { return Err("系统防火墙状态未确认，已停止登录".into()); }
     let anchor = get(pfctl, &["-a", crate::pf::ANCHOR, "-s", "rules"]);
-    if !anchor.ok || !expand_loaded_tables(&anchor.text, crate::pf::ANCHOR, &mut get).is_some_and(|actual| rules_match(&actual, expected)) {
+    let loaded = anchor.ok.then(|| expand_loaded_tables(&anchor.text, crate::pf::ANCHOR, &mut get)).flatten();
+    if !loaded.as_deref().is_some_and(|actual| rules_match(actual, expected)) {
+        crate::network_guard::log(&login_rules_mismatch(anchor.ok, loaded.as_deref(), expected));
         return Err("登录保护规则未确认，已停止登录".into());
     }
     Ok(())
+}
+
+/// Why the loaded login rules did not match, for the service log only:
+/// counts and the first differing rule each way, addresses and ports
+/// masked, so a field report can tell a format change from a stale load.
+pub(crate) fn login_rules_mismatch(read: bool, loaded: Option<&str>, expected: &str) -> String {
+    let Some(loaded) = loaded else {
+        return format!("[guard] login rules unconfirmed: {}", if read { "tables unreadable" } else { "anchor unreadable" });
+    };
+    let mask = |rule: &str| rule.split_whitespace().map(|word| {
+        let bare = word.trim_matches(|c| c == '{' || c == '}' || c == ',');
+        let address = bare.split('/').next().is_some_and(|a| a.parse::<std::net::IpAddr>().is_ok());
+        let range = bare.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
+            .is_some_and(|r| r.split(['-', ',']).all(|n| n.parse::<u64>().is_ok()));
+        if address || range { "ADDR" } else if bare.parse::<u32>().is_ok() { "N" } else { word }
+    }).collect::<Vec<_>>().join(" ");
+    let (want, have) = (canonical_rules(expected), canonical_rules(loaded));
+    let missing = want.iter().find(|rule| !have.contains(rule)).map_or_else(|| "-".into(), |rule| mask(rule));
+    let extra = have.iter().find(|rule| !want.contains(rule)).map_or_else(|| "-".into(), |rule| mask(rule));
+    let last_block = loaded.lines().map(str::trim).rfind(|l| !l.is_empty())
+        .is_some_and(|l| l.starts_with("block drop out quick"));
+    format!("[guard] login rules unconfirmed: expected={} loaded={} final-block={last_block} missing=[{missing}] extra=[{extra}]",
+            want.len(), have.len())
 }
 
 /// Use the same outbound call-chain audit as protected login. A sibling
@@ -1247,5 +1272,19 @@ mod tests {
         let late_deny = loaded.replace(&format!("{deny}\n"), "").replace("block drop out quick all", &format!("{deny}\nblock drop out quick all"));
         assert!(!rules_match(&late_deny, &rules), "moving DNS denial below LAN exceptions must fail");
         assert_eq!(first_dns("resolver #1\n nameserver[0] : 127.0.0.1\nDNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : 192.168.1.1"),vec!["127.0.0.1"]);
+    }
+}
+
+#[cfg(test)]
+mod login_rules_mismatch_tests {
+    #[test]
+    fn mismatch_summary_masks_addresses_and_ports() {
+        let expected = "pass out quick on en0 proto tcp from any to 192.0.2.10 port = 57316 flags S/SA keep state\nblock drop out quick all\n";
+        let loaded = "pass out quick on en0 proto tcp from any to 192.0.2.11 port = 57317 flags S/SA keep state\nblock drop out quick all\n";
+        let line = super::login_rules_mismatch(true, Some(loaded), expected);
+        assert!(line.starts_with("[guard] login rules unconfirmed: expected=2 loaded=2 final-block=true"), "{line}");
+        assert!(line.contains("missing=[inet pass out quick on en0 proto tcp from any to <address-union> port N tcp-flags=S/SA ADDR]"), "{line}");
+        assert!(!line.contains("192.0.2") && !line.contains("5731") && !line.contains("32212"), "{line}");
+        assert!(super::login_rules_mismatch(false, None, expected).ends_with("anchor unreadable"));
     }
 }
