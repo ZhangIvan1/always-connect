@@ -8,6 +8,7 @@ import time
 import tomllib
 from uuid import uuid4
 
+from console import png
 from lifecycle_cases import (
     HELPER, _app_pid, _await_file, _guest_result, _host, _job_pid,
     _observe_detached_case, _open_panel, _panel_state, _require, _seed_hold_account,
@@ -476,24 +477,44 @@ def _parse_rate(text):
     return None
 
 
-def _speed_regions(rows):
+def _download_start(frame, label):
+    # Vision sometimes merges the colored dot into the label's box, which moves
+    # its center about 12 pixels left. That exceeds the gap between the "↓"
+    # and the value, so find the drawn arrow under the label instead. The
+    # first dark glyph on the download line is that arrow; the value starts
+    # one space to its right.
+    pixels, width, height = frame
+    top, bottom = (min(height, max(0, round((label["y"] + offset) * height))) for offset in (0.016, 0.032))
+    left, right = (min(width, max(0, round((label["x"] + offset) * width))) for offset in (-0.025, 0.005))
+    arrow = None
+    for x in range(left, right):
+        if any(sum(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]) < 300 for y in range(top, bottom)):
+            if arrow is not None and x - arrow[1] > 2:
+                break
+            arrow = (arrow[0] if arrow else x, x)
+    return None if arrow is None else (arrow[1] + 1) / width + 0.0025
+
+
+def _speed_regions(rows, frame):
     columns = {_normalize(r["text"]).strip("●•·"): r for r in rows
                if r["y"] > 0.2 and r["x"] > 0.5 and _normalize(r["text"]).strip("●•·") in ("代理", "直连")}
-    if len(columns) == 2 and abs(columns["代理"]["y"] - columns["直连"]["y"]) < 0.01:
-        # The labels anchor the download line. Crop out the arrows and the
-        # upload line so Vision cannot read an arrow as a leading digit.
-        return {label: (r["x"] + (0 if label == "代理" else -0.009), r["y"] + 0.01, 0.085, 0.026)
-                for label, r in columns.items()}
-    return {}
+    if len(columns) != 2 or abs(columns["代理"]["y"] - columns["直连"]["y"]) >= 0.01:
+        return {}
+    # The labels anchor the download line. Crop out the arrows and the
+    # upload line so Vision cannot read an arrow as a leading digit.
+    starts = {label: _download_start(frame, r) for label, r in columns.items()}
+    return {label: (starts[label], r["y"] + 0.01, 0.085, 0.026)
+            for label, r in columns.items() if starts[label] is not None}
 
 
 def _read_speed(ui):
     with ui.screen() as screen:
-        image = screen.screenshot()
+        pixels = screen.frame_pixels()
+        image = png(screen.width, screen.height, pixels)
         ocr = str(_host().OCR)
         labels = screen.text(ocr, image=image)
         values = {}
-        for label, region in _speed_regions(labels).items():
+        for label, region in _speed_regions(labels, (pixels, screen.width, screen.height)).items():
             rates = [_parse_rate(row["text"]) for row in screen.text(ocr, region=region, image=image)]
             valid = [rate for rate in rates if rate is not None]
             if len(valid) == 1:
