@@ -341,6 +341,9 @@ pub(crate) mod macos {
     // Register before reading the first record. Changes during the read or
     // before entering kevent remain queued. A disarm wakes the worker without
     // polling, and the absolute timer uses the deadline's wall clock.
+    /// Upper bound on one wait while a lease is armed (DESIGN §89.9).
+    const WALL_CLOCK_RECHECK_SECONDS: libc::time_t = 10;
+
     struct Watch {
         queue: OwnedFd,
         _directory: File,
@@ -385,6 +388,13 @@ pub(crate) mod macos {
                 data: deadline as isize,
                 udata: std::ptr::null_mut(),
             };
+            // The kernel does not reliably re-evaluate an absolute timer after
+            // the wall clock jumps forward; it may keep the original wait.
+            // Return at least this often so the caller re-reads the clock.
+            let recheck = libc::timespec {
+                tv_sec: WALL_CLOCK_RECHECK_SECONDS,
+                tv_nsec: 0,
+            };
             let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
             let count = unsafe {
                 libc::kevent(
@@ -393,7 +403,7 @@ pub(crate) mod macos {
                     1,
                     event.as_mut_ptr(),
                     1,
-                    std::ptr::null(),
+                    &recheck,
                 )
             };
             if count < 0 {
@@ -576,6 +586,40 @@ mod tests {
             assert_eq!(resets.get(), u32::from(!online));
             assert!(!store.path().exists());
         }
+    }
+
+    #[test]
+    fn a_forward_clock_jump_during_a_wait_expires_at_the_next_recheck() {
+        let temp = fixture();
+        let store = Store {
+            directory: temp.path(),
+            boot: "test-boot",
+        };
+        store.arm(UID, 150, 10, || ()).unwrap();
+        let time = Cell::new(10);
+        let waits = Cell::new(0);
+        let probes = Cell::new(0);
+        store
+            .run(
+                || time.get(),
+                |deadline| {
+                    // The recheck returns before the deadline; meanwhile the
+                    // wall clock moved two hours ahead.
+                    assert_eq!(deadline, 150);
+                    waits.set(waits.get() + 1);
+                    time.set(time.get() + 7200);
+                    Ok(())
+                },
+                || {
+                    probes.set(probes.get() + 1);
+                    Ok(true)
+                },
+                || panic!("an online expiry must not reset the network"),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!((waits.get(), probes.get()), (1, 1));
+        assert!(!store.path().exists());
     }
 
     #[test]
