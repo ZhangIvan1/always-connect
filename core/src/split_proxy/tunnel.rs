@@ -150,7 +150,7 @@ impl State {
     }
 
     fn probe(&self) -> bool {
-        self.live.as_ref().is_some_and(|live| probe(&live.name))
+        self.live.as_ref().is_some_and(|live| answers(|| probe(&live.name)))
     }
 
     fn apply(&mut self) -> bool {
@@ -233,6 +233,13 @@ impl State {
         }
         self.probe_ok = Some(recovered);
     }
+}
+
+/// Rebuilding cuts every proxied connection, so one unanswered probe is not
+/// enough: a fresh connection is tried once more before the interface counts
+/// as failed (DESIGN §95.11).
+fn answers(mut attempt: impl FnMut() -> bool) -> bool {
+    attempt() || attempt()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -485,5 +492,19 @@ mod tests {
         assert_eq!(repair(true, false), Repair::Routes);
         assert_eq!(repair(false, true), Repair::Interface);
         assert_eq!(repair(false, false), Repair::Interface);
+    }
+
+    #[test]
+    fn one_missed_probe_reply_is_retried_before_a_rebuild() {
+        for (replies, answered, tries) in [
+            (vec![true], true, 1),
+            (vec![false, true], true, 2),
+            (vec![false, false], false, 2),
+        ] {
+            let mut replies = replies.into_iter();
+            let mut made = 0;
+            assert_eq!(answers(|| { made += 1; replies.next().unwrap() }), answered);
+            assert_eq!(made, tries);
+        }
     }
 }

@@ -411,6 +411,55 @@ fn udp_tries(socket: &UdpSocket, payload: &[u8], tries: usize) -> Option<Vec<u8>
 }
 
 #[test]
+fn self_check_reply_is_one_byte_then_a_clean_end() {
+    use crate::route_owner::proxy::{PROBE, PROBE_PORT, PROBE_REPLY};
+    let r = rig(&list(&[]));
+    let mut prober = r.open_address(SocketAddrV4::new(PROBE, PROBE_PORT));
+    let mut reply = Vec::new();
+    prober.read_to_end(&mut reply).expect("a FIN, not a reset");
+    assert_eq!(reply, [PROBE_REPLY]);
+}
+
+/// DESIGN §95.11–95.12: a Mac socket filter drops bytes it still holds when
+/// the socket closes, so the app-facing side closes only after the peer has
+/// acknowledged its FIN. A FIN queued behind unread data is not acknowledged.
+#[cfg(target_os = "macos")]
+#[test]
+fn close_waits_until_the_peer_has_acknowledged_everything() {
+    use super::protocol::close_when_delivered;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // A small receive buffer, filled until the window stays closed: buffers
+    // that absorb the data would acknowledge the FIN without any read.
+    let peer = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    peer.set_recv_buffer_size(4096).unwrap();
+    peer.connect(&listener.local_addr().unwrap().into()).unwrap();
+    let peer: TcpStream = peer.into();
+    let (sender, _) = listener.accept().unwrap();
+    sender.set_nonblocking(true).unwrap();
+    let chunk = [7u8; 65536];
+    let mut sent = 0;
+    loop {
+        let before = sent;
+        while let Ok(n) = (&sender).write(&chunk) { sent += n; }
+        if sent == before { break; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let started = Instant::now();
+    close_when_delivered(&sender, Duration::from_millis(300));
+    assert!(started.elapsed() >= Duration::from_millis(300), "returned while data was still unread");
+    let reader = std::thread::spawn(move || {
+        let mut peer = peer;
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).unwrap();
+        got.len()
+    });
+    let started = Instant::now();
+    close_when_delivered(&sender, Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(5), "the acknowledged FIN ends the wait");
+    assert_eq!(reader.join().unwrap(), sent);
+}
+
+#[test]
 fn socks5_carries_the_name_and_both_directions() {
     let site = origin();
     let proxy = socks_proxy(site.address, Behaviour::default());
@@ -425,6 +474,25 @@ fn socks5_carries_the_name_and_both_directions() {
     let mut rest = Vec::new();
     app.read_to_end(&mut rest).unwrap();
     assert_eq!(rest, b"tail");
+}
+
+/// DESIGN §95.12: after the app half-closes, the relay's FIN waits behind the
+/// last bytes, which a Mac socket filter can still hold for a few ms.
+#[test]
+fn after_the_app_half_closes_the_relay_fin_trails_the_last_bytes() {
+    let site = origin();
+    let proxy = socks_proxy(site.address, Behaviour::default());
+    let r = rig(&list(&[&format!("proxy:0 socks5 127.0.0.1 {}", proxy.port), "via:0:domain:site.example"]));
+    let mut app = r.open("www.site.example", 443);
+    round_trip(&mut app, "");
+    app.write_all(b"tail").unwrap();
+    app.shutdown(Shutdown::Write).unwrap();
+    let mut tail = [0u8; 4];
+    app.read_exact(&mut tail).unwrap();
+    assert_eq!(&tail, b"tail");
+    let last_bytes = Instant::now();
+    assert_eq!(app.read(&mut tail).unwrap(), 0);
+    assert!(last_bytes.elapsed() >= Duration::from_millis(40), "FIN came {:?} after the data", last_bytes.elapsed());
 }
 
 #[test]
