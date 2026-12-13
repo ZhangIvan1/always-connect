@@ -68,7 +68,8 @@ public def case_own_02(scratch)
   evidence
 rescue StandardError => error
   status = error.is_a?(VMFaults::Error) ? error.status : 'fail'
-  raise VMFaults::Error.new(status, safe_error(error.message), evidence || {})
+  extra = error.is_a?(VMFaults::Error) && error.observed.is_a?(Hash) ? error.observed : {}
+  raise VMFaults::Error.new(status, safe_error(error.message), (evidence || {}).merge(extra))
 end
 
 public def case_sec_02(_scratch)
