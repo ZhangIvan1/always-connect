@@ -6,7 +6,7 @@ public def case_own_02(scratch)
   directory = own_tun_dir(id)
   evidence = {}
   own_tun_gateway(directory) do |endpoint, options, _probes|
-    own_tun_configure(scratch, endpoint)
+    own_tun_configure(scratch, endpoint, placeholder: true)
     check(protection_https(options.fetch('public_probe'), seconds: 5).zero?, 'The normal HTTPS control failed')
     own_tun_protect_and_wait_for_lookup(directory)
     baseline = own_helper_log
