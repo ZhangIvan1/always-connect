@@ -1135,6 +1135,29 @@ mod tests {
         assert!(rules_match(&printed, &rules), "printed rules:\n{printed}\nexpected:\n{rules}");
     }
 
+    /// OWN-02 in the signed guest: the gateway sat inside the allowed LAN,
+    /// pfctl's default optimizer dropped the gateway rule as a subset of the
+    /// LAN pass, and the exact readback stopped every login (DESIGN §110).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn login_rules_print_unchanged_without_the_pf_optimizer() {
+        use std::io::Write;
+        let rules = crate::pf::login_rules("en0", &["192.168.127.254".into()], 55178, false,
+                                           &["192.168.127.0/24".into()]).unwrap();
+        let dry = |optimizer: &[&str]| {
+            let mut child = crate::child_io::spawn(Command::new("/sbin/pfctl").args(["-n", "-v"]).args(optimizer)
+                .args(["-f", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+            child.stdin.take().unwrap().write_all(rules.as_bytes()).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let exact = dry(&["-o", "none"]);
+        assert!(rules_match(&exact, &rules), "printed rules:\n{exact}\nexpected:\n{rules}");
+        // The regression itself: the default optimizer folds the covered rule away.
+        assert!(!rules_match(&dry(&[]), &rules));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "loads rules in an uncalled fixture anchor on a dedicated disposable guest"]
@@ -1159,7 +1182,7 @@ mod tests {
                 let _ = crate::child_io::output(Command::new("/sbin/pfctl").args(["-a", ANCHOR, "-F", "all"]));
             }
         }
-        let mut child = crate::child_io::spawn(Command::new("/sbin/pfctl").args(["-a", ANCHOR, "-f", "-"])
+        let mut child = crate::child_io::spawn(Command::new("/sbin/pfctl").args(["-a", ANCHOR, "-o", "none", "-f", "-"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
         let _clear = Clear;
         child.stdin.take().unwrap().write_all(rules.as_bytes()).unwrap();

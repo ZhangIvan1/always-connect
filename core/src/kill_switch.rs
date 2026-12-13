@@ -258,7 +258,7 @@ mod tests {
 dir=$(dirname "$0")
 case "$*" in
     '-E') echo 'Token : 10' >&2 ;;
-    '-a com.apple/300.AlwaysConnect -f -') cat > "$dir/rules" ;;
+    '-a com.apple/300.AlwaysConnect -o none -f -') cat > "$dir/rules" ;;
     '-a com.apple/300.AlwaysConnect -s rules') cat "$dir/rules" ;;
     '-a com.apple/300.AlwaysConnect -F rules')
         [ ! -e "$dir/refuse-release" ] || exit 1
