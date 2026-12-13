@@ -4455,12 +4455,12 @@ timeout_sec = 300
 harness = "batch"
 title = "从面板和设置导出"
 steps = [
-  "分别从面板与设置 → 诊断导出；在诊断页手动体检后再导出"
+  "分别从面板与设置 → 诊断导出；设置中的按钮在诊断包行右侧局部识别；手动体检后再导出"
 ]
 expect = [
   "前两份写导出时未体检；体检后的导出带已有结果"
 ]
-refs = ["L48"]
+refs = ["L48", "DESIGN §97.5"]
 
 [[case]]
 id = "CFG-01"
@@ -4749,12 +4749,12 @@ timeout_sec = 110
 harness = "batch"
 title = "面板网速"
 steps = [
-  "经代理下载 50 MB 夹具文件，期间识别面板网速卡"
+  "经代理下载 50 MB 夹具文件，期间分别识别面板代理栏与直连栏的下载速率"
 ]
 expect = [
   "代理一栏的速度与实际下载速度同一量级；直连一栏不计入这份流量"
 ]
-refs = ["L15"]
+refs = ["L15", "DESIGN §97.5"]
 
 [[case]]
 id = "TRF-03"
@@ -5433,14 +5433,14 @@ method = "vm"
 group = "sharing-diag"
 isolation = "fresh-clone"
 cuts_network = false
-requires = ["console", "own_cstp", "tls_cert", "guarded_run"]
+requires = ["console", "own_cstp", "tls_cert", "local_net_perm", "guarded_run"]
 entry = "py:sharing_cases:case_cfg_12"
 timeout_sec = 360
 harness = "batch"
 title = "分享导入与撤销同步更新代理、暂停的出口规则和 DNS"
 actions = ["config.export", "egress.rule.set"]
 steps = [
-  "在设置中预览含完整代理链接、出口保护规则和自建 DNS 的分享文件，勾选替换 DNS",
+  "如来宾弹出本地网络授权，处理来宾弹窗后，在设置中预览含完整代理链接、出口保护规则和自建 DNS 的分享文件，勾选替换 DNS",
   "连上隔离自建隧道，预热系统 DNS 并建立两条连接，完成导入",
   "手动开启新增出口规则，核对实际拦截，再用分享界面里的撤销回滚",
 ]
@@ -5449,7 +5449,7 @@ expect = [
   "开启新增规则立即结束受保护的旧连接并拦截新连接，另一条连接持续可用",
   "撤销还原导入前的代理、出口规则和 DNS，原先受保护的网站恢复可访问",
 ]
-refs = ["DESIGN §75.3", "DESIGN §九十三", "L54"]
+refs = ["DESIGN §75.3", "DESIGN §九十三", "DESIGN §97.5", "L54"]
 
 [[case]]
 id = "RUN-17"
@@ -6090,5 +6090,5 @@ expect = [
   "到 example.org 的对照连接仍可用；下一次 HTTPS 经代理且证书校验通过",
   "删掉规则后 example.com 立即回到公网地址",
 ]
-refs = ["DESIGN §九十三", "DESIGN §109.7", "L54"]
-notes = "真实网站经物理网卡的连接。真实代理服务器与真实网关下的效果仍见真机 L54。"
+refs = ["DESIGN §九十三", "DESIGN §109.7", "DESIGN §109.8", "L54"]
+notes = "真实网站经物理网卡的连接。失败时记录执行阶段和可公开的夹具栈。真实代理服务器与真实网关下的效果仍见真机 L54。"

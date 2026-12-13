@@ -654,24 +654,32 @@ end
 
 def case_pub_08(scratch)
   affected = control = nil
+  step = 'resolve public origin'
   public_net_case do
     host = PUBLIC_TEST_ENDPOINTS.fetch(:proxied)
     other = PUBLIC_TEST_ENDPOINTS.fetch(:direct)
     unrelated = ['full:vm-unmatched.example']
     public_net_forward(scratch, host)
+    step = 'prepare proxy fixture'
     with_proxy_fixture(scratch, sites: unrelated) do
+      step = 'start proxy with unrelated rule'
       public_net_start_proxy
       check(public_net_forwarder_in_resolver?, 'The system resolver did not list the local DNS forwarder')
       # The forwarder answers both names with their real addresses now.
+      step = 'open direct and control connections'
       affected, control, interface = public_net_direct_streams(host, other)
+      step = 'add proxy rule'
       proxy_config('proxy.rules', unrelated + ["full:#{host}"])
+      step = 'verify new DNS and old TCP reset'
       synthetic = address_after_rule_change(host, synthetic: true)
       public_net_expect_reset(affected, host, 'The direct connection survived adding its site to the proxy rules')
+      step = 'verify control connection and proxied HTTPS'
       public_net_expect_kept(control, other)
       reply = public_net_https(host)
       check(reply[:ok] && SYNTHETIC.include?(IPAddr.new(reply[:remote_ip])),
             "The next HTTPS request did not go through the proxy (curl #{reply[:exit]}, HTTP #{reply[:http_code]})")
 
+      step = 'remove proxy rule and verify public DNS'
       proxy_config('proxy.rules', unrelated)
       real = address_after_rule_change(host, synthetic: false)
       check(public_ipv4?(real), 'Removing the rule did not restore the real address')
@@ -682,4 +690,17 @@ def case_pub_08(scratch)
     affected&.close
     control&.close
   end
+rescue VMFaults::Error => error
+  raise VMFaults::Error.new(error.status, error.message, (error.observed || {}).merge(step: step))
+rescue StandardError => error
+  # Keep the phase and fixture frames in batch evidence without command
+  # arguments, stderr, public addresses, credentials or absolute guest paths.
+  frames = error.backtrace_locations.map do |frame|
+    next unless frame.absolute_path&.start_with?("#{__dir__}/")
+
+    "#{File.basename(frame.path)}:#{frame.lineno}"
+  end.compact.first(6)
+  observed = { step: step, error_type: error.class.name, fixture_frames: frames }
+  observed[:command_exit_code] = error.command_exit_code if error.is_a?(GuestCommandFailed)
+  raise VMFaults::Error.new('fail', "Public rule transition failed at #{step}", observed)
 end

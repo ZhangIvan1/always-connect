@@ -1786,8 +1786,8 @@ def ui_test(guest, output, *, diagnostics_only=False):
     if not home.endswith("/vmtest"):
         raise RuntimeError("Expected the dedicated guest account's home directory")
 
-    def find_label(screen, label, joined=False, row_y=None):
-        rows = screen_text(screen, label if joined else None)
+    def find_label(screen, label, joined=False, row_y=None, region=None):
+        rows = screen_text(screen, label if joined else None, region=region)
         return next((row for row in rows
                      if row["text"].strip().replace("...", "…") == label
                      and (row_y is None or abs(row["y"] - row_y) < 0.012)), None)
@@ -1855,8 +1855,17 @@ def ui_test(guest, output, *, diagnostics_only=False):
         raise RuntimeError(f"Could not scroll to {label}")
 
     def export_from_settings(screen, filename):
-        scroll_to(screen, "导出…")
-        click_label(screen, "导出…", joined=True)
+        scroll_to(screen, "诊断包")
+
+        def export_button():
+            row = find_label(screen, "诊断包", joined=True, region=(0, 0.08, 0.60, 0.88))
+            if row is None:
+                return None
+            y = min(max(row["y"] - 0.02, 0), 0.96)
+            return find_label(screen, "导出…", joined=True, row_y=row["y"], region=(0.63, y, 0.34, 0.04))
+
+        button = await_condition(9, "Missing guest UI label 导出…", export_button)
+        screen.click(round(button["x"] * screen.width), round(button["y"] * screen.height))
         return save_report(screen, filename)
 
     def checkup_lines(report):
@@ -1917,9 +1926,9 @@ def ui_test(guest, output, *, diagnostics_only=False):
                 connection.settimeout(4)
                 screen.connect(console_sessions.enter_context(connection), console_password)
 
-            def screen_text(screen, label=None):
+            def screen_text(screen, label=None, *, region=None):
                 refresh_screen(screen)
-                return screen.text(str(OCR), label)
+                return screen.text(str(OCR), label, region=region)
 
             screen_connection, secret = guest.console()
             console_sessions.enter_context(screen_connection)
