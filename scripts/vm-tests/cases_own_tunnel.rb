@@ -83,6 +83,12 @@ def own_tun_protect_and_wait_for_lookup(directory)
   end
   before = seen.call
   cli('drop-protection', 'on')
+  # The App starts a lookup only once it sees protection on and the network direct.
+  wait_until(10, 'Drop protection did not turn on') do
+    status = cli_json('status')
+    status.dig('drop_protection', 'on') == true && status.dig('drop_protection', 'holding') == false
+  end
+  sleep 1
   cli('server', 'switch', 'VM CSTP')
   wait_until(15, 'The App did not look up the gateway after the server was chosen') { seen.call > before }
   sleep 1
