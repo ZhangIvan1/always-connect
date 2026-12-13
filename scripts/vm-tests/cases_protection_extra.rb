@@ -11,8 +11,8 @@ def own_new_log(baseline)
 end
 
 # Login-path lines from the service log as case evidence, addresses masked.
-def own_log_excerpt(lines, limit: 24)
-  lines.grep(/\[guard\]|protected login|component|openconnect|login/i).last(limit)
+def own_log_excerpt(lines, limit: 24, pattern: /\[guard\]|protected login|component|openconnect|login/i)
+  lines.grep(pattern).last(limit)
        .map { |line| line.gsub(/\b(?:\d{1,3}\.){3}\d{1,3}\b/, 'ADDR')[0, 240] }
 end
 

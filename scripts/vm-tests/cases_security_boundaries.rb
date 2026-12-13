@@ -24,7 +24,10 @@ public def case_own_02(scratch)
     evidence.merge!(protection_held: true, https_blocked: true, component_stayed_unlaunched: true,
                     status_included_a_terminal_error: !last_error.nil?,
                     terminal_error: last_error && safe_error(last_error.to_s),
-                    service_log: own_log_excerpt(own_new_log(baseline)))
+                    service_log: own_log_excerpt(own_new_log(baseline)),
+                    app_log: own_log_excerpt(cli_json('logs', '--source', 'app', '--since', '3m')
+                                               .fetch('result').fetch('lines'),
+                                             pattern: /gateway|prepar|protected|login|网关|登录/i))
     lifecycle_mark(id, 'component-rejected')
     lifecycle_wait(id, 'rejection-observed', 18)
     check(own_attempts(own_new_log(baseline)).empty? && own_tun_events(directory, 'login-username-form').empty?,
