@@ -1134,9 +1134,13 @@ extension HelperClient {
         loginPreparationProfileName = name
         loginGatewayReadiness = .checking
         fetchTrustedLoginGateway(server, cisco: native) { [weak self] cached in
-            guard let self, self.isGatewayPreparationCurrent(request, name: name, native: native) else { return }
+            guard let self, self.isGatewayPreparationCurrent(request, name: name, native: native) else {
+                RelayLog.write("gateway lookup: superseded before the cache check")
+                return
+            }
             let candidate = self.loginPreparation.status(for: target)
             if let readiness = LoginGatewayReadiness.afterCacheCheck(cached, candidate: candidate) {
+                if readiness == .networkUnknown { RelayLog.write("gateway lookup: service did not answer the cache check") }
                 self.loginGatewayReadiness = readiness
             } else if !retry && [.unavailable, .certificateRejected, .dnsFailed, .timedOut].contains(candidate) {
                 self.loginGatewayReadiness = LoginGatewayReadiness(preparation: candidate)
@@ -1153,8 +1157,12 @@ extension HelperClient {
 
     private func prepareUncachedGateway(_ target: GatewayAddress, request: UInt64, name: String, native: Bool) {
         fetchNetworkHeld { [weak self] held in
-            guard let self, self.isGatewayPreparationCurrent(request, name: name, native: native) else { return }
+            guard let self, self.isGatewayPreparationCurrent(request, name: name, native: native) else {
+                RelayLog.write("gateway lookup: superseded before the hold check")
+                return
+            }
             guard held == false else {
+                RelayLog.write(held == true ? "gateway lookup: network held" : "gateway lookup: service did not answer the hold check")
                 if held == true { self.networkHeld = true }
                 self.loginGatewayReadiness = .networkUnknown
                 return
@@ -1164,6 +1172,7 @@ extension HelperClient {
                 DispatchQueue.main.async {
                     guard let self, self.isGatewayPreparationCurrent(request, name: name, native: native) else { return }
                     guard direct else {
+                        RelayLog.write("gateway lookup: default route is not a physical interface")
                         self.loginGatewayReadiness = .networkUnknown
                         return
                     }
