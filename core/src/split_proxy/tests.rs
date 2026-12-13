@@ -410,6 +410,25 @@ fn udp_tries(socket: &UdpSocket, payload: &[u8], tries: usize) -> Option<Vec<u8>
     None
 }
 
+/// DESIGN §95.11: closing right after the reply let a Mac socket filter drop
+/// the byte, so the self-check saw EOF and rebuilt the interface.
+#[test]
+fn self_check_reply_holds_the_connection_until_the_prober_closes() {
+    use crate::route_owner::proxy::{PROBE, PROBE_PORT, PROBE_REPLY};
+    let r = rig(&list(&[]));
+    let mut prober = r.open_address(SocketAddrV4::new(PROBE, PROBE_PORT));
+    let mut reply = [0u8; 4];
+    prober.read_exact(&mut reply[..1]).unwrap();
+    assert_eq!(reply[0], PROBE_REPLY);
+    assert_eq!(prober.read(&mut reply).unwrap(), 0, "the reply half-closes");
+    // A closed responder answers the first write with a reset; the second
+    // write then fails. A responder still waiting reads both.
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(100));
+        prober.write_all(b"x").expect("the responder still holds its socket");
+    }
+}
+
 #[test]
 fn socks5_carries_the_name_and_both_directions() {
     let site = origin();
