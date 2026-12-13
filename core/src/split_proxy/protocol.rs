@@ -57,6 +57,46 @@ pub(super) fn no_sigpipe(stream: &TcpStream) {
     let _ = stream;
 }
 
+/// The longest a finished connection waits for its last bytes to arrive.
+pub(super) const DELIVERY_WAIT: Duration = Duration::from_secs(2);
+
+/// Half-close, then return once the peer has acknowledged our FIN, and so
+/// every byte before it, or after `limit`; the caller closes afterwards.
+/// A socket-filter network extension on the Mac can still hold bytes the
+/// app-facing socket has written: close() then drops them and the app reads
+/// EOF without its last data (DESIGN §95.11–95.12).
+pub(super) fn close_when_delivered(stream: &TcpStream, limit: Duration) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let deadline = std::time::Instant::now() + limit;
+    let mut pause = Duration::from_millis(1);
+    while !fin_acknowledged(stream) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() { return; }
+        std::thread::sleep(pause.min(left));
+        pause = (pause * 2).min(Duration::from_millis(64));
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn fin_acknowledged(stream: &TcpStream) -> bool {
+    use std::os::fd::AsRawFd;
+    // <netinet/tcp_fsm.h>: the states once our FIN has been acknowledged.
+    const CLOSED: u8 = 0;
+    const FIN_WAIT_2: u8 = 9;
+    const TIME_WAIT: u8 = 10;
+    let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::tcp_connection_info>() as libc::socklen_t;
+    let read = unsafe {
+        libc::getsockopt(stream.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_CONNECTION_INFO,
+                         (&mut info as *mut libc::tcp_connection_info).cast(), &mut size)
+    };
+    // Unreadable (already reset or gone): nothing left to wait for.
+    read != 0 || matches!(info.tcpi_state, CLOSED | FIN_WAIT_2 | TIME_WAIT)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn fin_acknowledged(_: &TcpStream) -> bool { true }
+
 /// SOCKS5 address: ATYP, address, port.
 fn socks_address(target: &Target, port: u16) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();

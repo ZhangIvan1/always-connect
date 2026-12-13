@@ -1,7 +1,7 @@
 //! Proxy receiver for the TUN packet path.
 
 use super::hysteria::{start_stalled_peer_check, STALLED_AUTH_WAIT};
-use super::protocol::{connect_proxy, finish_handshake, no_sigpipe, open_through, socks5_hello, socks5_request, udp_associate, udp_unwrap, udp_wrap};
+use super::protocol::{close_when_delivered, connect_proxy, finish_handshake, no_sigpipe, DELIVERY_WAIT, open_through, socks5_hello, socks5_request, udp_associate, udp_unwrap, udp_wrap};
 use super::tun_packet::{self, Flow as PacketFlow, Packet, TcpRewrite};
 use super::{Kind, Leg, ResolvedTarget, RouteVia, Routing, Server, Target};
 use std::collections::HashMap;
@@ -25,9 +25,11 @@ const UDP_CHECK: Duration = Duration::from_secs(10);
 /// A proxy that refused a flow is not asked again for this long.
 const UDP_RETRY: Duration = Duration::from_secs(15);
 const HYSTERIA_REPLY_GRACE: Duration = Duration::from_secs(1);
-/// How long the self-check responder waits for the prober to close after
-/// its reply byte (the prober reads it within one second, then closes).
-const PROBE_LINGER: Duration = Duration::from_secs(2);
+/// After the app has half-closed, a Mac socket filter lets the FIN we send
+/// overtake the last bytes it still holds (about 1 ms, at most 6 ms measured)
+/// and then drops them. Wait this long before passing the upstream's EOF on
+/// (DESIGN §95.12). The app has stopped sending; only its EOF is later.
+const FIN_GRACE: Duration = Duration::from_millis(50);
 const STACK: usize = 128 * 1024;
 /// Return to the readiness check after a bounded burst so neither another
 /// descriptor nor shutdown has to wait for a busy packet queue to empty.
@@ -396,30 +398,12 @@ fn accept(stream: TcpStream, routing: &Arc<Routing>, flow: Option<PacketFlow>, o
     if started.is_err() { active_on_failure.fetch_sub(1, Ordering::AcqRel); }
 }
 
-/// Half-close, then keep the socket until the peer closes (or `limit`).
-/// A socket filter on the Mac (DESIGN §95.11) can still hold the bytes just
-/// written when close() runs; it then drops them and the peer reads EOF
-/// with no data. Waiting for the peer's FIN lets them through.
-fn close_after_peer(stream: &TcpStream, limit: Duration) {
-    let _ = stream.shutdown(Shutdown::Write);
-    let deadline = Instant::now() + limit;
-    let mut sink = [0u8; 64];
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() { return; }
-        match (&*stream).read(&mut sink) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-    }
-}
-
 fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mutex<Open>, stopped: &AtomicBool) {
     let PacketFlow { source: app, destination } = flow;
     use crate::route_owner::proxy::{PROBE, PROBE_PORT, PROBE_REPLY};
     if *destination.ip() == PROBE && destination.port() == PROBE_PORT {
         if (&client).write_all(&[PROBE_REPLY]).is_ok() {
-            close_after_peer(&client, PROBE_LINGER);
+            close_when_delivered(&client, DELIVERY_WAIT);
         }
         return;
     }
@@ -659,6 +643,8 @@ struct SpliceDirection {
     len: usize,
     read_eof: bool,
     write_closed: bool,
+    /// Wait `FIN_GRACE` before passing the source's EOF on (see there).
+    fin_grace: bool,
 }
 
 impl SpliceDirection {
@@ -683,6 +669,7 @@ impl SpliceDirection {
             match source.read(&mut self.buffer) {
                 Ok(0) => {
                     self.read_eof = true;
+                    if self.fin_grace { std::thread::sleep(FIN_GRACE); }
                     destination.shutdown(Shutdown::Write)?;
                     self.write_closed = true;
                 }
@@ -812,12 +799,16 @@ fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg:
             let [client_events, upstream_events] = fds.map(|fd| fd.revents);
             let sent = upload.forward(client, upstream, client_events, upstream_events)?;
             if sent != 0 { count_upload(sent); }
+            download.fin_grace = upload.read_eof;
             let received = download.forward(upstream, client, upstream_events, client_events)?;
             if received != 0 {
                 if let Some((index, key)) = awaiting_reply.take() { routing.record_for(index, key, None); }
                 if let Some(leg) = leg { routing.count(leg, true, received); }
             }
         }
+        // Hold the socket until the app has acknowledged the download's
+        // last bytes and FIN: closing earlier can drop them (DESIGN §95.12).
+        close_when_delivered(client, DELIVERY_WAIT);
         Ok(())
     })();
     if result.is_err() {
