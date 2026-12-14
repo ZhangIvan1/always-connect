@@ -636,7 +636,11 @@ private final class Pair {
             }
         case .failed(let error):
             if !incoming { observeGatewayError(error) }
-            close("\(side(incoming)) failed: \(error)")
+            // "Network is down" on a path that is still satisfied: the
+            // system dropped this connection, not the network (seen when
+            // a content filter is registered again, DESIGN §114).
+            let systemDrop = !incoming && error == .posix(.ENETDOWN) && outgoing.currentPath?.status == .satisfied
+            close("\(side(incoming)) failed: \(error)" + (systemDrop ? " (path still up: dropped by the system, e.g. a network filter reloading)" : ""))
         case .waiting(let error):
             if !incoming { observeGatewayError(error) }
             close("\(side(incoming)) waiting: \(error)")
