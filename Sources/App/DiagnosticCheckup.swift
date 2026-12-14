@@ -70,6 +70,23 @@ enum DiagnosticCheckup {
             let result = rows
             DispatchQueue.main.async { finish(result) }
         }
+        // Which part of the network is slow (§一百一十二): three rounds of
+        // its own, about 6 s; nothing to say while drop protection blocks.
+        group.enter()
+        if manager.networkHeld {
+            finish([LeakCheckItem(id: "connection.quality", item: "网络状况", passed: false, informational: true,
+                                  detail: "断线保护正在拦截，未测")])
+        } else {
+            var input = NetQualityInput()
+            input.vpn = vpn
+            input.gateway = vpn ? manager.vpnGatewayEndpoint(server: ProfileStore.loadProfile().server) : nil
+            input.hosts = NetworkQuality.hosts
+            input.dns = manager.dnsNotice
+            DispatchQueue.global(qos: .utility).async {
+                let row = NetworkQuality.checkup(input)
+                DispatchQueue.main.async { finish(row.map { [$0] } ?? []) }
+            }
+        }
         if needsHelper {
             group.enter()
             manager.runLeakCheck { finish(Self.helperItems($0)) }

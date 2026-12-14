@@ -592,7 +592,25 @@ struct ConnectionsUITest {
                                        direct: [18_400, 2_200], proxy: [142_000, 15_600])
         render("panel-proxy-only", 340, 470, AnyView(PanelView(
             manager: previewClient, profile: previewProfile, onStart: {}, onStop: {},
-            preview: PanelPreview(speed: totals, link: .unknown))))
+            preview: PanelPreview(speed: totals))))
+        // The speed card's network health (§一百一十二): connected, the Wi-Fi
+        // at fault, the tunnel and the gateway only carrying its delay.
+        previewClient.applyRemoteSnapshot(#"{"state":4,"ownConnection":true,"egressLine":"正常","egressLevel":"ok"}"#)
+        let seg = { (level: String, text: String) in NetVerdict.Seg(level: level, text: text, help: "") }
+        let wifiSlow = NetVerdict(level: "slow", root: "local", headline: "慢在本机 Wi-Fi",
+            advice: "到路由器 115 ms（正常 10 ms 内）。信号不弱，多半是人多拥挤，可接网线或换网络。",
+            local: seg("slow", "Wi-Fi 115 ms"), exit: seg("dragged", "200 ms"),
+            tunnel: seg("dragged", "230 ms"), proxy: seg("dragged", "260 ms"))
+        let connectedTotals = PanelSpeed.Totals(ready: true, total: [51_000, 24_000], vpn: [29_000, 22_000],
+                                                direct: [22_000, 2_000], proxy: [0, 0])
+        render("panel-network-quality", 340, 640, AnyView(PanelView(
+            manager: previewClient, profile: previewProfile, onStart: {}, onStop: {},
+            preview: PanelPreview(speed: connectedTotals, quality: wifiSlow))))
+        let healthy = NetVerdict(level: "ok", root: nil, headline: "网络正常", advice: nil,
+            local: seg("ok", "Wi-Fi 4 ms"), exit: seg("ok", "38 ms"), tunnel: seg("ok", "72 ms"), proxy: seg("ok", "109 ms"))
+        render("panel-network-healthy", 340, 600, AnyView(PanelView(
+            manager: previewClient, profile: previewProfile, onStart: {}, onStop: {},
+            preview: PanelPreview(speed: connectedTotals, quality: healthy))))
         ProfileStore.saveAppSettings(oldSettings, updatingEgress: true)
         previewClient.applyRemoteSnapshot(#"{"state":0}"#)
         print("PASS offscreen add, detail, page, proxy editor, split direct, expanded exceptions and panel views")

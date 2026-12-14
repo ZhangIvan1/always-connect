@@ -47,8 +47,8 @@ struct PanelView: View {
     @State private var installMessage: String?
     /// The 网速 card's reader, only while the panel is open (§45.4).
     @StateObject private var speed = PanelSpeed()
-    /// Whether the network answers through the VPN, while open (§69.8).
-    @StateObject private var link = LinkCheck()
+    /// Which part of the network is at fault, while open (§一百一十二).
+    @StateObject private var quality = NetworkQuality()
     @ObservedObject private var proxyHealth = ProxyHealth.shared
     @State private var settings = ProfileStore.loadAppSettings()
     /// The 出口保护 switch asked for a reconnect: the change waits here.
@@ -59,12 +59,6 @@ struct PanelView: View {
             controlCard
             if !manager.gatewayTrustFailed, manager.state != .disconnected, let notice = manager.loginProtectionNotice {
                 Label(notice, systemImage: "lock.shield").font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if manager.showsConnected || manager.proxyOnlyRunning, let notice = manager.dnsNotice {
-                Label(notice, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let change = manager.routingChange, let notice = change.notice {
@@ -91,7 +85,10 @@ struct PanelView: View {
             }
             egressFollowUps
             if manager.showsConnected || manager.proxyOnlyRunning {
-                speedCard
+                // 网速 with the network's health (C version, §一百一十二);
+                // the DNS line moved into it.
+                PanelSpeedCard(totals: speed.totals, verdict: quality.verdict, showCisco: manager.showsConnected,
+                               showProxy: proxyColumnShown) { onOpenSettings("traffic") }
             }
             ForEach(neighbors.filter { $0.level == .warning || manager.state == .disconnected }, id: \.text) { notice in
                 Label(notice.text, systemImage: notice.level == .warning ? "exclamationmark.triangle.fill" : "info.circle")
@@ -255,7 +252,7 @@ struct PanelView: View {
         .onAppear {
             if let preview {
                 speed.showPreview(preview.speed)
-                link.showPreview(preview.link)
+                if let sample = preview.quality { quality.showPreview(sample) }
                 return
             }
             settings = ProfileStore.loadAppSettings()
@@ -264,6 +261,7 @@ struct PanelView: View {
             // Also refreshes the split status (正在直连, proxied totals).
             speed.start()
             manager.refreshEgress()
+            quality.load(qualityInput)
             checkHealth()
             let active = manager.state != .disconnected
             let cisco = manager.usesCisco
@@ -290,38 +288,8 @@ struct PanelView: View {
         }
         .onReceive(activityTimer) { _ in manager.expireGatewayPreparation() }
         .onReceive(healthTimer) { _ in if preview == nil { checkHealth() } }
-        .onChange(of: manager.showsConnected) { _ in link.reset(); checkHealth() }
+        .onChange(of: manager.showsConnected) { _ in quality.reset(); checkHealth() }
         .onDisappear { speed.stop() }
-    }
-
-    /// 网速 (DESIGN.md §45.4): the VPN and the direct part side by side,
-    /// only while connected; "连接详情" opens the per-connection page.
-    private var speedCard: some View {
-        let totals = speed.totals
-        return Button { onOpenSettings("traffic") } label: {
-            HStack(spacing: 10) {
-                if manager.showsConnected {
-                    speedColumn("Cisco", color: .green, totals?.vpn)
-                    Divider().frame(height: 36)
-                }
-                // §69.17, §69.18: the columns are known when the panel
-                // opens, from the settings, not from the first numbers
-                // (user, 2026-11-26: "两个跳变成3个，这是什么鬼交互啊").
-                if proxyColumnShown {
-                    speedColumn("代理", color: .purple, totals.map { $0.proxy ?? [0, 0] })
-                    Divider().frame(height: 36)
-                }
-                speedColumn("直连", color: .orange, totals?.direct)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("网速；点开看每条连接")
-        .padding(.horizontal, 12).padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.06)))
     }
 
     /// The 代理 column: proxies are on for this connection, or (a change
@@ -331,23 +299,21 @@ struct PanelView: View {
             || (speed.totals?.proxy.map { $0 != [0, 0] } ?? false)
     }
 
-    private func speedColumn(_ title: String, color: Color, _ rate: [Int]?) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 5) {
-                Circle().fill(color).frame(width: 6, height: 6)
-                Text(title).font(.caption).foregroundStyle(.secondary)
-            }
-            // Down above up: three columns fit without cutting a number.
-            Text("↓ " + (rate.map { PanelSpeed.text($0[0]) } ?? "…"))
-                .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            Text("↑ " + (rate.map { PanelSpeed.text($0[1]) } ?? "…"))
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+    /// What the network health round needs from the panel (§一百一十二).
+    private var qualityInput: NetQualityInput {
+        var input = NetQualityInput()
+        input.vpn = manager.showsConnected
+        input.gateway = manager.showsConnected ? manager.vpnGatewayEndpoint(server: profile.server) : nil
+        input.hosts = NetworkQuality.hosts
+        input.dns = manager.dnsNotice
+        if proxyColumnShown {
+            let routes = settings.activeProxyRoutes
+            let summary = proxyHealth.summary(routes)
+            let checks = routes.compactMap { proxyHealth.checks[$0.id] }
+            input.proxy = .init(level: summary.level?.rawValue ?? "pending", millis: checks.compactMap(\.millis).min(),
+                                text: checks.first { $0.level == .warn || $0.level == .fail }?.text ?? "")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        return input
     }
 
     /// The sites the split is sending direct right now, on hover.
@@ -452,12 +418,9 @@ struct PanelView: View {
         let red = cardAlarm
         let (caption, tint): (String, Color) = {
             if manager.showsConnected {
-                switch link.state {
-                case .ok(let ms): return ("Cisco 已连接 · \(ms) ms", .green)
-                case .slow(let ms): return ("Cisco 已连接 · 网络慢 \(ms) ms", .orange)
-                case .down: return ("Cisco 已连接 · 网络不通", .red)
-                case .unknown: return ("Cisco 已连接", .green)
-                }
+                // The numbers live in the speed card; the row only says
+                // when the tunnel itself is the part that is down.
+                return quality.verdict?.tunnelDown == true ? ("Cisco 已连接 · 隧道不通", .red) : ("Cisco 已连接", .green)
             }
             if manager.loginStopped { return (header.subtitle, .orange) }
             let tint: Color = red && manager.panelConnectionState != .connecting ? .red : (manager.panelConnectionState == .disconnected ? .secondary : .orange)
@@ -532,7 +495,7 @@ struct PanelView: View {
             guard manager.proxyOnlyRunning || ownSplit else {
                 return (manager.state == .disconnected ? "正在启用…" : "Cisco 连上后接着用", .secondary)
             }
-            let summary = proxyHealth.summary(all)
+            let summary = proxyHealth.summary(all, millis: false)
             let color: Color = summary.level == .ok ? .green : summary.level == .warn ? .orange : summary.level == .fail ? .red : .secondary
             return (summary.text, color)
         }()
@@ -659,10 +622,11 @@ struct PanelView: View {
         } open: { onOpenSettings("connect") }
     }
 
-    /// While the panel is open: the VPN's answer time and each proxy's, at
-    /// once and then every 2 s (§69.8, §69.16). Nothing runs once it closes.
+    /// While the panel is open: the network's health and each proxy's, at
+    /// once and then every 2 s (§69.8, §69.16, §一百一十二). Nothing runs
+    /// once it closes.
     private func checkHealth() {
-        if manager.showsConnected { link.checkIfDue() }
+        if manager.showsConnected || manager.proxyOnlyRunning { quality.checkIfDue(qualityInput) }
         let proxiesActive = manager.proxyOnlyRunning || (manager.showsConnected && manager.ownConnection)
         if proxiesActive, settings.proxiesOn {
             proxyHealth.check(settings.activeProxyRoutes)
@@ -1015,7 +979,7 @@ final class PanelController: NSObject, NSWindowDelegate {
 /// What the README picture shows (offscreen render, sample data only).
 struct PanelPreview {
     var speed: PanelSpeed.Totals
-    var link: LinkCheck.State
+    var quality: NetVerdict?
 }
 
 /// One of Cisco's options in the panel's list (design C): icon, name, the

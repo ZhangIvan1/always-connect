@@ -635,6 +635,7 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
         "connection.neighbors",
         "router.reachable",
         "connection.lan",
+        "connection.quality",
         "checkup.service",
         "checkup.timeout",
     ];

@@ -110,10 +110,23 @@ final class CertificateRelay {
     private let anchor: SecCertificate?
     private let queue = DispatchQueue(label: "com.alwaysconnect.app.relay")
     private var listenerIdentity: sec_identity_t?
-    private var gatewayIp: String?
+    private var gatewayIp: String? {
+        didSet {
+            endpointLock.lock()
+            endpoint = gatewayIp.map { "\($0):\(upstreamPort)" }
+            endpointLock.unlock()
+        }
+    }
     private var listener: NWListener?
     private var pairs: [ObjectIdentifier: Pair] = [:]
     private var pairCount = 0
+
+    /// The gateway this session connects to, "ip:port", for the panel's
+    /// network health (§一百一十二); nil before `prepare`. Its own lock:
+    /// the panel reads it every second and must never wait on `queue`.
+    var gatewayEndpoint: String? { endpointLock.lock(); defer { endpointLock.unlock() }; return endpoint }
+    private let endpointLock = NSLock()
+    private var endpoint: String?
 
     /// `upstreamPort` and `anchor` exist for the harness only (a mock
     /// gateway on another loopback port, trusted through its test CA);

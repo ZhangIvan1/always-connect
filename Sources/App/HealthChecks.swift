@@ -201,7 +201,8 @@ final class ProxyHealth: ObservableObject {
     }
 
     /// The panel tile's line for the proxies in use.
-    func summary(_ routes: [ProxyRoute]) -> (text: String, level: ProxyCheck.Level?) {
+    /// `millis: false` for the panel row: the number is in the speed card.
+    func summary(_ routes: [ProxyRoute], millis: Bool = true) -> (text: String, level: ProxyCheck.Level?) {
         guard !routes.isEmpty else { return ("未启用", nil) }
         let results = routes.map { checks[$0.id] }
         let allOK = results.allSatisfy { $0?.level == .ok }
@@ -223,75 +224,8 @@ final class ProxyHealth: ObservableObject {
         if let waiting = results.compactMap({ $0 }).first(where: { $0.level == .pending }) { return (waiting.short, .pending) }
         if allOK {
             let fastest = results.compactMap { $0?.millis }.min()
-            return (fastest.map { "正常 · \($0) ms" } ?? results[0]?.statusLabel ?? "正常", .ok)
+            return ((millis ? fastest : nil).map { "正常 · \($0) ms" } ?? results[0]?.statusLabel ?? "正常", .ok)
         }
         return ("检测中…", nil)
-    }
-}
-
-/// Whether the network works right now through the VPN, while the panel
-/// shows it (UI-DESIGN.md 面板): a HEAD request to a few well-known
-/// addresses every 2 s, the fastest answer counts. Released with the panel;
-/// the last answer (one value) is kept for a minute, so a reopened panel
-/// shows it at once while the next one runs (user, 2026-11-26: "刷新太慢了").
-final class LinkCheck: ObservableObject {
-    enum State: Equatable { case unknown, ok(Int), slow(Int), down }
-    private static var recent: (state: State, at: Date)?
-    /// A sample answer for the README picture.
-    func showPreview(_ sample: State) { state = sample }
-
-    @Published private(set) var state: State = LinkCheck.recent.flatMap {
-        Date().timeIntervalSince($0.at) < 60 ? $0.state : nil
-    } ?? .unknown {
-        didSet { if state != .unknown { LinkCheck.recent = (state, Date()) } }
-    }
-    private var running = false
-    private var last = Date.distantPast
-    private var failures = 0
-    private let session: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 4
-        configuration.timeoutIntervalForResource = 5
-        configuration.waitsForConnectivity = false
-        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        return URLSession(configuration: configuration)
-    }()
-
-    deinit { session.invalidateAndCancel() }
-
-    func reset() { LinkCheck.recent = nil; state = .unknown; failures = 0; last = .distantPast }
-
-    func checkIfDue() {
-        guard !running, Date().timeIntervalSince(last) >= 2 else { return }
-        running = true
-        last = Date()
-        let group = DispatchGroup()
-        let lock = NSLock()
-        var fastest: Int?
-        for url in ConnectionCheck.probes {
-            group.enter()
-            var request = URLRequest(url: url)
-            request.httpMethod = "HEAD"
-            let started = Date()
-            session.dataTask(with: request) { _, response, _ in
-                if response is HTTPURLResponse {
-                    let ms = Int(Date().timeIntervalSince(started) * 1000)
-                    lock.lock(); fastest = min(fastest ?? ms, ms); lock.unlock()
-                }
-                group.leave()
-            }.resume()
-        }
-        group.notify(queue: .main) { [weak self] in
-            guard let self else { return }
-            self.running = false
-            if let ms = fastest {
-                self.failures = 0
-                self.state = ms > 1500 ? .slow(ms) : .ok(ms)
-            } else {
-                // One lost round is not an outage.
-                self.failures += 1
-                if self.failures >= 2 { self.state = .down }
-            }
-        }
     }
 }

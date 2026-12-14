@@ -252,6 +252,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// disconnects give up.
     var relay: CertificateRelay?
     var relayGeneration = 0
+    /// The gateway Cisco reported when its session came up (`vpn stats`),
+    /// for the panel's network health (§一百一十二).
+    var ciscoGateway: String?
 
     private override init() {
         super.init()
@@ -291,6 +294,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         cisco.onProtectionRequest = { [weak self] mode, tun, gateways, completion in
             guard let self, self.usesCisco else { completion(false); return }
+            if mode == 1, let gateway = gateways.first { self.ciscoGateway = gateway }
             self.setKillSwitch(mode, tunnelIf: tun, gatewayIps: gateways, completion: completion)
         }
     }

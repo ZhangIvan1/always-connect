@@ -6092,3 +6092,52 @@ expect = [
 ]
 refs = ["DESIGN §九十三", "DESIGN §109.7", "DESIGN §109.8", "L54"]
 notes = "真实网站经物理网卡的连接。失败时记录执行阶段和可公开的夹具栈。真实代理服务器与真实网关下的效果仍见真机 L54。"
+
+# ───────────────────────── 网速卡里的网络状况 ─────────────────────────
+
+[[case]]
+id = "NQ-01"
+feature = "network_quality"
+type = "functional"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test net_quality"
+timeout_sec = 180
+title = "网络状况的分段判断、原话与回环探测（模拟）"
+run = ["cd core && cargo test net_quality", "scripts/connections-ui-test.sh"]
+expect = [
+  "2026-12-14 办公室 Wi-Fi 的实测数字判为「慢在本机 Wi-Fi」，网关、隧道和代理为被拖慢",
+  "路由器不回 ping、网关拦旁路连接时记为测不到，不报警；隧道、出口、代理、DNS 各自出问题时结论与说明对应",
+  "回环地址上的 TCP 握手与（macOS）ICMP 回显有往返；离屏渲染画出 Wi-Fi 慢与正常两种面板",
+]
+refs = ["DESIGN §一百一十二", "spec/panel-network-quality.md"]
+
+[[case]]
+id = "NQ-02"
+feature = "network_quality"
+type = "regression"
+priority = "P2"
+method = "real"
+group = "real-mac"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "manual"
+timeout_sec = 0
+title = "真机网速卡的网络状况与体检一致"
+actions = ["checkup"]
+steps = [
+  "办公室 Wi-Fi 拥挤时打开面板，看结论与各栏；接网线再看一次",
+  "分别在自建连接、Cisco、只开代理三种状态下打开面板",
+  "运行一键体检，看「网络状况」一行",
+]
+expect = [
+  "Wi-Fi 慢时结论为「慢在本机 Wi-Fi」，隧道与直连栏为灰色空心点；有线时显示「有线」",
+  "Cisco 下直连栏有数字，或在 Cisco 拦旁路连接时为「测不到」且不报警",
+  "体检一行与面板结论一致；关掉面板后开销回到改前基线",
+]
+refs = ["DESIGN §一百一十二", "L88"]
