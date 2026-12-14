@@ -470,7 +470,7 @@ fn a_wrong_cloudflare_entry_is_bypassed_by_one_verified_for_the_name() {
     let sock = dir.0.join("egress.sock");
     let (hook, seen) = exits(&[("104.16.0.1", Some("ZZ")), ("104.16.0.2", Some("YY"))]);
     let config = EgressConfig { enabled: true, prefetch: Some(0), groups: vec![Group { unverified: Unverified::WhenWrong, ..rule(1, &["a.example"], &["ZZ"]) }], ..Default::default() };
-    let ctl = Controller::start(&sock, config, hook).unwrap();
+    let ctl = Controller::start(&sock, config.clone(), hook).unwrap();
     let (mut gate, _) = Peer::connect(&sock);
     let right: std::net::Ipv4Addr = "104.16.0.1".parse().unwrap();
     let wrong: std::net::Ipv4Addr = "104.16.0.2".parse().unwrap();
@@ -490,7 +490,40 @@ fn a_wrong_cloudflare_entry_is_bypassed_by_one_verified_for_the_name() {
     assert_eq!(ctl.steer("b.example", &[wrong]), None, "only protected names");
     assert_eq!(gate.check(1, "x.a.example", "104.16.0.2", 3)["result"], "block", "the gate still checks the wrong entry");
     ctl.invalidate();
-    assert_eq!(ctl.steer("x.a.example", &[wrong]), None, "a network change forgets the exits");
+    assert_eq!(ctl.steer("x.a.example", &[wrong]), Some(vec![right]),
+               "a network change, wake-up or reconnect keeps the observed exits (§113)");
+    ctl.update(EgressConfig { prefetch: Some(1), ..config });
+    assert_eq!(ctl.steer("x.a.example", &[wrong]), Some(vec![right]),
+               "each tunnel launch sends the configuration again: the observed exits stay");
+}
+
+#[test]
+fn a_sibling_name_is_steered_before_its_first_connection_without_other_traffic() {
+    // §113: x.a.example was refused at the wrong entry and no other site was
+    // opened since. y.a.example resolves to the same entry: the search starts
+    // from the DNS answer, tries an entry another protected answer carried,
+    // and the next answer points there, before any connection of y is refused.
+    let dir = TestDirectory::new();
+    let sock = dir.0.join("egress.sock");
+    let (hook, seen) = exits(&[("104.16.0.1", Some("ZZ")), ("104.16.0.2", Some("YY"))]);
+    let config = EgressConfig { enabled: true, prefetch: Some(0), groups: vec![Group { unverified: Unverified::WhenWrong, ..rule(1, &["a.example"], &["ZZ"]) }], ..Default::default() };
+    let ctl = Controller::start(&sock, config, hook).unwrap();
+    let (mut gate, _) = Peer::connect(&sock);
+    let right: std::net::Ipv4Addr = "104.16.0.1".parse().unwrap();
+    let wrong: std::net::Ipv4Addr = "104.16.0.2".parse().unwrap();
+    assert_eq!(gate.check(1, "x.a.example", "104.16.0.2", 1)["result"], "block");
+    assert_eq!(ctl.steer("www.a.example", &[right]), None, "unknown exit: the answer stays");
+    ctl.invalidate();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if ctl.steer("y.a.example", &[wrong]) == Some(vec![right]) { break; }
+        assert!(std::time::Instant::now() < deadline, "no entry found for the sibling: {}", ctl.status_json());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let probes = seen.lock().unwrap();
+    assert!(probes.iter().any(|r| r.host == "y.a.example" && r.connect_ip == Some(IpAddr::V4(right))));
+    assert!(!probes.iter().any(|r| r.host == "y.a.example" && r.connect_ip == Some(IpAddr::V4(wrong))),
+            "the entry known wrong is not probed again");
 }
 
 #[test]

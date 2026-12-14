@@ -12,6 +12,28 @@ pub(super) fn is_retry_wait(line: &str) -> bool {
         && remaining.strip_suffix('s').is_some_and(|value| value.parse::<u32>().is_ok())
 }
 
+/// OpenConnect's own words when the tunnel's transport goes down or is
+/// renewed (DESIGN §114). Only the last 40 lines are kept otherwise, so a
+/// reconnect a minute later left no trace of why it happened. None of these
+/// lines carries a host name, a cookie or a user name.
+pub(super) fn transport_event(line: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "CSTP Dead Peer Detection detected dead peer!", "DTLS Dead Peer Detection detected dead peer!",
+        "CSTP rekey due", "DTLS rekey due", "DTLS Rehandshake failed; reconnecting.", "Idle timeout",
+        "Reconnect failed", "CSTP reconnect failed", "Failed to send keepalive request. Expect disconnect",
+    ];
+    const PREFIX: &[&str] = &["Server terminated connection", "Read error on ", "Write error on "];
+    EXACT.contains(&line) || PREFIX.iter().any(|prefix| line.starts_with(prefix))
+}
+
+/// The same line again this soon is not logged again: an outage retried
+/// every few seconds must not fill the log (AGENTS.md: logs are bounded).
+pub(super) const TRANSPORT_EVENT_REPEAT: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub(super) fn log_transport_event(last: &Option<(String, std::time::Instant)>, line: &str, now: std::time::Instant) -> bool {
+    last.as_ref().is_none_or(|(seen, at)| seen != line || now.duration_since(*at) >= TRANSPORT_EVENT_REPEAT)
+}
+
 /// OpenConnect 9.21 prepares the script environment when it creates the
 /// tunnel, but negotiates a new option list on each successful CSTP CONNECT.
 #[derive(Default)]
@@ -92,6 +114,25 @@ impl CstpDns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openconnect_transport_events_are_recognised_and_not_repeated() {
+        for line in ["CSTP Dead Peer Detection detected dead peer!", "CSTP rekey due",
+                     "Server terminated connection (idle timeout)", "Read error on SSL session: The TLS connection was non-properly terminated.",
+                     "Write error on SSL session: Error in the push function.", "DTLS Dead Peer Detection detected dead peer!"] {
+            assert!(transport_event(line), "{line}");
+        }
+        for line in ["Got CSTP Keepalive", "Send CSTP DPD", CONNECT_REQUEST, "CSTP connected. DPD 30, Keepalive 20", "sleep 5s, remaining timeout 300s"] {
+            assert!(!transport_event(line), "{line}");
+        }
+        let now = std::time::Instant::now();
+        let dead = "CSTP Dead Peer Detection detected dead peer!";
+        assert!(log_transport_event(&None, dead, now));
+        let last = Some((dead.to_owned(), now));
+        assert!(!log_transport_event(&last, dead, now + std::time::Duration::from_secs(5)), "a retry loop logs once a minute");
+        assert!(log_transport_event(&last, "CSTP rekey due", now), "a different cause is logged at once");
+        assert!(log_transport_event(&last, dead, now + TRANSPORT_EVENT_REPEAT));
+    }
 
     #[test]
     fn only_complete_negotiations_supply_dns_and_withdrawal_is_explicit() {

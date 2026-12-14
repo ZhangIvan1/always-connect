@@ -58,7 +58,13 @@ wait $up
 trap - TERM
 # FAKE_INTERNAL_RECONNECT=1: lose the session once and get it back inside
 # this process, as openconnect does after a network change (§28.1).
+# FAKE_RECONNECT_CAUSE: what openconnect says before such a reconnect
+# (e.g. its dead-peer line), said twice like a retry would (§114).
 if [ -n "${FAKE_INTERNAL_RECONNECT:-}" ]; then
+  if [ -n "${FAKE_RECONNECT_CAUSE:-}" ]; then
+    echo "$FAKE_RECONNECT_CAUSE" >&2
+    echo "$FAKE_RECONNECT_CAUSE" >&2
+  fi
   reason=attempt-reconnect /bin/sh -c "$script"
   sleep 1
   reason=reconnect /bin/sh -c "$script"

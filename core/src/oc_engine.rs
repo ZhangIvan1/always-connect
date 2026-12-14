@@ -452,6 +452,8 @@ struct Core {
     out_buffer: Vec<u8>,
     err_buffer: Vec<u8>,
     tail: Vec<String>,
+    /// The last transport event logged, to keep a retry loop quiet (§114).
+    transport_logged: Option<(String, Instant)>,
     credential_sent_at: Option<Instant>,
     last_credential_wait: f64,
     unanswered_since: Option<Instant>,
@@ -581,6 +583,7 @@ impl Engine {
                 out_buffer: Vec::new(),
                 err_buffer: Vec::new(),
                 tail: Vec::new(),
+                transport_logged: None,
                 credential_sent_at: None,
                 last_credential_wait: 0.0,
                 unanswered_since: None,

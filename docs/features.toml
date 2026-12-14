@@ -61,7 +61,7 @@ mac_proof = "H1"
 [[feature]]
 id = "own-connection"
 title = "自建连接与证书转接"
-design = ["23", "26", "45", "91", "102.3", "102.4", "104", "105.1"]
+design = ["23", "26", "45", "91", "102.3", "102.4", "104", "105.1", "114"]
 settings = "账号页选择证书、连接页选择模式"
 panel = "连接开关、转接阶段、连接错误与组件重装提示"
 panel_status = ["state", "stateLine", "gatewayTrustFailed", "loginProtectionNotice", "lastError"]
@@ -136,7 +136,7 @@ mac_proof = "L68"
 [[feature]]
 id = "egress"
 title = "出口保护"
-design = ["66", "71", "76", "77", "89.1", "91", "94.4", "94.6", "94.13", "105.3"]
+design = ["66", "71", "76", "77", "89.1", "91", "94.4", "94.6", "94.13", "105.3", "113"]
 settings = "出口保护页及检查方式"
 panel = "保护开关、状态、保护所用代理名称和拦截通知"
 panel_status = ["egressActiveNow", "egressLine", "egressLevel", "egressNotices"]

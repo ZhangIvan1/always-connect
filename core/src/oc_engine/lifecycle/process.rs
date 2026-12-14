@@ -398,6 +398,13 @@ impl Shared {
             return;
         }
         let redacted = redact(line);
+        if cstp_dns::transport_event(line) {
+            let now = Instant::now();
+            if cstp_dns::log_transport_event(&c.transport_logged, &redacted, now) {
+                crate::network_guard::log(&format!("[engine] openconnect: {redacted}"));
+                c.transport_logged = Some((redacted.clone(), now));
+            }
+        }
         if c.config.debug_child_output {
             let _ = std::io::stderr().write_all(format!("CHILD {}: {}\n", if stdout { "out" } else { "err" }, redacted).as_bytes());
         }
