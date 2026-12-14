@@ -551,6 +551,61 @@ fn custom_proxy_doh_answer_reaches_socks5_as_the_answered_address() {
 }
 
 #[test]
+fn a_proxy_dns_answer_past_its_lifetime_keeps_serving_for_a_while() {
+    // 2026-12-14: browsers reused a proxy DNS answer minutes after its TTL
+    // and got "应答已过期，请重新打开网页" (DESIGN §112.8).
+    let now = Instant::now();
+    assert!(pin_usable(now + Duration::from_secs(5), now));
+    assert!(pin_usable(now, now + Duration::from_secs(5 * 60)));
+    assert!(!pin_usable(now, now + STALE_PIN_FOR + Duration::from_secs(1)));
+
+    let site = origin();
+    let proxy = socks_proxy(site.address, Behaviour::default());
+    let server = format!("proxy:0 socks5 127.0.0.1 {}", proxy.port);
+    let r = rig(&list(&[
+        &server,
+        r#"proxydns:0 {"primary":"https://dns.example/dns-query","doh":true}"#,
+        "via:0:full:site.example",
+    ]));
+    let (_, policy) = r.routing.dns_for_name("site.example").expect("the custom DoH policy");
+    let fake = r.routing.answer_with_dns("site.example", &policy, Some(Ipv4Addr::new(203, 0, 113, 7)), 30).unwrap();
+    // Five minutes past its 30 s lifetime (skipped right after boot).
+    let Some(expired) = Instant::now().checked_sub(Duration::from_secs(5 * 60)) else { return };
+    {
+        let mut pool = r.routing.pool.lock().unwrap();
+        let entry = pool.by_offset.get_mut(&(u32::from(fake) - FAKE_BASE)).unwrap();
+        entry.pin.as_mut().unwrap().expires = expired;
+    }
+    round_trip(&mut r.open_address(SocketAddrV4::new(fake, 443)), "");
+    assert_eq!(proxy.asked.recv_timeout(Duration::from_secs(5)).unwrap(), "203.0.113.7:443");
+    assert!(r.routing.recent_notice().is_none());
+}
+
+#[test]
+fn the_tunnels_own_addresses_and_multicast_are_not_reported_as_sites() {
+    // 2026-12-14: twenty "经代理打开 198.19.255.249 失败" in four hours, the
+    // tunnel's own address, shown as "有网站打不开" (DESIGN §112.7).
+    use crate::route_owner::proxy::{LOCAL, PEER, PROBE};
+    for ip in [LOCAL, PEER, PROBE, Ipv4Addr::new(224, 0, 0, 251), Ipv4Addr::BROADCAST] {
+        assert!(not_a_site(ip), "{ip}");
+    }
+    assert!(!not_a_site(Ipv4Addr::new(198, 19, 128, 5)));
+    assert!(!not_a_site(Ipv4Addr::new(203, 0, 113, 7)));
+
+    let r = rig(&list(&["proxy:0 socks5 127.0.0.1 9", "via:0:full:site.example"]));
+    refused(r.open_address(SocketAddrV4::new(LOCAL, 443)));
+    assert!(r.routing.recent_notice().is_none());
+    // A record the service no longer has (it restarted) is logged, not shown:
+    // the application asks again within a minute.
+    let forgotten = Ipv4Addr::new(198, 19, 128, 200);
+    refused(r.open_address(SocketAddrV4::new(forgotten, 443)));
+    assert!(r.routing.recent_notice().is_none());
+    // A real site the person waits for still is.
+    r.routing.refused(Ipv4Addr::new(203, 0, 113, 7), "site.example", "代理拒绝了用户名或密码");
+    assert!(r.routing.recent_notice().is_some_and(|n| n.contains("site.example")));
+}
+
+#[test]
 fn passwords_reach_socks5_and_http_proxies() {
     let site = origin();
     let socks = socks_proxy(site.address, Behaviour { password: Some(("alice", "s3cret:pw")), ..Default::default() });

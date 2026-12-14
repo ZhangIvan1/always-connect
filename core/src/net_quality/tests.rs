@@ -35,10 +35,12 @@ fn office_wifi_of_2026_12_14_blames_the_wifi_only() {
     let v = evaluate(&w, &vpn_wifi(), true);
     assert_eq!(v.level, "slow");
     assert_eq!(v.root, Some("local"));
-    assert_eq!(v.headline, "慢在本机 Wi-Fi");
-    assert_eq!(v.advice.as_deref(), Some("到路由器 115 ms（正常 10 ms 内）。信号不弱，多半是人多拥挤，可接网线或换网络。"));
+    assert_eq!(v.headline, "Wi-Fi 慢");
+    assert_eq!(v.subtitle.as_deref(), Some("问题在本机网络，VPN 和代理本身正常"));
+    assert_eq!(v.advice.as_deref(), Some("到路由器要 115 ms，正常应在 10 ms 内。信号不差，多半是这里人多、路由器忙；插网线或换个 Wi-Fi 会好。"));
+    assert_eq!(v.action, Some(Action { kind: "wifi", title: "打开 Wi-Fi 设置".into() }));
     assert_eq!(v.local.level, "slow");
-    assert_eq!(v.local.text, "Wi-Fi 115 ms");
+    assert_eq!((v.local.name.as_str(), v.local.text.as_str()), ("Wi-Fi", "115 ms"));
     assert_eq!(v.exit.level, "dragged");
     assert_eq!(v.tunnel.as_ref().unwrap().level, "dragged");
     assert_eq!(v.proxy.as_ref().unwrap().level, "dragged");
@@ -49,8 +51,10 @@ fn office_wifi_of_2026_12_14_blames_the_wifi_only() {
 fn a_healthy_network_says_so() {
     let w = window(&all(&[4.0, 3.0, 5.0]), &all(&[38.0, 40.0, 36.0]), &all(&[72.0, 70.0, 75.0]));
     let v = evaluate(&w, &vpn_wifi(), true);
-    assert_eq!((v.level, v.root, v.headline.as_str(), v.advice), ("ok", None, "网络正常", None));
-    assert_eq!(v.local.text, "Wi-Fi 4 ms");
+    assert_eq!((v.level, v.root, v.headline.as_str(), v.advice, v.action), ("ok", None, "网络良好", None, None));
+    assert_eq!(v.subtitle, None);
+    assert_eq!(v.local.text, "4 ms");
+    assert_eq!(v.exit.name, "外网出口");
     assert_eq!(v.exit.text, "38 ms");
     assert_eq!(v.tunnel.unwrap().text, "72 ms");
     assert_eq!(v.proxy.unwrap().text, "109 ms");
@@ -62,7 +66,7 @@ fn a_router_that_never_answers_pings_is_not_an_alarm() {
     let v = evaluate(&w, &vpn_wifi(), true);
     assert_eq!(v.level, "ok");
     assert_eq!(v.local.level, "unknown");
-    assert_eq!(v.local.text, "Wi-Fi");
+    assert_eq!((v.local.name.as_str(), v.local.text.as_str()), ("Wi-Fi", "测不到"));
     assert!(v.local.help.contains("不回应 ping"));
 }
 
@@ -81,6 +85,7 @@ fn a_lost_wifi_drags_everything_behind_it() {
     req.proxy = Some(ProxyIn { level: "fail".into(), millis: None, text: "连接超时".into() });
     let v = evaluate(&w, &req, true);
     assert_eq!((v.level, v.root, v.headline.as_str()), ("down", Some("local"), "本机网络不通"));
+    assert_eq!(v.action.map(|a| a.kind), Some("wifi"));
     assert_eq!(v.exit.level, "dragged");
     assert_eq!(v.tunnel.unwrap().level, "dragged");
     assert_eq!(v.proxy.unwrap().level, "dragged");
@@ -91,7 +96,9 @@ fn a_slow_tunnel_is_blamed_on_the_tunnel() {
     let w = window(&all(&[4.0, 3.0, 5.0]), &all(&[40.0, 42.0, 38.0]), &all(&[900.0, 950.0, 880.0]));
     let v = evaluate(&w, &vpn_wifi(), true);
     assert_eq!((v.level, v.root, v.headline.as_str()), ("slow", Some("tunnel"), "Cisco 隧道慢"));
-    assert_eq!(v.advice.as_deref(), Some("Wi-Fi 和外网出口都正常，隧道多出 860 ms，可能是 VPN 服务器忙；直连和代理的网站不受影响。"));
+    assert_eq!(v.subtitle.as_deref(), Some("问题在 VPN，Wi-Fi 和外网正常"));
+    assert_eq!(v.advice.as_deref(), Some("隧道比外网多花 860 ms，可能是 VPN 服务器忙。直连和代理的网站不受影响；一直这样可以断开重连 Cisco。"));
+    assert_eq!(v.action, None);
     assert_eq!(v.exit.level, "ok");
     assert_eq!(v.local.level, "ok");
 }
@@ -118,8 +125,9 @@ fn a_gateway_refusing_side_connections_is_unknown_while_the_tunnel_works() {
 fn a_slow_exit_is_blamed_on_the_exit() {
     let w = window(&all(&[4.0, 3.0, 5.0]), &all(&[450.0, 470.0, 430.0]), &all(&[480.0, 500.0, 470.0]));
     let v = evaluate(&w, &vpn_wifi(), true);
-    assert_eq!((v.level, v.root, v.headline.as_str()), ("slow", Some("exit"), "慢在外网出口"));
-    assert_eq!(v.advice.as_deref(), Some("Wi-Fi 正常，到 VPN 网关 450 ms，是办公室出口或运营商的问题。"));
+    assert_eq!((v.level, v.root, v.headline.as_str()), ("slow", Some("exit"), "外网出口慢"));
+    assert_eq!(v.subtitle.as_deref(), Some("问题在办公室出口或运营商，不是 VPN"));
+    assert_eq!(v.advice.as_deref(), Some("Wi-Fi 正常，出了路由器到 VPN 网关要 450 ms，VPN、代理和直连的网站都会跟着慢；换个网络（比如手机热点）会好。"));
     assert_eq!(v.tunnel.unwrap().level, "dragged");
 }
 
@@ -130,18 +138,25 @@ fn a_dead_proxy_leaves_the_rest_alone() {
     req.proxy = Some(ProxyIn { level: "fail".into(), millis: None, text: "连接超时".into() });
     let v = evaluate(&w, &req, true);
     assert_eq!((v.level, v.root, v.headline.as_str()), ("down", Some("proxy"), "代理连不上"));
+    assert_eq!(v.advice.as_deref(), Some("代理服务器没有回应。Cisco 和直连的网站正常；到 设置 → 分流代理 检查这个代理。"));
+    assert_eq!(v.action, Some(Action { kind: "proxy", title: "代理设置".into() }));
     assert_eq!(v.proxy.unwrap().text, "连不上");
     assert_eq!(v.tunnel.unwrap().level, "ok");
 }
 
 #[test]
-fn a_dns_failure_is_the_last_thing_checked() {
+fn one_sites_failure_is_a_quiet_line_not_the_networks_state() {
+    // 2026-12-14: one site's failure turned the whole card into "有网站打不开"
+    // while every segment was fine (DESIGN §112.7).
     let w = window(&all(&[4.0, 3.0, 5.0]), &all(&[38.0, 40.0, 36.0]), &all(&[72.0, 70.0, 75.0]));
     let mut req = vpn_wifi();
     req.dns = Some("最近一分钟，example.com 查询失败：自定义 DNS 未返回有效应答".into());
     let v = evaluate(&w, &req, true);
-    assert_eq!((v.level, v.root, v.headline.as_str()), ("slow", Some("dns"), "有网站查不到地址"));
-    assert_eq!(v.advice, req.dns);
+    assert_eq!((v.level, v.root, v.headline.as_str()), ("ok", None, "网络良好"));
+    assert_eq!(v.note.as_deref(), Some("刚才 example.com 查询失败：自定义 DNS 未返回有效应答；一直这样可以到 设置 → 分流代理 给这个代理换个 DNS"));
+    req.dns = Some("最近一分钟，经代理打开 site.example 失败：代理拒绝了用户名或密码".into());
+    assert_eq!(evaluate(&w, &req, true).note.as_deref(),
+               Some("刚才经代理打开 site.example 失败：代理拒绝了用户名或密码；到 设置 → 分流代理 检查这个代理的用户名和密码"));
 }
 
 #[test]
@@ -151,13 +166,14 @@ fn wired_and_weak_signal_wording() {
     req.wired = true;
     req.rssi = None;
     let v = evaluate(&w, &req, true);
-    assert_eq!(v.headline, "慢在本机网络");
-    assert_eq!(v.local.text, "有线 85 ms");
-    assert_eq!(v.advice.as_deref(), Some("到路由器 85 ms（正常 10 ms 内），检查网线和交换机。"));
+    assert_eq!(v.headline, "本机网络慢");
+    assert_eq!((v.local.name.as_str(), v.local.text.as_str()), ("有线", "85 ms"));
+    assert_eq!(v.advice.as_deref(), Some("到路由器要 85 ms，正常应在 10 ms 内。检查网线和交换机。"));
+    assert_eq!(v.action, Some(Action { kind: "network", title: "打开网络设置".into() }));
     req.wired = false;
     req.rssi = Some(-75);
     let v = evaluate(&w, &req, true);
-    assert_eq!(v.advice.as_deref(), Some("到路由器 85 ms（正常 10 ms 内），Wi-Fi 信号弱（-75 dBm），靠近路由器或接网线。"));
+    assert_eq!(v.advice.as_deref(), Some("到路由器要 85 ms，正常应在 10 ms 内。Wi-Fi 信号弱（-75 dBm），靠近路由器或插网线会好。"));
 }
 
 #[test]
@@ -173,12 +189,12 @@ fn proxy_only_uses_direct_sites_for_the_exit() {
 #[test]
 fn nothing_measured_yet_is_pending() {
     let v = evaluate(&Window::default(), &vpn_wifi(), true);
-    assert_eq!(v.headline, "网络正常"); // the proxy's own check already answered
+    assert_eq!(v.headline, "网络良好"); // the proxy's own check already answered
     let mut req = vpn_wifi();
     req.proxy = None;
     let v = evaluate(&Window::default(), &req, true);
     assert_eq!((v.level, v.headline.as_str()), ("pending", "检测中…"));
-    assert_eq!(v.local.text, "Wi-Fi …");
+    assert_eq!((v.local.name.as_str(), v.local.text.as_str()), ("Wi-Fi", "…"));
 }
 
 #[test]
@@ -248,16 +264,24 @@ fn checkup_row_wording() {
     let row = checkup_row(&evaluate(&w, &vpn_wifi(), true));
     assert_eq!(row["passed"], false);
     assert_eq!(row["warning"], true);
-    assert_eq!(row["detail"], "慢在本机 Wi-Fi：Wi-Fi 115 ms · 外网出口 200 ms · Cisco 230 ms · 代理 109 ms。到路由器 115 ms（正常 10 ms 内）。信号不弱，多半是人多拥挤，可接网线或换网络。");
+    assert_eq!(row["detail"], "Wi-Fi 慢：Wi-Fi 115 ms · 外网出口 200 ms · Cisco 230 ms · 代理 109 ms。问题在本机网络，VPN 和代理本身正常。到路由器要 115 ms，正常应在 10 ms 内。信号不差，多半是这里人多、路由器忙；插网线或换个 Wi-Fi 会好。");
     let w = window(&all(&[4.0]), &all(&[38.0]), &all(&[72.0]));
     let row = checkup_row(&evaluate(&w, &vpn_wifi(), true));
     assert_eq!((row["passed"].as_bool(), row["warning"].as_bool()), (Some(true), Some(false)));
 }
 
 #[test]
-fn a_proxy_failure_on_the_notice_line_is_not_called_dns() {
+fn a_proxy_interface_that_passes_nothing_is_the_proxys_fault() {
     let w = window(&all(&[4.0]), &all(&[38.0]), &all(&[72.0]));
     let mut req = vpn_wifi();
-    req.dns = Some("最近一分钟，代理转发没能接通".into());
-    assert_eq!(evaluate(&w, &req, true).headline, "有网站打不开");
+    req.dns = Some(crate::proxy_only::REDIRECT_FAILED.to_string());
+    let v = evaluate(&w, &req, true);
+    assert_eq!((v.level, v.root, v.headline.as_str()), ("down", Some("proxy"), "代理没接通"));
+    assert_eq!(v.proxy.unwrap().level, "down");
+    assert_eq!(v.note, None);
+    // Without proxies on the card it stays a quiet line.
+    req.proxy = None;
+    let v = evaluate(&w, &req, true);
+    assert_eq!(v.level, "ok");
+    assert!(v.note.is_some());
 }

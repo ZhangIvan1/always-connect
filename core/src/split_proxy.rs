@@ -66,11 +66,30 @@ const MAX_NAMES: usize = 8192;
 const MAX_PROXIES: usize = 64;
 /// A failure is shown on the panel this long and logged once per this.
 const NOTICE_FOR: Duration = Duration::from_secs(60);
+/// A proxy DNS answer an application still uses after its lifetime keeps
+/// serving this long (serve-stale, RFC 8767): the application re-asks soon
+/// and gets a fresh one, instead of a refused page (DESIGN §112.8).
+const STALE_PIN_FOR: Duration = Duration::from_secs(30 * 60);
 /// How long a proxy's last success or failure is reported (§69.8).
 const HEALTH_FOR: Duration = Duration::from_secs(600);
 
 pub fn is_fake(ip: Ipv4Addr) -> bool {
     u32::from(ip) & !(FAKE_SIZE - 1) == FAKE_BASE
+}
+
+/// A pinned proxy DNS answer still serves: within its lifetime, or past it
+/// by less than `STALE_PIN_FOR`.
+fn pin_usable(expires: Instant, now: Instant) -> bool {
+    expires >= now || now.duration_since(expires) < STALE_PIN_FOR
+}
+
+/// Not a website: the proxy tunnel's own /29 (its address, its peer, the
+/// self-test target) and multicast or broadcast. Some program on the Mac
+/// connects to these now and then; refusing them is right, reporting
+/// them as "a site failed" was not (DESIGN §112.7).
+pub fn not_a_site(ip: Ipv4Addr) -> bool {
+    (is_fake(ip) && u32::from(ip) - FAKE_BASE > FAKE_LAST_OFFSET)
+        || ip.is_multicast() || ip.is_broadcast() || ip.is_unspecified()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -930,9 +949,10 @@ impl Routing {
             let (name, addresses, pin) = self.pool.lock().unwrap().entry(ip, now)
                 .ok_or_else(|| (ip.to_string(), "这个地址的记录已过期，请重新打开网页".to_owned()))?;
             let pin = match (table.dns_for_name(&name), pin) {
-                (Some((_, policy)), Some(pin)) if pin.expires >= now && pin.policy.ptr_eq(&Arc::downgrade(policy)) => pin.ip,
+                (Some((_, policy)), Some(pin))
+                    if pin.policy.ptr_eq(&Arc::downgrade(policy)) && pin_usable(pin.expires, now) => pin.ip,
                 (None, None) => None,
-                _ => return Err((name, "代理的 DNS 设置已变化或应答已过期，请重新打开网页".into())),
+                _ => return Err((name, "代理的 DNS 设置刚改过，请重新打开网页".into())),
             };
             if let Some(n) = table.route_target(&name, &addresses, true) {
                 let server = self.resolve_server(n).map_err(|reason| (name.clone(), reason))?;
@@ -966,17 +986,34 @@ impl Routing {
         })
     }
 
-    pub(crate) fn failed(&self, site: &str, reason: &str) {
+    /// A connection to `ip` was refused: shown on the panel only when it
+    /// is a real site the person may be waiting for. Not-a-site addresses
+    /// are dropped silently; an address whose record is gone (the service
+    /// restarted while an application still held it) is only logged, the
+    /// application asks again within a minute (DESIGN §112.7).
+    pub(crate) fn refused(&self, ip: Ipv4Addr, site: &str, reason: &str) {
+        if not_a_site(ip) { return; }
+        if is_fake(ip) && self.name_for(ip).is_none() {
+            self.log_once(site, reason);
+            return;
+        }
+        self.failed(site, reason);
+    }
+
+    fn log_once(&self, site: &str, reason: &str) {
         let now = Instant::now();
-        let text = format!("经代理打开 {site} 失败：{reason}");
-        *self.notice.lock().unwrap() = Some((now, text.clone()));
         let mut logged = self.logged.lock().unwrap();
         if logged.len() > 256 { logged.retain(|_, at| now.duration_since(*at) < NOTICE_FOR); }
         let key = format!("{site}\u{0}{reason}");
         if logged.get(&key).is_none_or(|at| now.duration_since(*at) >= NOTICE_FOR) {
             logged.insert(key, now);
-            crate::network_guard::log(&format!("split proxy: {text}"));
+            crate::network_guard::log(&format!("split proxy: 经代理打开 {site} 失败：{reason}"));
         }
+    }
+
+    pub(crate) fn failed(&self, site: &str, reason: &str) {
+        *self.notice.lock().unwrap() = Some((Instant::now(), format!("经代理打开 {site} 失败：{reason}")));
+        self.log_once(site, reason);
     }
 
     /// The latest failure within the last minute, for the panel.

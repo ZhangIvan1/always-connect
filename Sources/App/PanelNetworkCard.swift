@@ -10,21 +10,32 @@ private func ac_net_quality_checkup(_ request: UnsafePointer<CChar>) -> UnsafeMu
 @_silgen_name("ac_string_free")
 private func net_quality_string_free(_ s: UnsafeMutablePointer<CChar>?)
 
-/// The speed card's health (spec/panel-network-quality.md, DESIGN
-/// §一百一十二): which segment is at fault, judged in Rust.
+/// The panel's network health (spec/panel-network-quality.md, DESIGN
+/// §一百一十二): which segment is at fault and what to do, judged and
+/// worded in Rust; drawn by PanelPathCard.
 struct NetVerdict: Codable, Equatable {
     struct Seg: Codable, Equatable {
         /// pending, ok, slow, down, dragged or unknown.
         var level: String
+        var name: String
+        /// The value only: "4 ms", "不通", "测不到", "…".
         var text: String
         var help: String
     }
+    struct Action: Codable, Equatable {
+        /// wifi, network or proxy.
+        var kind: String
+        var title: String
+    }
     /// pending, ok, slow or down.
     var level: String
-    /// local, exit, tunnel, proxy or dns.
+    /// local, exit, tunnel or proxy.
     var root: String?
     var headline: String
+    var subtitle: String?
     var advice: String?
+    var action: Action?
+    var note: String?
     var local: Seg
     var exit: Seg
     var tunnel: Seg?
@@ -32,6 +43,14 @@ struct NetVerdict: Codable, Equatable {
 
     /// The Cisco row's own words: only a tunnel that is itself down.
     var tunnelDown: Bool { root == "tunnel" && tunnel?.level == "down" }
+
+    /// Before the first answer: the path's shape, nothing measured yet.
+    static func pending(vpn: Bool, proxy: Bool) -> NetVerdict {
+        let seg = { (name: String) in Seg(level: "pending", name: name, text: "…", help: "检测中") }
+        return NetVerdict(level: "pending", root: nil, headline: "检测中…", subtitle: nil, advice: nil, action: nil, note: nil,
+                          local: seg("Wi-Fi"), exit: seg("外网出口"), tunnel: vpn ? seg("Cisco") : nil,
+                          proxy: proxy ? seg("代理") : nil)
+    }
 }
 
 /// One request to the Rust core; the panel's own knowledge of the moment.
@@ -132,116 +151,6 @@ final class NetworkQuality: ObservableObject {
 
     /// The probe hosts the panel already used (§69.8).
     static var hosts: [String] { ConnectionCheck.probes.compactMap(\.host) }
-}
-
-/// 网速 (DESIGN.md §45.4) with the network's health (C version,
-/// maintainer 2026-12-14): a verdict line on top, a round-trip line under
-/// each column, one line of advice when something is wrong.
-struct PanelSpeedCard: View {
-    var totals: PanelSpeed.Totals?
-    var verdict: NetVerdict?
-    var showCisco: Bool
-    var showProxy: Bool
-    var open: () -> Void
-
-    var body: some View {
-        Button(action: open) {
-            VStack(alignment: .leading, spacing: 7) {
-                headlineRow
-                HStack(alignment: .top, spacing: 10) {
-                    if showCisco {
-                        column("Cisco", color: .green, totals?.vpn, verdict?.tunnel)
-                        Divider().frame(height: 54)
-                    }
-                    if showProxy {
-                        column("代理", color: .purple, totals.map { $0.proxy ?? [0, 0] }, verdict?.proxy)
-                        Divider().frame(height: 54)
-                    }
-                    column("直连", color: .orange, totals?.direct, verdict?.exit)
-                }
-                if let advice = verdict?.advice {
-                    Text(advice)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 12).padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.06)))
-    }
-
-    private var headlineRow: some View {
-        let level = verdict?.level ?? "pending"
-        let tint = Self.color(level)
-        return HStack(spacing: 6) {
-            Circle().fill(tint).frame(width: 7, height: 7)
-            Text(verdict?.headline ?? "检测中…")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(level == "ok" || level == "pending" ? Color.primary : tint)
-                .lineLimit(1)
-            Spacer(minLength: 6)
-            if let local = verdict?.local {
-                Text(local.text)
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(local.level == "slow" || local.level == "down" ? Self.color(local.level) : .secondary)
-                    .lineLimit(1)
-                    .help(local.help)
-            }
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
-        }
-        .help("网络状况与网速；点开看每条连接")
-    }
-
-    private func column(_ title: String, color: Color, _ rate: [Int]?, _ seg: NetVerdict.Seg?) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 5) {
-                Circle().fill(color).frame(width: 6, height: 6)
-                Text(title).font(.caption).foregroundStyle(.secondary)
-            }
-            // Down above up: three columns fit without cutting a number.
-            Text("↓ " + (rate.map { PanelSpeed.text($0[0]) } ?? "…"))
-                .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            Text("↑ " + (rate.map { PanelSpeed.text($0[1]) } ?? "…"))
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            latency(seg)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder private func latency(_ seg: NetVerdict.Seg?) -> some View {
-        let level = seg?.level ?? "pending"
-        HStack(spacing: 4) {
-            if level == "dragged" {
-                Circle().stroke(Color.secondary, lineWidth: 1).frame(width: 6, height: 6)
-            } else {
-                Circle().fill(Self.color(level)).frame(width: 6, height: 6)
-            }
-            Text(seg?.text ?? "…")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(level == "slow" || level == "down" ? Self.color(level) : .secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-        }
-        .help(seg?.help ?? "")
-    }
-
-    static func color(_ level: String) -> Color {
-        switch level {
-        case "ok": return .green
-        case "slow": return .orange
-        case "down": return .red
-        default: return Color.secondary.opacity(0.6)
-        }
-    }
 }
 
 extension HelperClient {
