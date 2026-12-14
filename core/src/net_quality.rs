@@ -62,22 +62,40 @@ pub struct ProxyIn {
     pub text: String,
 }
 
+/// One node of the path card: its name, its value, the hover line.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct Seg {
     /// pending, ok, slow, down, dragged or unknown.
     pub level: &'static str,
+    pub name: String,
+    /// The value only: "4 ms", "不通", "测不到", "…".
     pub text: String,
     pub help: String,
+}
+
+/// The one thing the person can do about it, as a button.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct Action {
+    /// wifi, network or proxy: what the App opens.
+    pub kind: &'static str,
+    pub title: String,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct Verdict {
     /// pending, ok, slow or down.
     pub level: &'static str,
-    /// local, exit, tunnel, proxy or dns.
+    /// local, exit, tunnel or proxy: the segment at fault.
     pub root: Option<&'static str>,
     pub headline: String,
+    /// Where the problem is, in one line.
+    pub subtitle: Option<String>,
+    /// What to do about it.
     pub advice: Option<String>,
+    pub action: Option<Action>,
+    /// A recent failure of one site that is not the network's: a quiet
+    /// line, never the headline (DESIGN §112.7).
+    pub note: Option<String>,
     pub local: Seg,
     pub exit: Seg,
     pub tunnel: Option<Seg>,
@@ -178,6 +196,8 @@ impl Seg {
     fn spaced(mut self) -> Seg { self.text = spaced(&self.text); self.help = spaced(&self.help); self }
 }
 
+fn action(kind: &'static str, title: &str) -> Option<Action> { Some(Action { kind, title: title.to_owned() }) }
+
 fn local_own(s: &Stats, answered_before: bool, measurable: bool) -> Own {
     if !measurable { return Own::Unknown; }
     if s.n == 0 { return Own::Pending; }
@@ -248,7 +268,11 @@ fn evaluate(w: &Window, req: &Request, router_found: bool) -> Verdict {
     let mut local = local_own(&ls, w.router_answered, router_found);
     let mut exit = exit_own(&es, ls.median.filter(|_| local != Own::Unknown), exit_measurable);
     let tunnel = req.vpn.then(|| tunnel_own(&ts, es.median.filter(|_| exit == Own::Ok || exit == Own::Slow)));
-    let proxy = req.proxy.as_ref().map(proxy_own);
+    // The proxy interface itself is not passing traffic (the same line
+    // carries it): every proxied site is down, whatever the server says.
+    let redirect_broken = req.proxy.is_some()
+        && req.dns.as_deref().is_some_and(|d| d.contains(crate::proxy_only::REDIRECT_FAILED_LEAD));
+    let proxy = req.proxy.as_ref().map(|p| if redirect_broken { Own::Down } else { proxy_own(p) });
     // Traffic that flows proves the hop under it: a router that stops
     // answering pings, or a gateway that refuses a side connection
     // (Cisco's own filter), is not down while the tunnel works.
@@ -264,12 +288,6 @@ fn evaluate(w: &Window, req: &Request, router_found: bool) -> Verdict {
     let tunnel_dragged = upstream_bad && (tunnel == Some(Own::Ok) || (upstream_down && tunnel == Some(Own::Down)));
     let proxy_dragged = upstream_bad && (proxy == Some(Own::Ok) || (upstream_down && proxy == Some(Own::Down)));
 
-    let local_label = match local {
-        Own::Pending => format!("{kind} …"),
-        Own::Unknown => kind.to_string(),
-        Own::Down => format!("{kind} 不通"),
-        _ => ls.median.map(|m| format!("{kind} {} ms", ms(m))).unwrap_or_else(|| format!("{kind} …")),
-    };
     let signal = req.rssi.filter(|_| !req.wired).map(|r| format!("；Wi-Fi 信号 {r} dBm")).unwrap_or_default();
     let local_help = if local == Own::Unknown && router_found {
         format!("本机到路由器：路由器不回应 ping，测不到{signal}")
@@ -289,12 +307,14 @@ fn evaluate(w: &Window, req: &Request, router_found: bool) -> Verdict {
     let upstream_word = if local.bad() { local_word } else { "外网出口" };
     let tunnel_seg = tunnel.map(|own| Seg {
         level: level_name(own, tunnel_dragged),
+        name: "Cisco".into(),
         text: seg_text(own, &ts),
         help: format!("经隧道到网站的往返（最近 10 秒）：{}{}", numbers(&ts),
                       if tunnel_dragged { dragged_by(upstream_word) } else { String::new() }),
     });
     let proxy_seg = req.proxy.as_ref().zip(proxy).map(|(p, own)| Seg {
         level: level_name(own, proxy_dragged),
+        name: "代理".into(),
         text: match own {
             Own::Ok => p.millis.map(|m| format!("{m} ms")).unwrap_or_else(|| "正常".into()),
             Own::Slow => "部分打不开".into(),
@@ -305,72 +325,116 @@ fn evaluate(w: &Window, req: &Request, router_found: bool) -> Verdict {
                       if proxy_dragged { dragged_by(upstream_word) } else { String::new() }),
     });
 
-    let (root, headline, advice): (Option<&'static str>, String, Option<String>) = if local.bad() {
+    // Wi-Fi users can switch networks; a wired Mac has its own settings.
+    let network_action = |title: &str| if req.wired || req.physical.is_none() { action("network", "打开网络设置") } else { action("wifi", title) };
+    let others = match (req.vpn, req.proxy.is_some()) {
+        (true, true) => "VPN 和代理本身正常",
+        (true, false) => "VPN 本身正常",
+        (false, true) => "代理本身正常",
+        (false, false) => "",
+    };
+    let (root, headline, subtitle, advice, act): (Option<&'static str>, String, Option<String>, Option<String>, Option<Action>) = if local.bad() {
         let m = ls.median.map(ms).unwrap_or(0);
-        let advice = if local == Own::Down {
-            "路由器没有回应，检查 Wi-Fi 或网线是否连着。".to_string()
-        } else if req.wired {
-            format!("到路由器 {m} ms（正常 10 ms 内），检查网线和交换机。")
+        if local == Own::Down {
+            (Some("local"), "本机网络不通".into(), Some("路由器没有回应".into()),
+             Some("检查 Wi-Fi 是否连着、网线是否插好。".into()), network_action("打开 Wi-Fi 设置"))
         } else {
-            match req.rssi {
-                Some(r) if r >= WEAK_SIGNAL => format!("到路由器 {m} ms（正常 10 ms 内）。信号不弱，多半是人多拥挤，可接网线或换网络。"),
-                Some(r) => format!("到路由器 {m} ms（正常 10 ms 内），Wi-Fi 信号弱（{r} dBm），靠近路由器或接网线。"),
-                None => format!("到路由器 {m} ms（正常 10 ms 内），可接网线或换网络。"),
-            }
-        };
-        let headline = if local == Own::Down { "本机网络不通".to_string() } else { format!("慢在本机{}", if local_word == "Wi-Fi" { "Wi-Fi" } else { "网络" }) };
-        (Some("local"), headline, Some(advice))
+            let lead = format!("到路由器要 {m} ms，正常应在 10 ms 内。");
+            let fix = if req.wired {
+                "检查网线和交换机。".to_string()
+            } else {
+                match req.rssi {
+                    Some(r) if r >= WEAK_SIGNAL => "信号不差，多半是这里人多、路由器忙；插网线或换个 Wi-Fi 会好。".to_string(),
+                    Some(r) => format!("Wi-Fi 信号弱（{r} dBm），靠近路由器或插网线会好。"),
+                    None => "插网线或换个 Wi-Fi 会好。".to_string(),
+                }
+            };
+            let headline = if local_word == "Wi-Fi" { "Wi-Fi 慢" } else { "本机网络慢" };
+            let subtitle = if others.is_empty() { "问题在本机网络".to_string() } else { format!("问题在本机网络，{others}") };
+            (Some("local"), headline.into(), Some(subtitle), Some(lead + &fix), network_action("打开 Wi-Fi 设置"))
+        }
     } else if exit.bad() {
         let lead = if local == Own::Ok { format!("{local_word}正常，") } else { String::new() };
-        let advice = if exit == Own::Down {
-            format!("{lead}但连不上外网。")
+        let subtitle = if req.vpn { "问题在办公室出口或运营商，不是 VPN" } else { "问题在办公室出口或运营商" };
+        if exit == Own::Down {
+            (Some("exit"), "外网不通".into(), Some(subtitle.into()),
+             Some(format!("{lead}但出不去外网。换个网络（比如手机热点）试试；只有这里不通的话，找网络管理员。")),
+             network_action("换个网络"))
         } else {
             let to = if req.vpn { "到 VPN 网关" } else { "到外网" };
-            format!("{lead}{to} {} ms，是办公室出口或运营商的问题。", es.median.map(ms).unwrap_or(0))
-        };
-        (Some("exit"), if exit == Own::Down { "外网出口不通".into() } else { "慢在外网出口".into() }, Some(advice))
+            (Some("exit"), "外网出口慢".into(), Some(subtitle.into()),
+             Some(format!("{lead}出了路由器{to}要 {} ms，VPN、代理和直连的网站都会跟着慢；换个网络（比如手机热点）会好。",
+                          es.median.map(ms).unwrap_or(0))),
+             network_action("换个网络"))
+        }
     } else if tunnel.is_some_and(Own::bad) {
-        let base = if exit == Own::Ok { format!("{local_word}和外网出口都正常") } else { format!("{local_word}正常") };
-        let advice = if tunnel == Some(Own::Down) {
-            format!("隧道里连不上网站，{base}；直连和代理的网站不受影响。")
+        let fine = if exit == Own::Ok { format!("问题在 VPN，{local_word}和外网正常") } else { format!("问题在 VPN，{local_word}正常") };
+        let side = if req.proxy.is_some() { "直连和代理的网站不受影响" } else { "直连的网站不受影响" };
+        if tunnel == Some(Own::Down) {
+            (Some("tunnel"), "Cisco 隧道不通".into(), Some(fine),
+             Some(format!("隧道里连不上网站。{side}；可以断开再连一次 Cisco。")), None)
         } else {
             let extra = ts.median.unwrap_or(0.0) - es.median.filter(|_| exit == Own::Ok).unwrap_or(0.0);
-            format!("{base}，隧道多出 {} ms，可能是 VPN 服务器忙；直连和代理的网站不受影响。", ms(extra))
-        };
-        (Some("tunnel"), if tunnel == Some(Own::Down) { "Cisco 隧道不通".into() } else { "Cisco 隧道慢".into() }, Some(advice))
+            (Some("tunnel"), "Cisco 隧道慢".into(), Some(fine),
+             Some(format!("隧道比外网多花 {} ms，可能是 VPN 服务器忙。{side}；一直这样可以断开重连 Cisco。", ms(extra))), None)
+        }
     } else if proxy.is_some_and(Own::bad) {
         let p = req.proxy.as_ref().unwrap();
-        if proxy == Some(Own::Down) {
-            (Some("proxy"), "代理连不上".into(), Some("代理服务器没有回应，经代理的网站打不开；其他网站不受影响。".into()))
+        let side = if req.vpn { "Cisco 和直连的网站正常" } else { "直连的网站正常" };
+        if redirect_broken {
+            (Some("proxy"), "代理没接通".into(), Some("只影响走代理的网站".into()),
+             Some(format!("代理网卡没接通，走代理的网站暂时打不开（不会改走直连），App 正在自动重建。{side}；一直这样可以关掉再打开分流代理。")),
+             action("proxy", "代理设置"))
+        } else if proxy == Some(Own::Down) {
+            (Some("proxy"), "代理连不上".into(), Some("只影响走代理的网站".into()),
+             Some(format!("代理服务器没有回应。{side}；到 设置 → 分流代理 检查这个代理。")), action("proxy", "代理设置"))
         } else {
-            (Some("proxy"), "代理部分网站打不开".into(), (!p.text.is_empty()).then(|| p.text.clone()))
+            let reason = if p.text.is_empty() { "经代理有网站打不开".to_string() } else { p.text.trim_end_matches('。').to_string() };
+            (Some("proxy"), "代理有网站打不开".into(), Some("只影响走代理的网站".into()),
+             Some(format!("{reason}。{side}。")), action("proxy", "代理设置"))
         }
-    } else if let Some(dns) = req.dns.as_ref().filter(|d| !d.is_empty()) {
-        // The same line also carries the split proxy's recent failures.
-        let headline = if dns.contains("查询失败") { "有网站查不到地址" } else { "有网站打不开" };
-        (Some("dns"), headline.into(), Some(dns.clone()))
     } else {
         let any_ok = [Some(local), Some(exit), tunnel, proxy].iter().flatten().any(|o| *o == Own::Ok);
-        (None, if any_ok { "网络正常".into() } else { "检测中…".into() }, None)
+        (None, if any_ok { "网络良好".into() } else { "检测中…".into() }, None, None, None)
     };
     let level = match root {
         Some("local") => if local == Own::Down { "down" } else { "slow" },
         Some("exit") => if exit == Own::Down { "down" } else { "slow" },
         Some("tunnel") => if tunnel == Some(Own::Down) { "down" } else { "slow" },
         Some("proxy") => if proxy == Some(Own::Down) { "down" } else { "slow" },
-        Some(_) => "slow",
-        None => if headline == "网络正常" { "ok" } else { "pending" },
+        _ => if headline == "网络良好" { "ok" } else { "pending" },
     };
+    // The panel's failure line (DNS or one site through the proxy): its
+    // own quiet line, worded for now.
+    let note = req.dns.as_deref().map(str::trim).filter(|d| !d.is_empty() && !redirect_broken)
+        .map(|d| note_with_fix(d.trim_start_matches("最近一分钟，")));
     Verdict {
         level,
         root,
         headline: spaced(&headline),
+        subtitle: subtitle.map(|t| spaced(&t)),
         advice: advice.map(|a| spaced(&a)),
-        local: Seg { level: level_name(local, false), text: local_label, help: local_help }.spaced(),
-        exit: Seg { level: level_name(exit, exit_dragged), text: seg_text(exit, &es), help: exit_help }.spaced(),
+        action: act,
+        note: note.map(|n| spaced(&n)),
+        local: Seg { level: level_name(local, false), name: kind.into(), text: seg_text(local, &ls), help: local_help }.spaced(),
+        exit: Seg { level: level_name(exit, exit_dragged), name: "外网出口".into(), text: seg_text(exit, &es), help: exit_help }.spaced(),
         tunnel: tunnel_seg.map(Seg::spaced),
         proxy: proxy_seg.map(Seg::spaced),
     }
+}
+
+/// One site's recent failure, with what to do when the reason says it.
+fn note_with_fix(failure: &str) -> String {
+    let fix = if failure.contains("DNS 未返回有效应答") {
+        "；一直这样可以到 设置 → 分流代理 给这个代理换个 DNS"
+    } else if failure.contains("拒绝了用户名或密码") {
+        "；到 设置 → 分流代理 检查这个代理的用户名和密码"
+    } else if failure.contains("VPN DNS 尚未就绪") {
+        "；VPN 刚连上时会有一下，稍后再开就好"
+    } else {
+        ""
+    };
+    format!("刚才{failure}{fix}")
 }
 
 fn window() -> std::sync::MutexGuard<'static, Window> {
@@ -428,10 +492,10 @@ pub fn checkup(req: &Request) -> serde_json::Value {
 }
 
 fn checkup_row(v: &Verdict) -> serde_json::Value {
-    let mut parts = vec![v.local.text.clone(), format!("外网出口 {}", v.exit.text)];
-    if let Some(t) = &v.tunnel { parts.push(format!("Cisco {}", t.text)); }
-    if let Some(p) = &v.proxy { parts.push(format!("代理 {}", p.text)); }
+    let parts: Vec<String> = [Some(&v.local), Some(&v.exit), v.tunnel.as_ref(), v.proxy.as_ref()].into_iter().flatten()
+        .map(|seg| format!("{} {}", seg.name, seg.text)).collect();
     let mut detail = format!("{}：{}", v.headline, parts.join(" · "));
+    if let Some(subtitle) = &v.subtitle { detail.push_str("。"); detail.push_str(subtitle); }
     if let Some(advice) = &v.advice { detail.push_str("。"); detail.push_str(advice); }
     serde_json::json!({
         "passed": v.level == "ok",

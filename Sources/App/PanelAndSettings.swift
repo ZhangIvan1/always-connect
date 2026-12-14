@@ -85,9 +85,12 @@ struct PanelView: View {
             }
             egressFollowUps
             if manager.showsConnected || manager.proxyOnlyRunning {
-                // 网速 with the network's health (C version, §一百一十二);
-                // the DNS line moved into it.
-                PanelSpeedCard(totals: speed.totals, verdict: quality.verdict, showCisco: manager.showsConnected,
+                // The network's path and health, always drawn (§一百一十二;
+                // the DNS line is its quiet note), then the speeds.
+                PanelPathCard(verdict: quality.verdict, vpn: manager.showsConnected, proxy: proxyColumnShown,
+                              openDetails: { onOpenSettings("diagnostics") },
+                              openProxySettings: { onOpenSettings("proxy") })
+                PanelSpeedCard(totals: speed.totals, showCisco: manager.showsConnected,
                                showProxy: proxyColumnShown) { onOpenSettings("traffic") }
             }
             ForEach(neighbors.filter { $0.level == .warning || manager.state == .disconnected }, id: \.text) { notice in

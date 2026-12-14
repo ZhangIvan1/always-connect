@@ -36,6 +36,8 @@ pub const DNS_SERVICE: &str = "AlwaysConnect-Proxy";
 const ROUTES: &str = crate::oc_engine::PROXY_ROUTES;
 pub const PORT_BUSY: &str = "本机 DNS 端口 53 暂不可用，只开代理没能启动";
 pub const REDIRECT_FAILED: &str = "代理转发没能接通，走代理的网站暂时打不开（不会改走直连）";
+/// How the panel recognises the line above (DESIGN §112.7).
+pub const REDIRECT_FAILED_LEAD: &str = "代理转发没能接通";
 pub const DNS_FAILED: &str = "没能让系统经过本机的 DNS 转发，走代理的网站暂时可能直连；已停止只开代理";
 
 /// Retry a busy DNS socket while standalone mode is still wanted.
