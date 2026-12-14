@@ -505,6 +505,34 @@ struct SessionHarness {
             }
             check(!CLIOrchestrator.localNetworkHeld(), "own-protection-off: no held state on disk")
             check(KillSwitch.shared.isOff, "own-protection-off: Cisco kill switch off")
+        case "own-reconnect-cause":
+            // A tunnel that reconnects inside openconnect leaves openconnect's
+            // own reason in the service log, once per minute (DESIGN §114,
+            // spec/vm-tests/cases.toml OWN-06; seen on a real Mac 2026-12-14
+            // with nothing saying why).
+            let cause = "CSTP Dead Peer Detection detected dead peer!"
+            setenv("FAKE_UP_SECONDS", "2", 1)
+            setenv("FAKE_INTERNAL_RECONNECT", "1", 1)
+            setenv("FAKE_RECONNECT_CAUSE", cause, 1)
+            check(connect(session) == true, "own connection accepted")
+            check(waitFor(10) { status(session) == 4 }, "own tunnel up")
+            var sawDrop = false
+            check(waitFor(20) {
+                let state = status(session)
+                if state == 5 { sawDrop = true }
+                return sawDrop && state == 4
+            }, "reconnected inside openconnect")
+            let logged = {
+                ((try? String(contentsOf: root.appendingPathComponent("stderr.log"), encoding: .utf8)) ?? "")
+                    .components(separatedBy: "\n").filter { $0.contains("[engine] openconnect: \(cause)") }.count
+            }
+            check(waitFor(5) { logged() >= 1 }, "the service log keeps openconnect's reason")
+            check(logged() == 1, "said twice, logged once (\(logged()))")
+            check(disconnect(session), "disconnect replied")
+            _ = waitFor(15) {
+                (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
+            }
+            assertReleased("own-reconnect-cause")
         case "own-protection-toggle":
             // The switch flipped in a running own connection: off lets go
             // of the set at once, on loads it again (§26.19).

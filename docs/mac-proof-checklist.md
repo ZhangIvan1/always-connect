@@ -220,7 +220,7 @@ CI 证明不了的项都在这里。每一项跑完后，把实测结论写回 D
 
 ### I44. 隧道闪断的原因记录（DESIGN §一百一十四）
 
-- [ ] 装新版后正常使用一天：每次 `state=5 隧道断了，正在重连…` 前后，后台服务日志有 `[engine] openconnect: …` 原话（openconnect 自己重连时），或转接日志的 `Network is down` 后带 `path still up: dropped by the system` 注明（系统断开时）；同一原因持续断网时 60 秒内只记一次。
+- [ ] I44 装新版后正常使用一天：每次 `state=5 隧道断了，正在重连…` 前后，后台服务日志有 `[engine] openconnect: …` 原话（openconnect 自己重连时），或转接日志的 `Network is down` 后带 `path still up: dropped by the system` 注明（系统断开时）；同一原因持续断网时 60 秒内只记一次。
 
 ## J. 公开后安全加固（DESIGN §三十九；实现 PR 待确认）
 

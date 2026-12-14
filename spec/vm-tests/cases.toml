@@ -1546,6 +1546,26 @@ timeout_sec = 0
 title = "真实自建连接全流程"
 refs = ["I1", "I2", "I3", "I4", "I5", "I6", "I9", "I16", "I18"]
 
+[[case]]
+id = "OWN-06"
+feature = "own-connection"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh own-reconnect-cause"
+timeout_sec = 300
+title = "隧道内部重连时记下 openconnect 的原因（模拟引擎）"
+run = ["scripts/session-test.sh own-reconnect-cause"]
+expect = [
+  "真实后台服务会话与 Rust 引擎，假 openconnect 上线 2 秒后连说两遍对端无响应，再在进程内重连：状态经 5 回到 4；后台服务日志恰好一行 [engine] openconnect: 原话（两遍只记一次）；断开后 pf 与保持状态全部释放",
+]
+refs = ["DESIGN §114", "I44"]
+notes = "2026-12-14 真机上一天 10 次隧道闪断，openconnect 自己重连的 4 次没留下原因。系统层断开（转接日志注明）只能真机看，见 I44"
+
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
 [[case]]
