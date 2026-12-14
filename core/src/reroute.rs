@@ -152,6 +152,9 @@ pub(crate) const DROP_PROTECTION: &str = "断线保护改变";
 /// A lookup failed and a later one succeeded: the system may still cache
 /// the failure, so its DNS cache is refreshed (§94.7).
 pub(crate) const DNS_RECOVERED: &str = "DNS 恢复";
+/// Exit protection found an entry of the same CDN with the right exit for a
+/// name: the system still caches the wrong one (§113).
+pub(crate) const STEERED: &str = "出口保护换入口";
 /// Requests arriving this close together are one change.
 const SETTLE: Duration = Duration::from_millis(300);
 /// …but a stream of changes does not hold the work back longer than this.

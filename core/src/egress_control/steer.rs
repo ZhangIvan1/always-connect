@@ -9,11 +9,19 @@ use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
-/// How long an observed exit counts (§66.28: 10 minutes).
-pub(super) const LEDGER_LIFETIME: Duration = Duration::from_secs(600);
+/// How long an observed exit counts. Observations only steer DNS answers;
+/// the gate still checks every connection, so an outdated one costs at most
+/// one refused connection, after which the fresh check replaces it. They
+/// therefore outlive reconnects, network changes and wake-ups and are only
+/// dropped with the connection itself (§66.28, §113: forgetting them on
+/// every tunnel blip handed the wrong entries out again).
+pub(super) const LEDGER_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 const MAX_LEDGER: usize = 4096;
 /// Entries tried for one name per search.
-const MAX_CANDIDATES: usize = 4;
+const MAX_CANDIDATES: usize = 6;
+/// Cloudflare entries remembered from protected names' DNS answers, tried
+/// when no verified entry is at hand.
+const MAX_ANSWERED: usize = 64;
 /// Addresses given in one steered answer.
 const MAX_STEERED: usize = 2;
 
@@ -35,6 +43,11 @@ pub(crate) fn cloudflare(ip: Ipv4Addr) -> bool {
 #[derive(Default)]
 pub(super) struct Ledger {
     seen: HashMap<(String, Ipv4Addr), (String, Instant)>,
+    /// The latest exit seen at each address, whatever the name: the company
+    /// VPN picks the exit by destination address (§66.17).
+    by_ip: HashMap<Ipv4Addr, (String, Instant)>,
+    /// Cloudflare entries from protected names' DNS answers, newest last.
+    answered: std::collections::VecDeque<Ipv4Addr>,
     pub searching: HashSet<String>,
 }
 
@@ -44,18 +57,26 @@ impl Ledger {
         if host.is_empty() {
             return;
         }
-        if self.seen.len() >= MAX_LEDGER {
+        if self.seen.len() >= MAX_LEDGER || self.by_ip.len() >= MAX_LEDGER {
             self.seen.retain(|_, (_, at)| now.duration_since(*at) < LEDGER_LIFETIME);
-            if self.seen.len() >= MAX_LEDGER {
+            self.by_ip.retain(|_, (_, at)| now.duration_since(*at) < LEDGER_LIFETIME);
+            if self.seen.len() >= MAX_LEDGER || self.by_ip.len() >= MAX_LEDGER {
                 return;
             }
         }
         self.seen.insert((host.to_owned(), ip), (country.to_owned(), now));
+        self.by_ip.insert(ip, (country.to_owned(), now));
     }
 
-    pub fn clear(&mut self) {
-        self.seen.clear();
-        self.searching.clear();
+    /// Remember a protected name's Cloudflare entries as search candidates.
+    pub fn answered(&mut self, answer: &[Ipv4Addr]) {
+        for ip in answer.iter().copied().filter(|ip| cloudflare(*ip)) {
+            self.answered.retain(|seen| *seen != ip);
+            if self.answered.len() >= MAX_ANSWERED {
+                self.answered.pop_front();
+            }
+            self.answered.push_back(ip);
+        }
     }
 
     fn country(&self, host: &str, ip: Ipv4Addr, now: Instant) -> Option<&str> {
@@ -64,8 +85,16 @@ impl Ledger {
             .map(|(country, _)| country.as_str())
     }
 
+    /// The exit of `ip` for `host`: its own observation, else the latest
+    /// one any name made at that address.
+    fn exit(&self, host: &str, ip: Ipv4Addr, now: Instant) -> Option<&str> {
+        self.country(host, ip, now).or_else(|| self.by_ip.get(&ip)
+            .filter(|(_, at)| now.duration_since(*at) < LEDGER_LIFETIME)
+            .map(|(country, _)| country.as_str()))
+    }
+
     fn wrong(&self, group: &Group, host: &str, ip: Ipv4Addr, now: Instant) -> bool {
-        self.country(host, ip, now).is_some_and(|country| !group.allows(country))
+        self.exit(host, ip, now).is_some_and(|country| !group.allows(country))
     }
 
     /// Every address of an answer is known to exit from a wrong country.
@@ -97,20 +126,22 @@ impl Ledger {
         (!verified.is_empty()).then_some(verified)
     }
 
-    /// Cloudflare addresses to try for `host`: those any name recently
-    /// reached with an exit this rule allows, not yet tried for `host`.
+    /// Cloudflare addresses to try for `host`, not yet tried for it: first
+    /// those reached recently with an exit this rule allows, then entries
+    /// from protected names' answers whose exit is not known yet. So a
+    /// search does not depend on another site having been opened lately.
     pub fn candidates(&self, group: &Group, host: &str, now: Instant) -> Vec<Ipv4Addr> {
-        let mut found: Vec<(Instant, Ipv4Addr)> = Vec::new();
-        for ((name, ip), (country, at)) in &self.seen {
-            if name != host && now.duration_since(*at) < LEDGER_LIFETIME && group.allows(country)
-                && cloudflare(*ip) && self.country(host, *ip, now).is_none()
-                && !found.iter().any(|(_, seen)| seen == ip)
-            {
-                found.push((*at, *ip));
-            }
-        }
+        let mut found: Vec<(Instant, Ipv4Addr)> = self.by_ip.iter()
+            .filter(|(ip, (country, at))| now.duration_since(*at) < LEDGER_LIFETIME && group.allows(country)
+                && cloudflare(**ip) && self.country(host, **ip, now).is_none())
+            .map(|(ip, (_, at))| (*at, *ip))
+            .collect();
         found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        found.into_iter().map(|(_, ip)| ip).take(MAX_CANDIDATES).collect()
+        let mut out: Vec<_> = found.into_iter().map(|(_, ip)| ip).collect();
+        out.extend(self.answered.iter().rev().copied()
+            .filter(|ip| self.exit(host, *ip, now).is_none()));
+        out.truncate(MAX_CANDIDATES);
+        out
     }
 }
 
@@ -154,21 +185,33 @@ impl ControlState {
         let (shared, group, host, interface, epoch) =
             (shared.clone(), group.clone(), host.to_owned(), self.interface.clone(), self.epoch);
         Some(move || {
+            let mut found = false;
             for ip in candidates {
                 let obs = probe(&shared.hook, &host, IpAddr::V4(ip), &shared.marker, &interface);
                 let mut state = shared.state.lock().expect("controller");
                 if state.epoch != epoch {
-                    return;
+                    break;
                 }
                 if let Some(country) = obs.country.as_deref() {
                     state.ledger.note(&host, IpAddr::V4(ip), country, Instant::now());
                     if group.allows(country) {
                         state.bypassed(&group, &host);
+                        found = true;
                         break;
                     }
                 }
             }
+            // Always end the search, also when the tunnel changed under it:
+            // the ledger now outlives such changes, and a name left marked
+            // as searching would never be searched again.
             shared.state.lock().expect("controller").ledger.searching.remove(&host);
+            if found {
+                // Caches still hold the wrong entry (up to the answer's
+                // TTL): refresh them so the next attempt resolves again and
+                // gets the verified one (§113, AGENTS.md: changes take
+                // effect at once). Open connections are left alone.
+                crate::reroute::request(crate::reroute::STEERED);
+            }
         })
     }
 }
@@ -183,6 +226,7 @@ impl Controller {
         let id = state.sites.group_for_addresses(name, answer.iter().copied().map(std::net::IpAddr::V4))?;
         let group = state.config.enabled_group(id)?.clone();
         let now = Instant::now();
+        state.ledger.answered(answer);
         let steered = state.ledger.steer(&group, name, answer, now);
         if steered.as_ref().is_some_and(|ips| !ips.iter().any(|ip| answer.contains(ip))) {
             state.note_steered(&group, name);
@@ -235,8 +279,40 @@ mod tests {
         assert!(ledger.candidates(&g, "x.a.example", now).is_empty(), "tried entries are not tried again");
         let later = now + LEDGER_LIFETIME;
         assert_eq!(ledger.steer(&g, "x.a.example", &[CF_WRONG, CF_WRONG_2], later), None, "observations expire");
-        ledger.clear();
-        assert_eq!(ledger.steer(&g, "x.a.example", &[CF_WRONG, CF_WRONG_2], now), None);
+    }
+
+    #[test]
+    fn a_wrong_exit_seen_by_one_name_steers_every_name_at_that_address() {
+        // The company VPN picks the exit by destination address (§66.17):
+        // a sibling name answered with the same entry need not be refused
+        // first before its search starts (§113).
+        let g = rule();
+        let now = Instant::now();
+        let mut ledger = Ledger::default();
+        ledger.note("x.a.example", IpAddr::V4(CF_WRONG), "YY", now);
+        assert!(ledger.all_wrong(&g, "y.a.example", &[CF_WRONG], now), "known wrong for every name");
+        assert_eq!(ledger.steer(&g, "y.a.example", &[CF_WRONG, CF_WRONG_2], now), Some(vec![CF_WRONG_2]));
+        ledger.note("y.a.example", IpAddr::V4(CF_WRONG), "ZZ", now);
+        assert!(!ledger.all_wrong(&g, "y.a.example", &[CF_WRONG], now), "a name's own observation comes first");
+    }
+
+    #[test]
+    fn a_search_does_not_need_another_site_opened_lately() {
+        let g = rule();
+        let now = Instant::now();
+        let mut ledger = Ledger::default();
+        ledger.answered(&[CF_WRONG, OTHER]);
+        ledger.answered(&[CF_RIGHT]);
+        ledger.note("x.a.example", IpAddr::V4(CF_WRONG), "YY", now);
+        assert_eq!(ledger.candidates(&g, "x.a.example", now), vec![CF_RIGHT],
+                   "answered Cloudflare entries with an unknown exit, never a known wrong one or another provider");
+        ledger.note("w.a.example", IpAddr::V4(CF_WRONG_2), "ZZ", now);
+        assert_eq!(ledger.candidates(&g, "x.a.example", now), vec![CF_WRONG_2, CF_RIGHT], "verified ones first");
+        for i in 0..100u8 {
+            ledger.answered(&[Ipv4Addr::new(104, 17, 0, i)]);
+        }
+        assert_eq!(ledger.answered.len(), MAX_ANSWERED, "bounded");
+        assert_eq!(ledger.candidates(&g, "x.a.example", now).len(), MAX_CANDIDATES);
     }
 
     #[test]
@@ -247,7 +323,10 @@ mod tests {
         ledger.note("x.a.example", IpAddr::V4(OTHER), "YY", now);
         ledger.note("x.a.example", IpAddr::V4(CF_RIGHT), "ZZ", now);
         assert_eq!(ledger.steer(&g, "x.a.example", &[OTHER], now), None, "never moved to another provider");
+        let other_2 = Ipv4Addr::new(198, 51, 100, 4);
         ledger.note("y.a.example", IpAddr::V4(CF_WRONG), "YY", now);
-        assert_eq!(ledger.steer(&g, "y.a.example", &[CF_WRONG, OTHER], now), Some(vec![OTHER]));
+        assert_eq!(ledger.steer(&g, "y.a.example", &[CF_WRONG, other_2], now), Some(vec![other_2]));
+        assert_eq!(ledger.steer(&g, "y.a.example", &[CF_WRONG, OTHER], now), None,
+                   "OTHER is known wrong too (seen by x): nothing verified to replace them with");
     }
 }

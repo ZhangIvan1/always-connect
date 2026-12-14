@@ -605,7 +605,9 @@ impl ControlState {
 
     fn replace_config(&mut self, cfg: EgressConfig, marker: &str) {
         self.epoch = self.epoch.wrapping_add(1);
-        self.ledger.clear();
+        // The ledger keeps observed exits (facts, not verdicts): each tunnel
+        // launch sends the configuration again, and forgetting them here
+        // handed known wrong entries out after every reconnect (§113).
         self.cache.forget();
         self.wake_relay_waiters(None, "block");
         let sites = cfg.protected_sites();
@@ -628,7 +630,7 @@ impl ControlState {
 
     fn retire_checks(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
-        self.ledger.clear();
+        // Verdicts go; observed exits stay (see replace_config, §113).
         self.cache.forget();
         self.wake_relay_waiters(None, "block");
     }
