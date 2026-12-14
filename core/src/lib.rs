@@ -26,6 +26,7 @@ pub(crate) const MAX_NETWORK_FALLBACK_LEASE_SECONDS: i64 = 24 * 60 * 60;
 mod network_fallback;
 pub mod network_guard;
 pub mod network_check;
+pub mod net_quality;
 mod network_events;
 mod network_log;
 mod network_neighbors;

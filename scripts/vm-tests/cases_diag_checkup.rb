@@ -1,9 +1,9 @@
 # Guest-only. The delayed DNS peer marks when checkup has captured the active
 # proxy path. The CLI omits detail text, so compare the fixed path-row shape.
 
-# Router reachability is checked even with the tunnel and proxy idle.
+# Router reachability and the network's health are checked even with the tunnel and proxy idle.
 VM_DIAG_CHECKUP_LOCAL_ROWS = %w[
-  certificate.expiry connection.lan connection.neighbors geodata.version helper.version router.reachable
+  certificate.expiry connection.lan connection.neighbors connection.quality geodata.version helper.version router.reachable
 ].freeze
 
 def vm_diag_checkup_path_rows(rows)
