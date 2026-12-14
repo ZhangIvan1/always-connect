@@ -163,7 +163,8 @@ fn bind_to(socket: &socket2::Socket, interface: Option<&str>) -> bool {
 /// kernel picked; the connection is closed at once, nothing is sent.
 pub(crate) fn tcp_rtt(to: SocketAddrV4, interface: Option<&str>, limit: Duration) -> Option<(f64, Option<Ipv4Addr>)> {
     use socket2::{Domain, Socket, Type};
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).ok()?;
+    // Created inside the child-process window, like every descriptor (child_io).
+    let socket = crate::child_io::creation(|| Socket::new(Domain::IPV4, Type::STREAM, None)).ok()?;
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let _ = socket.set_nosigpipe(true);
     if !bind_to(&socket, interface) { return None; }
@@ -188,7 +189,7 @@ pub(crate) fn icmp_rtt(to: Ipv4Addr, interface: Option<&str>, limit: Duration) -
     use socket2::{Domain, Protocol, Socket, Type};
     use std::io::Read;
     static SEQ: AtomicUsize = AtomicUsize::new(1);
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)).ok()?;
+    let socket = crate::child_io::creation(|| Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))).ok()?;
     if !bind_to(&socket, interface) { return None; }
     let seq = (SEQ.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
     let id = (std::process::id() & 0xFFFF) as u16;

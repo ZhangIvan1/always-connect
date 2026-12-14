@@ -235,8 +235,10 @@ fn ffi_round_trip_without_probing() {
     let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
     crate::ffi::ac_string_free(raw);
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    // Nothing measured yet; the interface words depend on the machine.
     assert_eq!(value["level"], "pending");
-    assert_eq!(value["local"]["text"], "本机网络");
+    assert_eq!(value["headline"], "检测中…");
+    assert!(value["local"]["text"].as_str().is_some_and(|t| !t.is_empty()));
     ac_net_quality_reset();
 }
 
