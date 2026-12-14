@@ -415,7 +415,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         if stopped.load(Ordering::Acquire) { reset(&client); return; }
         let resolved = match routing.target(*destination.ip()) {
             Ok(resolved) => resolved,
-            Err((site, reason)) => { routing.failed(&site, &reason); reset(&client); return; }
+            Err((site, reason)) => { routing.refused(*destination.ip(), &site, &reason); reset(&client); return; }
         };
         let Ok(copy) = client.try_clone() else { reset(&client); return };
         open.next += 1;
@@ -847,7 +847,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
     }
     let resolved = match routing.target(*destination.ip()) {
         Ok(resolved) => resolved,
-        Err((site, reason)) => { routing.failed(&site, &reason); return false; }
+        Err((site, reason)) => { routing.refused(*destination.ip(), &site, &reason); return false; }
     };
     let raw = routing.from_local_proxy(Proto::Udp, app.port());
     // Drop UDP/QUIC for protected sites (§66.5, §71): browsers fall back to TCP
