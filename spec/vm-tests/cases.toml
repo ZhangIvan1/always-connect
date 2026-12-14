@@ -5364,6 +5364,29 @@ expect = [
 ]
 refs = ["L29"]
 
+
+[[case]]
+id = "EGR-24"
+feature = "egress"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test egress_control::steer_end_to_end_tests"
+timeout_sec = 300
+title = "出口不对的入口换掉后，隧道重连仍不再被拦（整环模拟）"
+run = ["cd core && cargo test egress_control::steer_end_to_end_tests"]
+expect = [
+  "真实 DNS 转发器与上游 DNS（UDP）、出口保护控制器（UNIX 套接字），闸门与探测用替身，探测按目的地址回国家",
+  "子站唯一的地址出口不对：第一次连接被拦（RST），之后 DNS 改答出口正确的入口、TTL 60，连接放行",
+  "模拟隧道重连（闸门重连、结论作废、配置重新下发）后不用重新被拦，DNS 仍答出口正确的入口",
+  "解析到同一错误地址的兄弟子站只凭 DNS 答复就开始找入口并改答，没被拦过；已知出口不对的地址不再探测",
+]
+refs = ["DESIGN §113", "DESIGN §66.28", "K19"]
+notes = "2026-12-14 真机：受保护网站的静态资源域名一直被重置，以为是公司按 SNI 拦截；实为出口保护在每次隧道闪断后忘了换好的入口"
 [[case]]
 id = "DNS-21"
 feature = "route-dns"
