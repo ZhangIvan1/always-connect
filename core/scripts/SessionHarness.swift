@@ -276,6 +276,44 @@ struct SessionHarness {
             check(connect(session) == true && waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
                   "cached peer reaches the mock tunnel through the normal login entry")
             check(disconnect(session), "manual disconnect replied")
+        case "own-split-rules-keep-allowlist":
+            // New split rules while a protected own connection is up (a
+            // site-list update) must leave the tunnel set's allowlist alone:
+            // the login list once replaced it and blocked the proxy server
+            // (DESIGN §115, spec/vm-tests/cases.toml OWN-07; real Mac 2026-12-17).
+            let server = "vpn.example.test"
+            let support = CLIOrchestrator.defaultSupportDir
+            try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
+            check(LoginGatewayCache.rememberConnected(in: support, target: GatewayAddress(server)!, peer: "198.51.100.7"),
+                  "recorded a synthetic IPv4 peer")
+            let rules = "full:direct.example\ndirectnet:203.0.113.0/24"
+            check(sync { session.setDirectRuleText(rules, withReply: $0) } == true, "split rules before login")
+            let proxy = "198.51.100.9/32", written = "192.168.0.0/16"
+            check(sync { session.updateAllowNetworks([proxy, written], withReply: $0) } == true, "allowlist pushed")
+            let peers: [String]? = sync { reply in
+                session.beginProtectedLogin(server, cisco: false, candidate: "") { ok, addresses, _ in reply(ok ? addresses : []) }
+            }
+            check(peers == ["198.51.100.7"], "protected login with the saved peer")
+            check(connect(session) == true && waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "own tunnel up")
+            let tunnelSet = { () -> Bool in
+                let held = NetworkGuard.shared.held?.inputs
+                return held?.tunnelIf.isEmpty == false && held?.loginPort != nil
+            }
+            check(waitFor(10) { tunnelSet() && lastRules().contains("to \(proxy) no state") },
+                  "tunnel set keeps the login port and passes the proxy server (\(NetworkGuard.shared.held?.inputs.allowNetworks ?? []))")
+            let before = lastRules()
+            check(sync { session.setDirectRuleText(rules + "\nfull:new.example", withReply: $0) } == true,
+                  "new split rules while connected")
+            _ = waitFor(2) { lastRules() != before }
+            let after = NetworkGuard.shared.held?.inputs.allowNetworks ?? []
+            check(after.contains(proxy) && after.contains(written) && lastRules().contains("to \(proxy) no state")
+                  && lastRules().contains("to \(written) no state"),
+                  "proxy server and written network still pass after new split rules (\(after))")
+            check(disconnect(session), "manual disconnect replied")
+            _ = waitFor(15) { (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1 }
+            assertReleased("own-split-rules-keep-allowlist")
         case "cold-protected-login":
             let server = "https://198.51.100.7:8443"
             func prepare(_ candidate: String) -> Bool? {
