@@ -485,8 +485,12 @@ impl Guard {
             task.update_networks(&networks);
         }
         state.login_networks = networks;
+        // Only the login set (no tunnel yet, as text() decides) uses the
+        // login allowlist. A split connection's tunnel set also blocks and
+        // keeps its login port; its allowlist comes from the engine (§115).
         let Some(record) = state.record.as_ref().filter(|record| {
             !record.connected && record.holder != CISCO_HOLDER && record.inputs.login_port.is_some()
+                && record.inputs.tunnel_if.is_empty()
         }) else { return None };
         let allow_networks = login_networks(&record.inputs.physical_if, &state.login_networks);
         if record.inputs.allow_networks == allow_networks { return None; }
@@ -1053,6 +1057,43 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_split_rules_keep_the_tunnel_set_allowlist() {
+        // A split connection keeps its tunnel set in the blocking form and
+        // carries the login port for later drops. New split rules arriving
+        // then (a site-list update) must not swap in the login allowlist:
+        // that dropped the proxy server and the written networks (§115).
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("pfctl-stub");
+        std::fs::write(&tool, r#"#!/bin/sh
+d=$(dirname "$0")
+case "$*" in
+    -E) echo "Token: 42" >&2 ;;
+    *" -f -") echo load >> "$d/loads"; cat > "$d/rules" ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let guard = Arc::new(Guard::new(Settings { support_dir: dir.path().to_owned(), boot: Some("B1".into()),
+            grace: Duration::from_secs(120), pfctl: Some(tool.to_string_lossy().into_owned()) }));
+        guard.owner_attached();
+        let count = || std::fs::read_to_string(dir.path().join("loads")).unwrap().lines().count();
+        let rules = || std::fs::read_to_string(dir.path().join("rules")).unwrap();
+        let holder = guard.new_own_holder();
+        let tunnel = Inputs { tunnel_if: "utun5".into(), gateway_ips: vec!["192.0.2.1".into()], physical_if: "en0".into(),
+            allow_networks: vec!["198.51.100.7/32".into(), "192.168.0.0/16".into()], direct_table: true,
+            strict_dns: true, login_port: Some(443), ..Inputs::default() };
+        assert_eq!(guard.apply(&holder, false, &tunnel), None);
+        let loaded = count();
+        let original = guard.held_record().unwrap();
+        assert!(rules().contains("to 198.51.100.7/32 no state"));
+        assert_eq!(guard.update_login_networks("directnet:203.0.113.0/24"), None);
+        assert_eq!(guard.held_record(), Some(original));
+        assert_eq!(count(), loaded);
+        assert!(rules().contains("to 198.51.100.7/32 no state"));
+        assert!(rules().contains("to 192.168.0.0/16 no state"));
+    }
 
     #[test]
     fn held_login_networks_load_once_per_change_and_preserve_the_login() {
