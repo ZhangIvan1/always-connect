@@ -222,6 +222,10 @@ CI 证明不了的项都在这里。每一项跑完后，把实测结论写回 D
 
 - [ ] I44 装新版后正常使用一天：每次 `state=5 隧道断了，正在重连…` 前后，后台服务日志有 `[engine] openconnect: …` 原话（openconnect 自己重连时），或转接日志的 `Network is down` 后带 `path still up: dropped by the system` 注明（系统断开时）；同一原因持续断网时 60 秒内只记一次。
 
+### I45. 新的分流规则不改写已连接的放行名单（DESIGN §一百一十五）
+
+- [ ] I45 装新版后，分流与分流代理都开、代理服务器写成地址、断线保护开：等网站名单自动更新，或在设置里改一条分流规则，代理健康检查保持正常，`alwaysconnect diag incidents` 不再出现 `proxy-unreachable`。
+
 ## J. 公开后安全加固（DESIGN §三十九；实现 PR 待确认）
 
 - [ ] I23 pf stdin：更新后台服务后确认真实锚点加载、掉线封网、断开恢复直连；测量改前/改后 footprint、CPU、每秒唤醒。需实测。

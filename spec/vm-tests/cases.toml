@@ -1566,6 +1566,27 @@ expect = [
 refs = ["DESIGN §114", "I44"]
 notes = "2026-12-14 真机上一天 10 次隧道闪断，openconnect 自己重连的 4 次没留下原因。系统层断开（转接日志注明）只能真机看，见 I44"
 
+[[case]]
+id = "OWN-07"
+feature = "own-connection"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh own-split-rules-keep-allowlist"
+timeout_sec = 300
+title = "已连接时收到新的分流规则，放行名单不被换成登录名单（模拟引擎）"
+run = ["scripts/session-test.sh own-split-rules-keep-allowlist"]
+expect = [
+  "真实后台服务会话、Rust 引擎与断线保护，假 openconnect 经受保护登录连上（分流规则在前，封网形式并保留登录端口），放行名单含代理服务器 /32 与用户网段",
+  "连接中推送新的分流规则后，保持中的规则与装载的 pf 文本仍放行代理服务器 /32 与用户网段；断开后 pf 与保持状态全部释放",
+]
+refs = ["DESIGN §115", "I45"]
+notes = "2026-12-17 真机上隧道对端无响应重连后网站名单自动更新，放行名单被换成本机网段加规则网段，Hysteria2 代理服务器被拦、代理一直不通；去掉修复时本用例失败，列出的放行名单与真机一致"
+
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
 [[case]]
