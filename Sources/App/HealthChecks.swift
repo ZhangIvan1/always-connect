@@ -17,6 +17,8 @@ struct ProxyCheck: Equatable, Codable {
     var at: Date
     /// Reported by the background service from real connections.
     var fromTraffic = false
+    /// The backup proxy now taking this one's sites (spec/trojan-proxy.md §4.2).
+    var backup: String? = nil
 
     /// The short form for a row or a tile: what it means, not how it
     /// failed (user 2026-11-25: "代理连不上就说连不上"). The reason is
@@ -30,7 +32,7 @@ struct ProxyCheck: Equatable, Codable {
         switch level {
         case .ok: return millis != nil || fromTraffic ? "正常" : Self.reachedOnly
         case .pending: return text
-        case .warn: return "部分网站打不开"
+        case .warn: return backup.map { "改用「\($0)」" } ?? "部分网站打不开"
         case .fail: return "连不上"
         }
     }
@@ -47,7 +49,8 @@ struct ProxyCheck: Equatable, Codable {
         return ProxyCheck(level: Level(rawValue: out.level) ?? .fail, text: out.text, millis: out.millis, at: Date())
     }
 
-    /// Blocks up to ~20 s: never on the main thread. For SOCKS5/HTTP only.
+    /// Blocks up to ~20 s: never on the main thread. For SOCKS5/HTTP/Trojan
+    /// (Trojan's client is in the Rust core, spec/trojan-proxy.md §4.1).
     static func run(_ route: ProxyRoute, password: String?, obfsPassword: String? = nil) -> ProxyCheck {
         let line = route.serverLine(password: password, obfsPassword: obfsPassword)
         let rules = route.probeRules
@@ -58,7 +61,7 @@ struct ProxyCheck: Equatable, Codable {
         return decode(json: String(cString: raw))
     }
 
-    /// Async check for any proxy kind: SOCKS5/HTTP run in-process (Rust);
+    /// Async check for any proxy kind: SOCKS5/HTTP/Trojan run in-process (Rust);
     /// Hysteria2 delegates to the background service over XPC (§七十).
     static func runAsync(_ route: ProxyRoute, password: String?, obfsPassword: String? = nil,
                          completion: @escaping (ProxyCheck) -> Void) {
@@ -93,6 +96,10 @@ struct ProxyTraffic: Decodable, Equatable {
     var okAt: Double?
     var failedAt: Double?
     var reason: String?
+    /// The backup (proxy index) now taking this proxy's sites (spec/trojan-proxy.md §4.2).
+    var fallback: Int?
+    /// Trojan: the server is reached through the Cisco tunnel now (§4.3).
+    var tunnel: Bool?
 
     var latestFailed: Bool {
         guard let failedAt else { return false }
@@ -191,9 +198,15 @@ final class ProxyHealth: ObservableObject {
             guard let observed = failed ? row.failedAt : row.okAt,
                   healthTraffic(route.healthKey.uuidString, observed) else { continue }
             let at = Date().addingTimeInterval(observed - healthNow())
-            if failed {
+            let backup = row.fallback.flatMap { routes.indices.contains($0) ? routes[$0].name : nil }
+            if failed, let backup {
+                checks[route.id] = ProxyCheck(level: .warn, text: "连不上，正在改用「\(backup)」：" + (row.reason ?? "原因不明"),
+                                              at: at, fromTraffic: true, backup: backup)
+            } else if failed {
                 checks[route.id] = ProxyCheck(level: .warn, text: "最近一次经它失败：" + (row.reason ?? "原因不明"),
                                               at: at, fromTraffic: true)
+            } else if row.tunnel == true {
+                checks[route.id] = ProxyCheck(level: .ok, text: "本地网络连不上服务器，正经 Cisco 连接", at: at, fromTraffic: true)
             } else if checks[route.id]?.level != .ok {
                 checks[route.id] = ProxyCheck(level: .ok, text: "最近经它的连接正常", at: at, fromTraffic: true)
             }
@@ -208,9 +221,9 @@ final class ProxyHealth: ObservableObject {
         let allOK = results.allSatisfy { $0?.level == .ok }
         if results.count > 1 {
             let labels = results.map { check in
-                check?.level == .pending ? "等待连接" : check?.statusLabel ?? "检测中"
+                check?.backup != nil ? "改用备用" : check?.level == .pending ? "等待连接" : check?.statusLabel ?? "检测中"
             }
-            let groups = ["正常", ProxyCheck.reachedOnly, "连不上", "部分网站打不开", "等待连接", "检测中"].compactMap { label -> String? in
+            let groups = ["正常", ProxyCheck.reachedOnly, "连不上", "改用备用", "部分网站打不开", "等待连接", "检测中"].compactMap { label -> String? in
                 let count = labels.filter { $0 == label }.count
                 return count > 0 ? "\(count) 个\(label)" : nil
             }
@@ -220,7 +233,7 @@ final class ProxyHealth: ObservableObject {
             }
         }
         if results.contains(where: { $0?.level == .fail }) { return ("连不上", .fail) }
-        if results.contains(where: { $0?.level == .warn }) { return ("部分网站打不开", .warn) }
+        if let warn = results.compactMap({ $0 }).first(where: { $0.level == .warn }) { return (warn.statusLabel, .warn) }
         if let waiting = results.compactMap({ $0 }).first(where: { $0.level == .pending }) { return (waiting.short, .pending) }
         if allOK {
             let fastest = results.compactMap { $0?.millis }.min()

@@ -91,13 +91,13 @@ pub fn redact_log_line(line: &str, secrets: &[&str]) -> String {
     out
 }
 
-/// Redacts any `hysteria2://...` or `hy2://...` URI token in arbitrary text.
+/// Redacts any `hysteria2://...`, `hy2://...` or `trojan://...` URI token in arbitrary text.
 pub fn redact_uris(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
         let lower = rest.to_ascii_lowercase();
-        let next = ["hysteria2://", "hy2://", "hysteria2+realm://", "hy2+realm://"]
+        let next = ["hysteria2://", "hy2://", "hysteria2+realm://", "hy2+realm://", "trojan://"]
             .iter()
             .filter_map(|p| lower.find(p))
             .min();

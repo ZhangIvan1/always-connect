@@ -539,6 +539,7 @@ struct ShareImportSheet: View {
                 Text("socks5://用户名:密码@地址:端口      没有账号就写 socks5://地址:端口")
                 Text("http://用户名:密码@地址:端口")
                 Text("hysteria2://密码@地址:端口/?sni=域名&obfs=salamander&obfs-password=混淆密码")
+                Text("trojan://密码@地址:端口?sni=域名")
             }
             .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
             .textSelection(.enabled)

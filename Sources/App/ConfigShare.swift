@@ -32,6 +32,8 @@ enum ConfigShare {
         var up_mbps: Int?
         var down_mbps: Int?
         var hop_seconds: Int?
+        var fallback_id: String?
+        var via_cisco: Bool?
         var sites: [String]
         var exceptions: [String]
         var dns: DNSOverride?
@@ -80,6 +82,7 @@ enum ConfigShare {
                       ports: r.hysteriaPorts, sni: r.sni, pin_sha256: r.pinSHA256, obfs: r.obfs,
                       obfs_password: secrets ? ProxyPasswords.obfsPassword(for: r) : nil, ech: r.ech,
                       up_mbps: r.upMbps, down_mbps: r.downMbps, hop_seconds: r.hopSeconds,
+                      fallback_id: r.fallbackID?.uuidString, via_cisco: r.viaCisco,
                       sites: r.sites, exceptions: r.exceptions ?? [], dns: r.dns)
         }
         let egress = (settings.egressProtection ?? EgressProtection()).withoutExpandedMatches.groups
@@ -260,6 +263,9 @@ enum ConfigShare {
         var sites: [String]
         var exceptions: [String]
         var dns: DNSOverride?
+        /// The file index of the imported backup proxy (spec/trojan-proxy.md §4.2).
+        var fallback: Int?
+        var via_cisco: Bool?
     }
 
     private struct Applied: Decodable {
@@ -340,6 +346,7 @@ enum ConfigShare {
                                    host: "", port: 0, sites: np.sites, enabled: false)
             route.exceptions = np.exceptions.isEmpty ? nil : np.exceptions
             route.dns = np.dns
+            route.viaCisco = np.via_cisco == true && route.kind == .trojan ? true : nil
             if let parsed = choices.links[np.index].flatMap(parseLink), let l = parsed.link {
                 route.kind = l.kind
                 route.host = l.host
@@ -358,13 +365,22 @@ enum ConfigShare {
                         route.obfsPasswordStamp = ProxyPasswords.saveObfs(obfsPassword, for: route) ? UUID().uuidString : nil
                     }
                 }
-                if let password = l.password, l.kind == .hysteria2 || l.username != nil {
+                if l.kind == .trojan {
+                    route.sni = l.sni
+                    route.pinSHA256 = l.pinSHA256
+                }
+                if let password = l.password, l.kind.passwordOnly || l.username != nil {
                     route.passwordStamp = ProxyPasswords.save(password, for: route) ? UUID().uuidString : nil
                 }
                 route.enabled = true
                 linked += 1
             }
             newRoutes.append(route)
+        }
+        // Backups name proxies of the same file, by file index.
+        let idByIndex = Dictionary(uniqueKeysWithValues: zip(applied.proxies.map(\.index), newRoutes.map(\.id)))
+        for (i, np) in applied.proxies.enumerated() {
+            if let backup = np.fallback, let id = idByIndex[backup], id != newRoutes[i].id { newRoutes[i].fallbackID = id }
         }
 
         if let sites = applied.direct_sites {

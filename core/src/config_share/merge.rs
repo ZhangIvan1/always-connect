@@ -314,6 +314,10 @@ pub struct NewProxy {
     pub sites: Vec<String>,
     pub exceptions: Vec<String>,
     pub dns: Option<crate::rule_dns::Config>,
+    /// The file index of the imported proxy taking this one's sites when it
+    /// cannot be reached (only when that proxy is imported too).
+    pub fallback: Option<usize>,
+    pub via_cisco: bool,
 }
 
 #[derive(Serialize, Debug, Default, PartialEq)]
@@ -392,6 +396,12 @@ pub fn apply(req: &ApplyRequest) -> Applied {
             sites: x.rules.clone(),
             exceptions: x.exceptions.clone(),
             dns: file.proxies[x.index].dns.clone(),
+            fallback: file.proxies[x.index].fallback.as_deref().and_then(|name| {
+                file.proxies.iter().enumerate()
+                    .find(|(j, other)| *j != x.index && other.name == name && req.proxies.contains(j))
+                    .map(|(j, _)| j)
+            }),
+            via_cisco: file.proxies[x.index].via_cisco,
         });
     }
 

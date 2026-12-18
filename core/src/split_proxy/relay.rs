@@ -485,14 +485,28 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
             }
         }
     };
+    let mut proxy_index = proxy_index;
+    let mut managed = managed;
     let (upstream, early) = match opened {
         Ok(opened) => opened,
         Err(reason) => {
+            let reason = proxy_index.and_then(|(n, _)| routing.managed_failure(n)).unwrap_or(reason);
             if let Some((n, key)) = proxy_index { routing.record_for(n, key, Some(&reason)); }
-            routing.failed(&resolved.target.label(), &reason);
-            reset(&client);
-            forget();
-            return;
+            // The proxy's backup, for this connection too (spec/trojan-proxy.md §4.2).
+            match fail_over(routing, &resolved, destination.port()) {
+                Some((opened, retry, via)) => {
+                    proxy_index = Some(via);
+                    managed = None;
+                    if let Some(entry) = open.lock().unwrap().streams.get_mut(&id) { entry.route = retry; }
+                    opened
+                }
+                None => {
+                    routing.failed(&resolved.target.label(), &reason);
+                    reset(&client);
+                    forget();
+                    return;
+                }
+            }
         }
     };
     // Proxied bytes are counted for the panel; a local proxy's own
@@ -526,6 +540,30 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
     }
     splice(&client, &upstream, routing, leg, awaiting_reply, managed);
     forget();
+}
+
+/// Opens `resolved` through its proxy's backup after the proxy failed:
+/// exit protection is checked again for the backup's road.
+fn fail_over(routing: &Arc<Routing>, resolved: &ResolvedTarget, port: u16)
+    -> Option<((TcpStream, Vec<u8>), ResolvedTarget, (usize, Option<(u128, u64)>))>
+{
+    let retry = routing.fail_over(resolved)?;
+    if routing.check_egress(&retry).is_err() { return None; }
+    let RouteVia::Proxy { server, index, health_key } = &retry.via else { return None };
+    let target = retry.dial_target();
+    let opened = if routing.table().hysteria.contains_key(index) {
+        ManagedPeer { routing, index: *index, backend: server }.open(&target, port).map(|stream| (stream, Vec::new()))
+    } else {
+        open_through(server, &target, port)
+    };
+    match opened {
+        Ok(opened) => Some((opened, retry.clone(), (*index, *health_key))),
+        Err(reason) => {
+            let reason = routing.managed_failure(*index).unwrap_or(reason);
+            routing.record_for(*index, *health_key, Some(&reason));
+            None
+        }
+    }
 }
 
 struct ManagedPeer<'a> {

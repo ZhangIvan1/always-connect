@@ -86,7 +86,7 @@ struct ProxySections: View {
                         .buttonStyle(.borderless)
                 }
             } footer: {
-                Footnote("命中规则的网站经你的 SOCKS5 / HTTP / Hysteria2 代理访问；代理不通时直接打不开，不会改走别的路。"
+                Footnote("命中规则的网站经你的 SOCKS5 / HTTP / Hysteria2 / Trojan 代理访问；代理不通时改经它的备用代理，没设备用就打不开，不会改走直连或 Cisco。"
                          + (routes.count > 1 ? "几个代理都命中同一个网站时，用排在前面的。" : ""))
             }
         }
@@ -110,6 +110,7 @@ struct ProxySections: View {
         }
         .sheet(item: $editing) { route in
             ProxyEditor(route: route, isNew: !routes.contains(where: { $0.id == route.id }),
+                        others: routes.filter { $0.id != route.id },
                         cancel: { editing = nil }) { saved in
                 editing = nil
                 if let index = routes.firstIndex(where: { $0.id == saved.id }) { routes[index] = saved } else { routes.append(saved) }
@@ -132,10 +133,11 @@ struct ProxySections: View {
             ForEach([
                 "域名、网站清单规则：查 DNS 之前就交给代理，域名由代理解析，排在「不走 Cisco 的网站」之前；如果同时受出口保护，会先经此代理核实出口。",
                 "geoip、网段规则：按 DNS 答复的地址判断（连着 Cisco 时问 Cisco 的 DNS，否则问本地网络的）；直接写的网段，连 IP 也走代理。",
-                "TCP 全部代理都转发；UDP（如 QUIC / HTTP/3）经 SOCKS5 和 Hysteria2 转发，HTTP 代理的网站浏览器会自动改用 TCP。",
-                "代理服务器本身一律走本地网络，不经 Cisco（Hysteria2 也只能这样：Cisco 隧道的包太小，QUIC 过不去）。",
+                "TCP 全部代理都转发；UDP（如 QUIC / HTTP/3）经 SOCKS5、Hysteria2 和 Trojan 转发，HTTP 代理的网站浏览器会自动改用 TCP。",
+                "代理服务器本身走本地网络，不经 Cisco（Hysteria2 也只能这样：Cisco 隧道的包太小，QUIC 过不去）。Trojan 可以设成本地网络连不上时经 Cisco 连服务器。",
+                "有的网络会挡 UDP，Hysteria2 就连不上：给它设一个 Trojan（走 TCP）做「连不上时改用」的备用代理，会自动切过去，恢复后切回。",
                 "Cisco 没连时代理照样生效（只开代理）：命中规则的网站走代理，其余走本地网络。",
-                "代理连不上、拒绝或密码不对：这些网站直接打不开，不会改走直连或 Cisco。",
+                "代理连不上、拒绝或密码不对：设了备用代理就改经备用，没设或备用也不通时这些网站打不开，不会改走直连或 Cisco。",
             ], id: \.self) { line in
                 Text("• " + line).fixedSize(horizontal: false, vertical: true)
             }
@@ -150,6 +152,7 @@ struct ProxySections: View {
         case .socks5: return "point.3.connected.trianglepath.dotted"
         case .http: return "globe"
         case .hysteria2: return "bolt.fill"
+        case .trojan: return "lock.shield"
         }
     }
 
@@ -162,9 +165,12 @@ struct ProxySections: View {
                 Text(route.rowSubtitle)
                     .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
                 ProxyStatusLine(route: route, check: health.checks[route.id], checking: health.checking.contains(route.id))
+                if let backup = route.fallbackID.flatMap({ id in routes.first { $0.id == id } }) {
+                    Text("连不上时改用「\(backup.name)」").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
             Spacer(minLength: 8)
-            Text("\(route.sites.count) 条规则")
+            Text(route.sites.isEmpty ? "只作备用" : "\(route.sites.count) 条规则")
                 .font(.caption).foregroundStyle(.secondary)
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(Capsule().fill(Color.secondary.opacity(0.12)))
@@ -187,6 +193,7 @@ struct ProxySections: View {
                 Divider()
                 Button("删除", role: .destructive) {
                     routes.removeAll { $0.id == route.id }
+                    for i in routes.indices where routes[i].fallbackID == route.id { routes[i].fallbackID = nil }
                     if !preview { ProxyPasswords.delete(for: route) }
                     save()
                 }
@@ -224,6 +231,10 @@ struct ProxyEditor: View {
     let cancel: () -> Void
     let done: (ProxyRoute) -> Void
     private let original: ProxyRoute
+    /// The other proxies, for 连不上时改用 (spec/trojan-proxy.md §4.2).
+    private let others: [ProxyRoute]
+    @State private var fallbackID: UUID?
+    @State private var viaCisco: Bool
     @State private var link: String
     @State private var name: String
     @State private var rules: String
@@ -239,10 +250,13 @@ struct ProxyEditor: View {
     private let previewProtectedSites: [String]?
 
     /// `previewCheck`: a check result shown as if just made (screenshots).
-    init(route: ProxyRoute, isNew: Bool, previewCheck: ProxyCheck? = nil, previewSavesFirst: Bool? = nil,
+    init(route: ProxyRoute, isNew: Bool, others: [ProxyRoute] = [], previewCheck: ProxyCheck? = nil, previewSavesFirst: Bool? = nil,
          previewProtectedSites: [String]? = nil,
          cancel: @escaping () -> Void, done: @escaping (ProxyRoute) -> Void) {
         self.isNew = isNew
+        self.others = others
+        _fallbackID = State(initialValue: route.fallbackID.flatMap { id in others.contains { $0.id == id } ? id : nil })
+        _viaCisco = State(initialValue: route.viaCisco == true)
         self.cancel = cancel
         self.done = done
         self.previewSavesFirst = previewSavesFirst
@@ -293,7 +307,7 @@ struct ProxyEditor: View {
     /// A saved password is kept when editing without retyping it.
     private var keepsPassword: Bool {
         guard let l = parsed.link, l.password == nil, original.passwordStamp != nil else { return false }
-        if l.kind == .hysteria2 { return original.kind == .hysteria2 }
+        if l.kind.passwordOnly { return original.kind == l.kind }
         guard let user = l.username else { return false }
         return original.username == user
     }
@@ -304,7 +318,7 @@ struct ProxyEditor: View {
     }
     private var missingPassword: Bool {
         guard let l = parsed.link else { return false }
-        if l.kind == .hysteria2 { return l.password == nil && !keepsPassword }
+        if l.kind.passwordOnly { return l.password == nil && !keepsPassword }
         return l.username != nil && l.password == nil && !keepsPassword
     }
     private var missingObfsPassword: Bool {
@@ -327,7 +341,8 @@ struct ProxyEditor: View {
     /// A failed check shown for what is typed now: 完成 saves anyway.
     private var overriding: Bool { result.map { $0.key == checkKey && $0.check.level != .ok } ?? false }
     private var canSave: Bool {
-        guard parsed.link != nil, rulesParsed.issues.isEmpty, !rulesParsed.sites.isEmpty,
+        // No sites: the proxy is only another one's backup (§4.2).
+        guard parsed.link != nil, rulesParsed.issues.isEmpty,
               exceptionsParsed.issues.isEmpty, dns.valid else { return false }
         return !missingPassword && !missingObfsPassword
     }
@@ -340,16 +355,18 @@ struct ProxyEditor: View {
                 VStack(alignment: .leading, spacing: 18) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("代理地址").font(.callout.weight(.medium))
-                        AlwaysTextField("socks5://、http:// 或 hysteria2:// 链接", text: $link, monospaced: true)
+                        AlwaysTextField("socks5://、http://、hysteria2:// 或 trojan:// 链接", text: $link, monospaced: true)
                         status
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("名称").font(.callout.weight(.medium))
                         AlwaysTextField(parsed.link.map { l in
-                            l.name ?? (l.kind == .hysteria2 ? l.host : "\(l.host):\(l.port)")
+                            l.name ?? (l.kind.passwordOnly ? l.host : "\(l.host):\(l.port)")
                         } ?? "可不填", text: $name)
                     }
+
+                    fallbackFields
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("经这个代理访问的网站").font(.callout.weight(.medium))
@@ -412,7 +429,7 @@ struct ProxyEditor: View {
             let warn = missingPassword || missingObfsPassword
             let text: String = {
                 if missingPassword {
-                    return l.kind == .hysteria2
+                    return l.kind.passwordOnly
                         ? "\(l.summary)，还缺密码：写成 密码@地址"
                         : "\(l.summary)，还缺密码：写成 用户名:密码@地址"
                 }
@@ -432,7 +449,7 @@ struct ProxyEditor: View {
             .foregroundStyle(warn ? Color.orange : Color.green)
         case .problem(let problem):
             if link.trimmingCharacters(in: .whitespaces).isEmpty {
-                Text("支持 socks5://、http://、hysteria2://（hy2://）、主机:端口，也可粘贴逗号写法")
+                Text("支持 socks5://、http://、hysteria2://（hy2://）、trojan://、主机:端口，也可粘贴逗号写法")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
@@ -445,6 +462,38 @@ struct ProxyEditor: View {
         }
     }
 
+    /// 连不上时改用, and for Trojan the way around a local network that
+    /// cannot reach the server (spec/trojan-proxy.md §4.2, §4.3).
+    @ViewBuilder private var fallbackFields: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("连不上时改用").font(.callout.weight(.medium))
+            Picker("连不上时改用", selection: $fallbackID) {
+                Text("不改用").tag(UUID?.none)
+                ForEach(others) { other in Text(other.name.isEmpty ? other.kind.label : other.name).tag(UUID?.some(other.id)) }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 260, alignment: .leading)
+            .disabled(others.isEmpty)
+            Text(others.isEmpty
+                 ? "再添加一个代理后，可以选它做备用：这个代理连不上时，它的网站自动改经备用代理。"
+                 : "这个代理连不上时，它的网站自动改经所选代理，恢复后切回；两个都连不上才打不开，不会改走直连或 Cisco。")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if rulesParsed.sites.isEmpty && rulesParsed.issues.isEmpty {
+                Text("没写网站时，这个代理只作为别的代理的备用。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        if parsed.link?.kind == .trojan {
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("直连不通时经 Cisco 连接", isOn: $viaCisco)
+                Text("本地网络连不上这台服务器时，改经公司 VPN 连它，恢复后改回本地网络。公司能看到你在连这台服务器，看不到内容。只在自建连接连着时生效。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     /// Under the rules: the check 完成 runs before saving (§69.8).
     @ViewBuilder private var checkView: some View {
         if matchesSaved, result?.key != checkKey {
@@ -452,7 +501,7 @@ struct ProxyEditor: View {
         } else if checkingNow {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(parsed.link?.kind == .hysteria2
+                Text(parsed.link?.kind.passwordOnly == true
                      ? "正在检测：连上服务器、核对密码与证书、试着经它打开规则里的网站…"
                      : "正在检测：连代理、核对密码、试着经它打开规则里的网站…")
                     .font(.caption).foregroundStyle(.secondary)
@@ -488,10 +537,22 @@ struct ProxyEditor: View {
         saved.exceptions = excluded.isEmpty ? nil : excluded
         saved.dns = dns.value
         let typedName = name.trimmingCharacters(in: .whitespaces)
-        let fallbackName = l.kind == .hysteria2 ? l.host : "\(l.host):\(l.port)"
-        saved.name = !typedName.isEmpty ? typedName : (l.name ?? fallbackName)
+        let defaultName = l.kind.passwordOnly ? l.host : "\(l.host):\(l.port)"
+        saved.name = !typedName.isEmpty ? typedName : (l.name ?? defaultName)
         saved.username = l.username
-        if l.kind == .hysteria2 {
+        saved.fallbackID = fallbackID == original.id ? nil : fallbackID
+        saved.viaCisco = l.kind == .trojan && viaCisco ? true : nil
+        if l.kind == .trojan {
+            saved.sni = l.sni
+            saved.pinSHA256 = l.pinSHA256
+            saved.hysteriaPorts = nil
+            saved.obfs = nil
+            saved.obfsPasswordStamp = nil
+            saved.ech = nil
+            saved.upMbps = nil
+            saved.downMbps = nil
+            saved.hopSeconds = nil
+        } else if l.kind == .hysteria2 {
             saved.hysteriaPorts = l.ports
             saved.sni = l.sni
             saved.pinSHA256 = l.pinSHA256
@@ -538,7 +599,12 @@ struct ProxyEditor: View {
 
     private func commit(_ l: ProxyLink) {
         var saved = candidate(l)
-        if l.kind == .hysteria2 {
+        if l.kind == .trojan {
+            ProxyPasswords.deleteObfs(for: saved)
+            if let password = l.password {
+                saved.passwordStamp = ProxyPasswords.save(password, for: saved) ? UUID().uuidString : nil
+            }
+        } else if l.kind == .hysteria2 {
             if let password = l.password {
                 saved.passwordStamp = ProxyPasswords.save(password, for: saved) ? UUID().uuidString : nil
             }

@@ -293,11 +293,12 @@ fn proxy(data: &Value, out: &mut String) {
         .map_or(UNKNOWN, |active| if active { "是" } else { "否" });
     writeln!(
         out,
-        "代理：{} 个（SOCKS5 {}，HTTP {}，Hysteria2 {}），启用 {enabled} 个",
+        "代理：{} 个（SOCKS5 {}，HTTP {}，Hysteria2 {}，Trojan {}），启用 {enabled} 个",
         rows.len(),
         count_kind("socks5"),
         count_kind("http"),
-        count_kind("hysteria2")
+        count_kind("hysteria2"),
+        count_kind("trojan")
     )
     .unwrap();
     writeln!(
@@ -317,6 +318,7 @@ fn proxy(data: &Value, out: &mut String) {
             Some("socks5") => "SOCKS5",
             Some("http") => "HTTP",
             Some("hysteria2") => "Hysteria2",
+            Some("trojan") => "Trojan",
             _ => UNKNOWN,
         };
         let observed = row["key"]

@@ -923,7 +923,7 @@ impl Shared {
                 c.proxy_routes_ready = false;
                 c.physical_gateway = None;
                 if let Some(proxy) = &c.proxy {
-                    crate::split_proxy::hysteria::shared().physical_network_lost(&proxy.routing);
+                    crate::split_proxy::hysteria::shared().physical_network_lost(&proxy.routing); crate::split_proxy::trojan::shared().network_changed();
                 }
                 c.tunnel_if = None;
                 c.local_dns.clear();
@@ -988,7 +988,7 @@ impl Shared {
         // direct networks, §40.1) go via the new router.
         c.proxy_routes_ready = false;
         c.routes_need_repoint = true;
-        if let Some(proxy) = &c.proxy { crate::split_proxy::hysteria::shared().physical_network_lost(&proxy.routing); }
+        if let Some(proxy) = &c.proxy { crate::split_proxy::hysteria::shared().physical_network_lost(&proxy.routing); crate::split_proxy::trojan::shared().network_changed(); }
         c.tunnel_if = None;
         if c.forwarder.is_some() || c.config.relay.is_some() {
             c.local_dns = if c.config.no_routes { Vec::new() } else { (self.hooks.local_dns)(interface) };

@@ -24,6 +24,10 @@ pub extern "C" fn ac_proxy_probe(server: *const c_char, rules: *const c_char) ->
     let (site, dns) = crate::split_proxy::site_and_dns(&rules);
     let result = match crate::split_proxy::Server::parse(&line) {
         Some(server) => crate::split_proxy::probe(&server, site.as_deref(), dns.as_ref()),
+        None if line.starts_with("trojan ") => match crate::split_proxy::TrojanSpec::parse_rule_line(&line) {
+            Some(spec) => crate::split_proxy::trojan::probe(&spec, site.as_deref(), dns.as_ref()),
+            None => crate::split_proxy::Probe { level: crate::split_proxy::Level::Fail, text: "代理地址无效".into(), millis: None },
+        },
         None => crate::split_proxy::Probe { level: crate::split_proxy::Level::Fail, text: "代理地址无效".into(), millis: None },
     };
     let json = serde_json::json!({"level": result.level.word(), "text": result.text, "millis": result.millis, "site": site});
@@ -335,6 +339,7 @@ pub extern "C" fn ac_hysteria_set_binary(path: *const c_char,
 pub extern "C" fn ac_hysteria_stop_all() {
     crate::split_proxy::redirect::release_handover();
     crate::split_proxy::hysteria::shared().stop_all();
+    crate::split_proxy::trojan::shared().stop_all();
 }
 
 /// Removes stale per-run Hysteria2 config directories left by a crashed service.

@@ -55,7 +55,7 @@
 - **🛡️ 断线不漏网**：断开期间用 macOS 自带的防火墙关掉本地出口，只留 DNS、局域网和 VPN 网关；网关证书校验失败时也保持拦截。连回来，或者你主动断开，才恢复正常上网。
 - **🔀 按网站分流**：设置 →「分流」一个开关打开，网站有三个去向：
   - **分流直连**：名单里的网站走本地网络、不经过单位网络；
-  - **分流代理**：命中规则的网站经你自己的 SOCKS5 / HTTP / Hysteria2 代理，粘贴一行链接即可（支持用户名密码、端口跳跃、证书指纹与 UDP）；代理连不上时这些网站直接打不开，不会改走直连或 VPN。Cisco 关着时也能只开代理；
+  - **分流代理**：命中规则的网站经你自己的 SOCKS5 / HTTP / Hysteria2 / Trojan 代理，粘贴一行链接即可（支持用户名密码、端口跳跃、证书指纹与 UDP）；代理连不上时改经你指定的备用代理（比如挡 UDP 的网络里 Hysteria2 改用走 TCP 的 Trojan），没设备用就打不开，不会改走直连或 VPN。Cisco 关着时也能只开代理；
     面板收到网站回应时显示耗时，设了自定义 DNS 的代理也照实际访问的路径测。规则里没有可测的网站名时显示「已连上，未测网站」。
   - 其余照常走 VPN。
 
@@ -146,7 +146,7 @@ AlwaysConnect 由两个程序组成：**菜单栏 App** 和**后台服务**。�
 | App 给后台服务发指令 | XPC：`Sources/Shared/HelperXPC.swift`；后台服务外壳在 `Sources/Helper/` |
 | 运行 openconnect、掉线重连 | `core/src/oc_engine.rs`；配置隧道接口和 DNS 的 vpnc-script 在 `Sources/Helper/VpncScript.swift` |
 | 按网站分流 | `core/src/dns_forwarder.rs`（本机 DNS 转发）、`core/src/direct_routes.rs`（直连路由）；名单写法的解析在 `Sources/App/ListRules.swift` |
-| 分流代理 | `core/src/split_proxy/`（经 utun 虚拟网卡收发流量、SOCKS5 / HTTP CONNECT 转发、启动内置 Hysteria2 客户端、代理检测）；一行地址的解析在 `Sources/App/ProxyRoutes.swift` |
+| 分流代理 | `core/src/split_proxy/`（经 utun 虚拟网卡收发流量、SOCKS5 / HTTP CONNECT 转发、启动内置 Hysteria2 客户端、内置 Trojan 客户端、备用代理切换、代理检测）；一行地址的解析在 `Sources/App/ProxyRoutes.swift` |
 | 断线保护 | `core/src/network_guard.rs`（全项目唯一修改 pf 的地方）、`core/src/kill_switch.rs`（经 Cisco 时的掉线监视） |
 | 路由设置与恢复 | Rust 的 `core/src/route_owner.rs`；自建连接与分流直连共用一本路由台账 |
 
@@ -233,7 +233,7 @@ xattr -dr com.apple.quarantine /Applications/AlwaysConnect.app
 | 断线期间不漏网 | ✅ 本机实测：逐秒探测零泄漏，DNS 与局域网可用 |
 | 掉线后自动重新登录 | ✅ 本机实测：确认后 25 秒连回 |
 | 按网站分流（App 内证书转接） | ✅ 本机实测：连通、掉线 8 秒自动连回且零泄漏、退出干净 |
-| 分流代理（SOCKS5 / HTTP / Hysteria2）、只开代理 | ✅ CI 验证虚拟网卡 TCP/UDP 通路、代理互通及只开代理交接；⏳ 真机与签名来宾复测见 L47、L68 和 HY-02 |
+| 分流代理（SOCKS5 / HTTP / Hysteria2 / Trojan）、只开代理 | ✅ CI 验证虚拟网卡 TCP/UDP 通路、代理互通及只开代理交接，Trojan 与备用切换有整环测试；⏳ 真机与签名来宾复测见 L47、L68、L90 和 HY-02 |
 | 出口保护 | ✅ CI 整环；⏳ 真实网关待实测（清单 K 节） |
 | 分享配置（导出、导入、撤销） | ✅ CI 整环（隔离的设置与钥匙串）；⏳ 两台 Mac 之间待实测（L36） |
 | 编译、引擎整环、脚本分支、pf 规则解析、证书转接 | ✅ CI（Linux + macOS） |

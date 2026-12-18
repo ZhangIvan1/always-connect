@@ -565,6 +565,17 @@ struct ConnectionsUITest {
             route: proxyRoutes[0], isNew: false, previewSavesFirst: false,
             previewProtectedSites: ["example.test", "full:exact.test"],
             cancel: {}, done: { _ in })))
+        var trojanRoute = ProxyRoute(name: "示例 Trojan", kind: .trojan, host: "proxy.example.test", port: 443, sites: [],
+                                     sni: "cdn.example.test")
+        trojanRoute.viaCisco = true
+        var mainRoute = proxyRoutes[0]
+        mainRoute.fallbackID = trojanRoute.id
+        render("proxy-editor-fallback", 520, 552, AnyView(ProxyEditor(
+            route: mainRoute, isNew: false, others: [trojanRoute], previewSavesFirst: false,
+            cancel: {}, done: { _ in })))
+        render("proxy-editor-trojan", 520, 552, AnyView(ProxyEditor(
+            route: trojanRoute, isNew: false, others: [mainRoute], previewSavesFirst: false,
+            cancel: {}, done: { _ in })))
         render("split-direct", 760, 730, AnyView(SplitPage(preview: SplitPagePreview(
             sites: [DirectSite(name: "example.test", domains: ["example.test"])],
             directExceptions: ["full:login.example.test"]), section: .constant("direct"))))

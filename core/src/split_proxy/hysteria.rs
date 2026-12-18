@@ -16,7 +16,7 @@
 mod logs;
 mod probe;
 mod process;
-mod uri;
+pub(crate) mod uri;
 
 use super::{Kind, Routing, Server};
 use crate::network_guard;
@@ -43,6 +43,34 @@ pub use uri::{
 };
 
 const BACKOFF_SECS: &[u64] = &[1, 2, 5, 10, 20, 30];
+/// The same failure of the same proxy is written once per this (spec/trojan-proxy.md §4.4).
+const REPEAT_WINDOW: Duration = Duration::from_secs(600);
+
+/// Repeated failure lines folded into one: a client retrying every half
+/// minute for hours pushed everything else out of the capped log.
+#[derive(Default)]
+pub(crate) struct Repeats(Mutex<HashMap<usize, (String, Instant, u64)>>);
+
+impl Repeats {
+    /// Some(n): write the line now, noting `n` folded repeats; None: fold it.
+    pub(crate) fn admit(&self, proxy: usize, reason: &str, now: Instant) -> Option<u64> {
+        let mut seen = self.0.lock().unwrap();
+        match seen.get_mut(&proxy) {
+            Some((last, since, folded)) if last == reason && now.duration_since(*since) < REPEAT_WINDOW => {
+                *folded += 1;
+                None
+            }
+            Some(entry) => {
+                let folded = if entry.0 == reason { entry.2 } else { 0 };
+                *entry = (reason.to_owned(), now, 0);
+                Some(folded)
+            }
+            None => { seen.insert(proxy, (reason.to_owned(), now, 0)); Some(0) }
+        }
+    }
+}
+
+static REPEATS: std::sync::LazyLock<Repeats> = std::sync::LazyLock::new(Repeats::default);
 const HANDOVER_GRACE: Duration = Duration::from_secs(15);
 const STALLED_AUTH_TIMEOUT: Duration = Duration::from_millis(1800);
 const STALLED_AUTH_REUSE: Duration = Duration::from_secs(2);
@@ -794,8 +822,11 @@ impl HysteriaManager {
                                     r.record(idx, Some(reason));
                                 }
                                 drop(st);
-                                let clean = redact_log_line(&line, &secret_refs);
-                                network_guard::log(&format!("hysteria2[{idx}]: {reason} ({clean})"));
+                                if let Some(repeats) = REPEATS.admit(idx, reason, Instant::now()) {
+                                    let clean = redact_log_line(&line, &secret_refs);
+                                    let note = if repeats > 0 { format!("（此前 10 分钟内同样的失败又发生 {repeats} 次）") } else { String::new() };
+                                    network_guard::log(&format!("hysteria2[{idx}]: {reason}{note} ({clean})"));
+                                }
                             }
                             LogEvent::Ignore => {}
                         }

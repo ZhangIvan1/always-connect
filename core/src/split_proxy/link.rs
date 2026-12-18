@@ -10,6 +10,7 @@ enum Kind {
     Socks5,
     Http,
     Hysteria2,
+    Trojan,
 }
 
 #[derive(Default, Serialize)]
@@ -39,7 +40,7 @@ pub(crate) fn parse(input: &str) -> Result<Link, String> {
     // Foundation's whitespace set also contains ZERO WIDTH SPACE.
     let text = input.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{200b}');
     if text.is_empty() {
-        return Err("填一个代理地址，例如 socks5://1.2.3.4:1080 或 hy2://密码@主机:443".into());
+        return Err("填一个代理地址，例如 socks5://1.2.3.4:1080、hy2://密码@主机:443 或 trojan://密码@主机:443".into());
     }
     let scheme = scheme_index(text);
     if let Some(index) = scheme {
@@ -68,6 +69,20 @@ pub(crate) fn parse(input: &str) -> Result<Link, String> {
                     up_mbps: uri.up_mbps,
                     down_mbps: uri.down_mbps,
                     hop_seconds: uri.hop_secs,
+                    hysteria_summary: Some(uri.summary),
+                    ..Link::default()
+                });
+            }
+            "trojan" => {
+                let uri = super::trojan::parse_uri(text.split('\0').next().unwrap_or(text))?;
+                return Ok(Link {
+                    kind: Kind::Trojan,
+                    host: uri.host,
+                    port: uri.port,
+                    password: uri.password,
+                    name: uri.name,
+                    sni: uri.sni,
+                    pin_sha256: uri.pin_sha256,
                     hysteria_summary: Some(uri.summary),
                     ..Link::default()
                 });

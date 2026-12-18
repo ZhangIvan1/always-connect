@@ -2341,6 +2341,62 @@ run = ["scripts/hysteria-interop-test.sh", "cd core && cargo test split_proxy"]
 expect = ["全绿"]
 refs = ["DESIGN §72.1"]
 
+[[case]]
+id = "TRJ-01"
+feature = "split-proxy"
+type = "functional"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test split_proxy::trojan"
+timeout_sec = 300
+title = "Trojan 经本地入口转发 TCP 与 UDP，错指纹、错密码、服务器不通都说清楚（整环模拟）"
+run = ["cd core && cargo test split_proxy::trojan"]
+expect = [
+  "测试内 Trojan 服务端替身走真套接字：TCP 往返、两个方向同时 4 MiB、UDP 关联往返",
+  "错指纹写「证书对不上」，服务器不通写「连不上服务器」，错密码的检测写「服务器没认这个密码」，都不改走别的路",
+]
+refs = ["DESIGN §117.2", "L90"]
+
+[[case]]
+id = "TRJ-02"
+feature = "split-proxy"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test split_proxy::trojan::tests"
+timeout_sec = 300
+title = "代理连不上时网站改经备用代理，不改走直连或 Cisco；重复失败只记一行（模拟）"
+run = ["cd core && cargo test split_proxy::trojan::tests"]
+expect = [
+  "主代理一条连接失败后同一连接改经备用，之后 60 秒备用先走；没设备用时照旧拒绝；互相指向的一对都不生效",
+  "同一代理同一原因 10 分钟内只写第一次，过后注明折叠了几次",
+]
+refs = ["DESIGN §117.3", "DESIGN §117.5", "L90"]
+notes = "2026-12-18 维护者在一个挡 UDP 的 Wi-Fi 上，Hysteria2 每 35 秒报「UDP 出不去」约 4 小时，网站一直打不开；重复报错挤掉了后台服务日志里同时段 SOCKS5 的记录"
+
+[[case]]
+id = "TRJ-03"
+feature = "split-proxy"
+type = "fault"
+priority = "P1"
+method = "real"
+group = "real-mac"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "manual"
+timeout_sec = 0
+title = "真实挡 UDP 的网络上 Hysteria2 自动改用 Trojan；Trojan 直连不通时经 Cisco"
+refs = ["L90"]
+
 # ───────────────────────── 按线路配置 DNS route-dns ─────────────────────────
 
 [[case]]
