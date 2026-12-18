@@ -5846,6 +5846,28 @@ refs = ["DESIGN §116", "I46"]
 notes = "2026-12-18 真机上办公室路由器连续不回 ARP 约两分半，每次登录都在网关回应前结束，面板只写「连接在隧道建立前中断」，用户一直等手机确认；去掉修复时本用例失败，last_error 停在旧的笼统提示"
 
 [[case]]
+id = "OBS-08"
+feature = "network-incidents"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test network_snapshot::system"
+timeout_sec = 120
+title = "网络现场不把上一份现场里的写操作当成最近写入（整环模拟）"
+run = ["cd core && cargo test network_snapshot::system"]
+expect = [
+  "后台服务日志里有一天前的防火墙清空、60 秒内的规则加载和路由写入，以及一行非写操作",
+  "现场按产品的格式生成，经后台服务日志的同一条目格式写回日志，再连续采集三份",
+  "每份只列 60 秒内的两条写操作、各一次，没有 recent-write=recent-write，也没有一天前的记录，三份内容相同",
+]
+refs = ["DESIGN §98.6"]
+notes = "2026-12-18 巡检本机时发现：后台服务日志里的现场带着 recent-write=recent-write=…（最多叠了十一层），12-18 的现场还列着 12-17 升级时的防火墙清空（reason=legacy-proxy、startup-no-record），像是刚刚发生的。真机日志轮转由 launchd 的标准错误重定向负责，本用例只替换了这个文件落点。"
+
+[[case]]
 id = "CSTART-01"
 feature = "cisco"
 type = "regression"

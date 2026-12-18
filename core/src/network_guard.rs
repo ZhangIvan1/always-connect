@@ -149,8 +149,13 @@ pub struct Settings {
 
 pub fn log(line: &str) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let _ = std::io::stderr().write_all(log_entry(now, line).as_bytes());
+}
+
+/// One helper.log entry: a multi-line text gets a single stamp on its first line.
+pub(crate) fn log_entry(now: u64, line: &str) -> String {
     let suffix = if line.contains('\n') { String::new() } else { crate::event_history::suffix() };
-    let _ = std::io::stderr().write_all(format!("{} {}{suffix}\n", crate::relay_log::stamp(now), line).as_bytes());
+    format!("{} {}{suffix}\n", crate::relay_log::stamp(now), line)
 }
 
 pub fn is_ip(s: &str) -> bool {

@@ -254,20 +254,36 @@ fn sysctl(name: &std::ffi::CStr) -> Option<i32> {
 }
 
 fn recent_writes(output: &mut String) {
-    let Ok(mut log) = File::open("/Library/Logs/AlwaysConnect/helper.log") else { return };
+    let Ok(log) = File::open("/Library/Logs/AlwaysConnect/helper.log") else { return };
+    recent_writes_from(log, super::now_ms() / 1000, output);
+}
+
+/// A snapshot is logged as one multi-line entry, so its own `recent-write=`
+/// lines sit in helper.log without a timestamp of their own. Only lines that
+/// start with a real timestamp are writes; anything else would compare above
+/// every stamp and re-copy old writes into each later snapshot.
+fn recent_writes_from(mut log: File, now: u64, output: &mut String) {
     let Ok(end) = log.seek(SeekFrom::End(0)) else { return };
     if log.seek(SeekFrom::Start(end.saturating_sub(128 * 1024))).is_err() { return; }
     let mut bytes = Vec::new();
     if log.take(128 * 1024).read_to_end(&mut bytes).is_err() { return; }
     let text = String::from_utf8_lossy(&bytes);
-    let since = crate::relay_log::stamp((super::now_ms() / 1000).saturating_sub(60));
+    let since = crate::relay_log::stamp(now.saturating_sub(60));
     let recent = text.lines().filter_map(|line| {
-        let (stamp, message) = line.split_once(' ')?;
+        let (stamp, message) = stamped(line)?;
         (stamp >= since.as_str() && (message.starts_with("[route] ") || message.starts_with("[guard] "))).then_some(line)
     }).rev().take(32).collect::<Vec<_>>();
     for line in recent.into_iter().rev() {
         let _ = writeln!(output, "recent-write={}", line.chars().take(256).collect::<String>());
     }
+}
+
+fn stamped(line: &str) -> Option<(&str, &str)> {
+    let (stamp, message) = (line.get(..20)?, line.get(21..)?);
+    let shape = |at: usize, byte: u8| stamp.as_bytes()[at] == byte;
+    let digits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18].iter().all(|at| stamp.as_bytes()[*at].is_ascii_digit());
+    (digits && shape(4, b'-') && shape(7, b'-') && shape(10, b'T') && shape(13, b':') && shape(16, b':') && shape(19, b'Z')
+        && line.as_bytes()[20] == b' ').then_some((stamp, message))
 }
 
 pub(super) fn collect(support: &Path, output: &mut String) {
@@ -400,5 +416,42 @@ mod tests {
         assert_eq!(path.interface.as_deref(), Some("lo0"));
         assert_eq!(path.destination, Some(Ipv4Addr::LOCALHOST.into()));
         assert_eq!(path.flags & libc::RTF_REJECT, 0);
+    }
+
+    /// Field regression (2026-12-18): each snapshot re-copied the previous
+    /// snapshot's `recent-write=` lines, nesting the prefix and reporting
+    /// day-old firewall flushes as written in the last minute.
+    #[test]
+    fn recent_writes_do_not_recopy_earlier_snapshots() {
+        use std::io::Write as _;
+        let now = 1_797_561_701;
+        let at = |ago: u64| crate::relay_log::stamp(now - ago);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("helper.log");
+        let mut log = std::fs::File::create(&path).unwrap();
+        writeln!(log, "{} [guard] flush reason=legacy-proxy result=ok", at(86_400)).unwrap();
+        writeln!(log, "{} [guard] load kind=login rules=12 result=ok attempt=1", at(20)).unwrap();
+        writeln!(log, "{} [route] add direct-host ok=1 attempt=1", at(10)).unwrap();
+        writeln!(log, "{} [engine] exit physical=en0 attempt=1", at(5)).unwrap();
+        let snapshot = |log: &std::fs::File| {
+            let mut first = super::super::Snapshot::new("deadbeef".into(), now * 1000, super::super::Reason::Manual,
+                                                         super::super::Reason::Manual, 0, false);
+            recent_writes_from(log.try_clone().unwrap(), now, &mut first.text);
+            first.finish().text
+        };
+        let mut previous = String::new();
+        for round in 0..3 {
+            let text = snapshot(&std::fs::File::open(&path).unwrap());
+            let writes: Vec<_> = text.lines().filter(|line| line.starts_with("recent-write=")).collect();
+            assert_eq!(writes.len(), 2, "round {round}: {text}");
+            assert!(writes[0].ends_with("[guard] load kind=login rules=12 result=ok attempt=1"));
+            assert!(writes[1].ends_with("[route] add direct-host ok=1 attempt=1"));
+            assert!(!text.contains("recent-write=recent-write") && !text.contains("legacy-proxy"), "round {round}: {text}");
+            if round > 0 { assert_eq!(text, previous); }
+            log.write_all(crate::network_guard::log_entry(now - 1, &text).as_bytes()).unwrap();
+            previous = text;
+        }
+        assert!(stamped("recent-write=2026-12-17T05:24:47Z [guard] flush").is_none());
+        assert!(stamped("2026-12-17T05:24:47Z").is_none());
     }
 }
