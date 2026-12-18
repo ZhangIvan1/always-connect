@@ -120,17 +120,17 @@ mac_proof = "I31"
 
 [[feature]]
 id = "split-proxy"
-title = "分流代理（SOCKS5 / HTTP / Hysteria2）"
-design = ["69", "69.22", "69.23", "70", "70.8", "70.9", "72", "74", "88", "89.1", "94.8", "94.14", "95.1", "95.2", "95.3", "95.4", "95.5", "95.6", "95.7", "95.8", "95.9", "95.10", "95.11", "95.12", "95.13", "96.1", "96.3", "96.5"]
-settings = "分流 / 分流代理，区分代理连通与网站延迟（L80、L81）"
-panel = "代理开关、健康汇总、网站延迟（L80、L81）、只开代理的状态及告警（L47）和 Hysteria2 停服时的认证失败原因（L19）"
+title = "分流代理（SOCKS5 / HTTP / Hysteria2 / Trojan）"
+design = ["69", "69.22", "69.23", "70", "70.8", "70.9", "72", "74", "88", "89.1", "94.8", "94.14", "95.1", "95.2", "95.3", "95.4", "95.5", "95.6", "95.7", "95.8", "95.9", "95.10", "95.11", "95.12", "95.13", "96.1", "96.3", "96.5", "117"]
+settings = "分流 / 分流代理，区分代理连通与网站延迟（L80、L81），连不上时改用的备用代理、Trojan 直连不通时经 Cisco（L90）"
+panel = "代理开关、健康汇总、网站延迟（L80、L81）、只开代理的状态及告警（L47）、Hysteria2 停服时的认证失败原因（L19）和代理正改用备用时的提示（L90）"
 panel_status = ["proxyOnlyRunning", "proxyOnlyStartupWarning"]
 checkup = ["proxy.tun", "proxy.health", "connection.local", "dns.forwarder"]
 diagnostics_bundle = "proxy"
 share = "proxy"
 uninstall = "停止受管代理与网卡，清除路由台账、DNS 接管状态及本项目的钥匙串项"
 cli = ["split.proxy.set"]
-tests = ["core/src/route_owner/proxy.rs", "scripts/reset-network-test.sh", "core/src/split_proxy/relay.rs", "core/src/split_proxy/tun_packet/tests.rs", "core/src/tun/darwin.rs", "core/examples/proxy-tun-check.rs", "scripts/proxy-redirect-test.sh", "scripts/proxy-tun-pf-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh", "scripts/vm-tests/host.py", "scripts/vm-tests/cases_proxy.rb", "scripts/vm-tests/cases_hysteria_auth.rb", "core/src/split_proxy/tun_routing_tests.rs", "scripts/vm-tests/cases_tun_data.rb", "scripts/vm-tests/cases_tun_transitions.rb", "scripts/tun-crash-measurement-test.rb", "scripts/tun-checkup-id-test.rb", "scripts/proxy-perf-samples-test.rb", "scripts/on-demand-test.sh"]
+tests = ["core/src/route_owner/proxy.rs", "scripts/reset-network-test.sh", "core/src/split_proxy/relay.rs", "core/src/split_proxy/tun_packet/tests.rs", "core/src/tun/darwin.rs", "core/examples/proxy-tun-check.rs", "scripts/proxy-redirect-test.sh", "scripts/proxy-tun-pf-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh", "scripts/vm-tests/host.py", "scripts/vm-tests/cases_proxy.rb", "scripts/vm-tests/cases_hysteria_auth.rb", "core/src/split_proxy/tun_routing_tests.rs", "scripts/vm-tests/cases_tun_data.rb", "scripts/vm-tests/cases_tun_transitions.rb", "scripts/tun-crash-measurement-test.rb", "scripts/tun-checkup-id-test.rb", "scripts/proxy-perf-samples-test.rb", "scripts/on-demand-test.sh", "core/src/split_proxy/trojan/tests.rs", "core/src/config_share/tests.rs"]
 mac_proof = "L68"
 
 [[feature]]
@@ -521,6 +521,8 @@ ech = "proxy.link ech（完整链接选项开启时）"
 upMbps = "proxy.link upmbps"
 downMbps = "proxy.link downmbps"
 hopSeconds = "proxy.link hop"
+fallbackID = "proxy.fallback（按名字指向同一文件里的代理）"
+viaCisco = "proxy.cisco"
 
 [settings_fields."EgressProtection"]
 enabled = "none: 导入的规则先暂停（§75.3）"
