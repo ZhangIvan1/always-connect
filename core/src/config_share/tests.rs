@@ -472,3 +472,35 @@ fn free_names_count_up() {
     assert_eq!(free_name("b", &taken), "b");
     assert_eq!(free_name("A", &taken), "A（导入 2）");
 }
+
+#[test]
+fn trojan_links_backups_and_the_cisco_switch_travel_together() {
+    let mut from = local();
+    let mut trojan = LocalProxy {
+        id: "p3".into(), name: "示例 Trojan".into(), kind: "trojan".into(), host: "proxy.example.net".into(),
+        port: 8443, password: Some("tr0jan pw".into()), sni: Some("cdn.example.net".into()),
+        via_cisco: Some(true), ..Default::default()
+    };
+    trojan.sites.clear();
+    from.proxies[1].fallback_id = Some("p3".into());
+    from.proxies.push(trojan);
+    let mut req = everything(false);
+    req.local = from;
+    req.proxies.push("p3".into());
+    let hidden = export(&req);
+    assert!(hidden.text.contains("link = \"trojan://{password}@{host}:8443?sni={sni}\""), "{}", hidden.text);
+    assert!(hidden.text.contains("fallback = \"示例 Trojan\"") && hidden.text.contains("cisco = true"), "{}", hidden.text);
+    assert!(!hidden.text.contains("tr0jan"));
+    req.full_links = true;
+    let full = export(&req);
+    assert!(full.text.contains("link = \"trojan://tr0jan%20pw@proxy.example.net:8443?sni=cdn.example.net\""), "{}", full.text);
+    // Imported into an empty Mac: the backup points at the imported Trojan.
+    let here = Local { proxies: Vec::new(), ..local() };
+    let a = apply(&ApplyRequest { text: full.text.clone(), local: here, proxies: vec![0, 1, 2], ..Default::default() });
+    let names: Vec<_> = a.proxies.iter().map(|p| (p.kind.as_str(), p.fallback, p.via_cisco)).collect();
+    assert_eq!(names, vec![("socks5", None, false), ("hysteria2", Some(2), false), ("trojan", None, true)]);
+    // Without the backup in the import, no dangling reference.
+    let here = Local { proxies: Vec::new(), ..local() };
+    let a = apply(&ApplyRequest { text: full.text, local: here, proxies: vec![1], ..Default::default() });
+    assert_eq!(a.proxies[0].fallback, None);
+}

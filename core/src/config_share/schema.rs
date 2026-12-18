@@ -93,6 +93,9 @@ pub struct FileProxy {
     pub rules: Vec<String>,
     pub exceptions: Vec<String>,
     pub dns: Option<crate::rule_dns::Config>,
+    /// The name of the proxy in this file taking this one's sites when it cannot be reached.
+    pub fallback: Option<String>,
+    pub via_cisco: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -286,7 +289,7 @@ pub(super) fn parse_with_policy(text: &str, reject_unknown_fields: bool) -> Resu
     }
     for p in proxies {
         if reject_unknown_fields {
-            check_fields(p.keys(), "proxy", &["name", "link", "rules", "exceptions", "dns"])?;
+            check_fields(p.keys(), "proxy", &["name", "link", "rules", "exceptions", "dns", "fallback", "cisco"])?;
             check_dns_fields(p.get("dns"), "proxy")?;
         }
         let name = string(p.get("name")).unwrap_or_default();
@@ -309,7 +312,9 @@ pub(super) fn parse_with_policy(text: &str, reject_unknown_fields: bool) -> Resu
             f.skip(format!("{label}的自定义 DNS 无效，已跳过"));
             continue;
         }
-        f.proxies.push(FileProxy { name, link, kind: kind.into(), rules, exceptions, dns });
+        let fallback = string(p.get("fallback")).filter(|backup| !backup.is_empty() && *backup != name);
+        let via_cisco = kind == "trojan" && p.get("cisco").and_then(|v| v.as_bool()) == Some(true);
+        f.proxies.push(FileProxy { name, link, kind: kind.into(), rules, exceptions, dns, fallback, via_cisco });
     }
 
     if let Some(egress) = share_table(table.get("egress"), "egress", reject_unknown_fields)? {
@@ -546,8 +551,10 @@ fn link_kind(link: &str) -> Result<&'static str, String> {
         "http"
     } else if lower.starts_with("hysteria2://") || lower.starts_with("hy2://") {
         "hysteria2"
+    } else if lower.starts_with("trojan://") {
+        "trojan"
     } else {
-        return Err("认不出代理类型，支持 socks5://、http://、hysteria2://".into());
+        return Err("认不出代理类型，支持 socks5://、http://、hysteria2://、trojan://".into());
     };
     for token in placeholders(link) {
         if !PLACEHOLDERS.iter().any(|(t, _)| *t == token) {

@@ -60,6 +60,10 @@ pub struct LocalProxy {
     pub up_mbps: Option<i64>,
     pub down_mbps: Option<i64>,
     pub hop_seconds: Option<i64>,
+    /// The id of the proxy that takes this one's sites when it cannot be reached.
+    pub fallback_id: Option<String>,
+    /// Trojan: reach the server through the own connection's tunnel when needed.
+    pub via_cisco: Option<bool>,
     pub sites: Vec<String>,
     pub exceptions: Vec<String>,
     pub dns: Option<crate::rule_dns::Config>,

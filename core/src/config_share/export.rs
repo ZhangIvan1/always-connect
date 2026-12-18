@@ -113,14 +113,15 @@ pub fn export(req: &ExportRequest) -> ExportResult {
 
     let mut renamed = Vec::new();
     if !proxies.is_empty() {
-        t.push_str("\n# 分流代理：按先后顺序匹配；exceptions 命中的跳过这个代理，继续往后匹配\n");
+        t.push_str("\n# 分流代理：按先后顺序匹配；exceptions 命中的跳过这个代理，继续往后匹配；\n# fallback 是这个代理连不上时改用的代理（按名字），cisco = true 表示 Trojan 直连不通时经 Cisco 连服务器\n");
+        let names: Vec<String> = proxies.iter().enumerate().map(|(i, p)| {
+            let name = p.name.trim().to_string();
+            if name.is_empty() || (!req.full_links && name_reveals(&name, p)) { format!("代理 {}", i + 1) } else { name }
+        }).collect();
         for (i, (p, link)) in proxies.iter().zip(&links).enumerate() {
-            let mut name = p.name.trim().to_string();
-            if name.is_empty() || (!req.full_links && name_reveals(&name, p)) {
-                if !name.is_empty() {
-                    renamed.push(name.clone());
-                }
-                name = format!("代理 {}", i + 1);
+            let name = names[i].clone();
+            if name != p.name.trim() && !p.name.trim().is_empty() {
+                renamed.push(p.name.trim().to_string());
             }
             if i > 0 {
                 t.push('\n');
@@ -130,6 +131,14 @@ pub fn export(req: &ExportRequest) -> ExportResult {
             t.push_str(&format!("link = {}\n", q(link)));
             t.push_str(&format!("rules = {}\n", array(&p.sites)));
             t.push_str(&format!("exceptions = {}\n", array(&p.exceptions)));
+            let backup = p.fallback_id.as_deref()
+                .and_then(|id| proxies.iter().position(|other| other.id == id && other.id != p.id));
+            if let Some(j) = backup {
+                t.push_str(&format!("fallback = {}\n", q(&names[j])));
+            }
+            if p.kind == "trojan" && p.via_cisco == Some(true) {
+                t.push_str("cisco = true\n");
+            }
             write_dns(&mut t, p.dns.as_ref());
         }
     }
@@ -212,6 +221,24 @@ pub fn proxy_link(p: &LocalProxy, full: bool) -> String {
         }
         let query = if params.is_empty() { String::new() } else { format!("/?{}", params.join("&")) };
         return format!("hysteria2://{auth}{host}:{ports}{query}");
+    }
+    if p.kind == "trojan" {
+        let auth = if full {
+            some(&p.password).map(|a| format!("{}@", enc(&a))).unwrap_or_default()
+        } else {
+            "{password}@".to_string()
+        };
+        let host = if full { p.host.clone() } else { "{host}".into() };
+        let port = if p.port > 0 { p.port } else { 443 };
+        let mut params = Vec::new();
+        if let Some(sni) = some(&p.sni) {
+            params.push(format!("sni={}", if full { enc(&sni) } else { "{sni}".into() }));
+        }
+        if let Some(pin) = some(&p.pin_sha256) {
+            params.push(format!("pinSHA256={}", if full { enc(&pin) } else { "{pin}".into() }));
+        }
+        let query = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+        return format!("trojan://{auth}{host}:{port}{query}");
     }
     let scheme = if p.kind == "http" { "http" } else { "socks5" };
     let login = match some(&p.username) {

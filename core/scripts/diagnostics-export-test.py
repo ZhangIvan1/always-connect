@@ -15,7 +15,7 @@ fixture = r'''
 import Foundation
 
 struct ProxyRoute {
-    enum Kind: String { case socks5, http, hysteria2 }
+    enum Kind: String { case socks5, http, hysteria2, trojan }
     var id = UUID()
     var healthKey = UUID()
     var kind: Kind = .hysteria2
@@ -192,7 +192,7 @@ enum CiscoProfiles {
             "app": ["系统：macOS", "后台服务版本：0.6.12"],
             "connection": ["经 Cisco", "认证中", "启动自动连接：开"],
             "split": ["直连条目：1", "例外：1", "分流直连已暂停：是", "局域网直连：关"],
-            "proxy": ["SOCKS5 0，HTTP 1，Hysteria2 1", "启用 1 个", "代理 1 · Hysteria2 · 开 · 可用", "只开代理：是"],
+            "proxy": ["SOCKS5 0，HTTP 1，Hysteria2 1，Trojan 0", "启用 1 个", "代理 1 · Hysteria2 · 开 · 可用", "只开代理：是"],
             "egress": ["规则 1 · 开 · 有拦截", "2 台服务器出口不对"],
             "dns": ["走公司 DNS 的本地规则：1 条", "自建连接：自定义DoH，备用：是，回落：指定 DNS；当前：备用",
                     "最近错误：证书错误", "代理 1：自定义普通 DNS", "代理 2：使用线路默认 DNS",
