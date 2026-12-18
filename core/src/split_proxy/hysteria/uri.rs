@@ -59,7 +59,7 @@ pub struct ParsedUri {
 
 // MARK: - Validation & URI parsing
 
-fn percent_decode(text: &str) -> Option<String> {
+pub(crate) fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -88,7 +88,7 @@ pub fn percent_encode(text: &str) -> String {
     out
 }
 
-fn is_valid_host(host: &str) -> bool {
+pub(crate) fn is_valid_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
     }

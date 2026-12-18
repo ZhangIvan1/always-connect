@@ -71,6 +71,7 @@ pub fn sync_with_egress(
         Plan::new(&proxied, direct, &attached, &endpoints)
     };
     let hysteria_specs = table.hysteria_specs();
+    let trojan_specs = table.trojan_specs();
     if let Some(current) = session.as_mut() {
         current.routing.set_table(table);
     } else {
@@ -121,6 +122,7 @@ pub fn sync_with_egress(
             }
         }
     };
+    super::trojan::shared().sync(trojan_specs, &state.routing, Some(resolver.clone()));
     super::hysteria::shared().sync_on_path(
         hysteria_specs,
         state.routing.clone(),
@@ -156,6 +158,7 @@ pub fn stop_with_handover(
         return;
     }
     super::hysteria::shared().stop_all();
+    super::trojan::shared().stop_all();
     if let Some(state) = session.take() {
         retire(state, no_routes);
     }

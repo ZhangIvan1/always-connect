@@ -174,6 +174,7 @@ impl ProxyOnly {
             ctl.invalidate();
         }
         if let Some(s) = &self.session {
+            crate::split_proxy::trojan::shared().network_changed();
             if network.interface.is_none() { crate::split_proxy::hysteria::shared().physical_network_lost(&s.routing); }
             else { s.routing.reset_health(); }
         }
