@@ -76,7 +76,7 @@ struct ApprovalPromptTest {
         guard case .show(let o1) = o.handle(.ownLogin, now: at(0)) else {
             check(false, "own login shows"); exit(1)
         }
-        check(o1.title == "正在登录 Cisco" && o1.subtitle(now: at(9)) == "收到手机请求请批准 · 0:09",
+        check(o1.title == "正在登录 Cisco" && o1.subtitle(now: at(9)) == "正在连 VPN 网关 · 0:09",
               "own wording: \(o1.subtitle(now: at(9)))")
         if case .update(let o2) = o.handle(.establishing, now: at(12)) {
             check(o2.title == "正在建立连接…", "own establishing: \(o2.title)")

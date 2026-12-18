@@ -5826,6 +5826,26 @@ expect = ["导出包含先前的三类事件，地址、域名和账号都没有
 refs = ["DESIGN §98.4"]
 
 [[case]]
+id = "OBS-07"
+feature = "network-incidents"
+type = "regression"
+priority = "P1"
+method = "vm"
+group = "diagnostics"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "product_probe", "fault_worker", "guarded_run", "console", "local_net_perm"]
+entry = "ruby:cases_observability:case_obs_07"
+timeout_sec = 330
+harness = "batch"
+title = "路由器不回 ARP 时自建连接直接说找不到路由器"
+actions = ["connect", "disconnect", "logs"]
+steps = ["关掉断线保护，在带自动回退的来宾上把默认路由指向同网段不回 ARP 的地址，再连接一个经该路由器才能到达的网关"]
+expect = ["170 秒内 status.last_error 变成「这台 Mac 找不到路由器……」，后台服务日志写明路由器地址解析不到；撤销后外网恢复"]
+refs = ["DESIGN §116", "I46"]
+notes = "2026-12-18 真机上办公室路由器连续不回 ARP 约两分半，每次登录都在网关回应前结束，面板只写「连接在隧道建立前中断」，用户一直等手机确认；去掉修复时本用例失败，last_error 停在旧的笼统提示"
+
+[[case]]
 id = "CSTART-01"
 feature = "cisco"
 type = "regression"

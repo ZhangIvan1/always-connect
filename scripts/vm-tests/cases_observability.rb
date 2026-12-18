@@ -34,10 +34,11 @@ def obs_login_progress
     waiting: status['waiting'], log_counts: logs }
 end
 
-def obs_guarded_login(scratch, protected_login: true)
+def obs_guarded_login(scratch, protected_login: true, fault: 'observability-gateway', fault_seconds: 65,
+                      run_seconds: 150, offline: 60)
   result = nil
   reopened_for_cleanup = false
-  receipt = vm_fault_run(scratch, seconds: 150, offline: 60) do |finish|
+  receipt = vm_fault_run(scratch, seconds: run_seconds, offline: offline) do |finish|
     begin
       cli('config', 'set', 'general.auto_connect_on_launch', 'off')
       cli('config', 'set', 'local.on_demand_enabled', 'off')
@@ -50,7 +51,7 @@ def obs_guarded_login(scratch, protected_login: true)
         result = yield
       else
         cli('drop-protection', 'off')
-        VMFaults.with_fault('observability-gateway', seconds: 65) do
+        VMFaults.with_fault(fault, seconds: fault_seconds) do
           cli('connect')
           result = yield
         end
@@ -115,6 +116,38 @@ def case_obs_01(scratch)
   check(section.include?('router-arp-failure') && !section.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/),
         'The report missed the router event or included a network address')
   { snapshot: incident.fetch('id'), router_restored: true, run_exit: receipt.fetch(:exit) }
+end
+
+# 2026-12-18 (DESIGN §116): the router stopped answering ARP, every login
+# attempt ended before the gateway answered, and the panel only said the
+# connection ended before the tunnel while the user waited for a phone
+# prompt that could not come. The gateway (TEST-NET, not attached) is
+# reached through the unanswered router, so the login never leaves the Mac.
+OBS_NO_ROUTER = '这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi'.freeze
+
+def case_obs_07(scratch)
+  obs_online
+  observed = []
+  login = obs_guarded_login(scratch, protected_login: false, fault: 'router-arp', fault_seconds: 200,
+                            run_seconds: 260, offline: 220) do
+    started = Time.now
+    status = nil
+    begin
+      wait_until(170, 'The own connection never said this Mac cannot find its router') do
+        status = cli_json('status')
+        error = status['last_error']
+        observed << error unless error.nil? || observed.include?(error)
+        error == OBS_NO_ROUTER
+      end
+    rescue RuntimeError => error
+      raise VMFaults::Error.new('fail', safe_error(error.message), last_errors: observed.first(6),
+                                connection: status&.dig('connection', 'state'))
+    end
+    log = cli_json('logs', '--source', 'helper', '--since', '4m').dig('result', 'lines')
+    check(log.any? { |line| line.include?('path check (网关探测): 路由器地址解析不到') }, 'The service log did not name the lost router')
+    { router_lost_reported: true, seconds_to_report: (Time.now - started).round, earlier_errors: observed.size - 1 }
+  end
+  login
 end
 
 def case_obs_02(scratch)

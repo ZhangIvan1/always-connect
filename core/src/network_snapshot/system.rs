@@ -193,6 +193,12 @@ fn arp_table() -> Option<Vec<Arp>> {
     Some(rows)
 }
 
+pub(super) fn router_unresolved(interface: &str, router: Ipv4Addr) -> bool {
+    let Some(index) = crate::route_owner::interface_index(interface) else { return false };
+    arp_table().is_some_and(|rows| rows.iter()
+        .any(|arp| arp.ip == router && u32::from(arp.index) == index && (arp.reject || !arp.resolved)))
+}
+
 pub(super) fn router_check(helper: bool) -> crate::network_check::Item {
     use crate::network_check::Item;
     let routes = crate::network_check::read_routes(READ_LIMIT);

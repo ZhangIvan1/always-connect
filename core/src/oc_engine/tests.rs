@@ -48,6 +48,46 @@ fn a_direct_network_another_owner_holds_does_not_hold_the_proxies_back() {
 }
 
 #[test]
+fn a_failed_gateway_probe_with_the_router_unresolved_says_the_router_is_lost() {
+    // 2026-12-18 (§116): the router stopped answering ARP, every relay
+    // handshake timed out and the panel only said the connection ended
+    // before the tunnel, so the user waited for a phone prompt that could
+    // not come. The probe's ARP reading now reaches the panel at once.
+    let details = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = details.clone();
+    let (engine, support) = split_engine_with_hooks("router-lost", Hooks {
+        state: Box::new(move |_, detail| seen.lock().unwrap().push(detail.to_owned())), terminal: Box::new(|_| {}),
+        network_available: Box::new(|| true), physical_network: Box::new(|_| None), local_dns: Box::new(|_| vec![]),
+        system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| false), stopped: Box::new(|| {}),
+    });
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.path_probe = Some(7);
+        engine.shared.path_probed(&mut c, 7, false, true);
+        assert!(c.router_lost);
+        assert_eq!(c.last_error.as_deref(), Some(LOGIN_NO_ROUTER));
+        assert_eq!(details.lock().unwrap().last().map(String::as_str), Some(LOGIN_NO_ROUTER));
+        assert_eq!(login_failure_detail(LOGIN_NO_ROUTER), Some(LOGIN_NO_ROUTER), "the panel and the diagnostics must show it");
+        assert_eq!(login_exit_detail(c.router_lost, Some(LOGIN_UNREACHABLE)), LOGIN_NO_ROUTER);
+        // A gateway that is silent behind a working router stays as before.
+        c.path_probe = Some(8);
+        engine.shared.path_probed(&mut c, 8, false, false);
+        assert!(!c.router_lost);
+        assert_eq!(login_exit_detail(c.router_lost, None), LOGIN_NO_TUNNEL);
+        assert_eq!(login_exit_detail(c.router_lost, Some(LOGIN_UNREACHABLE)), LOGIN_UNREACHABLE);
+        // Once the tunnel exists, an old probe result says nothing.
+        c.hook_fired = true;
+        c.path_probe = Some(9);
+        engine.shared.path_probed(&mut c, 9, false, true);
+        assert!(!c.router_lost);
+    }
+    engine.stop(false, false);
+    assert!(!dns_event(&engine, 0, "barrier.example", false));
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
 fn a_stop_request_after_the_engine_finished_is_answered_at_once() {
     let stopped=Arc::new(std::sync::atomic::AtomicUsize::new(0));let count=stopped.clone();
     let (engine,support)=split_engine_with_hooks("late-stop",Hooks {
@@ -129,17 +169,17 @@ fn routes_a_previous_network_left_in_front_of_the_gateway_and_dns_are_repaired()
     {
         let mut c = engine.shared.core.lock().unwrap();
         c.path_probe = Some(7);
-        engine.shared.path_probed(&mut c, 6, false);
+        engine.shared.path_probed(&mut c, 6, false, false);
         assert!(kernel.lock().unwrap().contains_key("203.0.113.77"), "a stale probe result is ignored");
-        engine.shared.path_probed(&mut c, 7, false);
+        engine.shared.path_probed(&mut c, 7, false, false);
         assert!(!kernel.lock().unwrap().contains_key("203.0.113.77"), "an unreachable gateway sweeps every dead route");
         assert_eq!(kernel.lock().unwrap()["203.0.113.78"].0, "198.51.100.1", "live routes stay");
         kernel.lock().unwrap().insert("203.0.113.79".into(), ("192.0.2.1".into(), "UGHS"));
         c.path_probe = Some(8);
-        engine.shared.path_probed(&mut c, 8, false);
+        engine.shared.path_probed(&mut c, 8, false, false);
         assert!(kernel.lock().unwrap().contains_key("203.0.113.79"), "at most one sweep a minute");
         c.path_probe = Some(9);
-        engine.shared.path_probed(&mut c, 9, true);
+        engine.shared.path_probed(&mut c, 9, true, false);
         assert!(c.path_probe.is_none());
     }
     engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
