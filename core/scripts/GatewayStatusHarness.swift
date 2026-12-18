@@ -60,6 +60,15 @@ struct GatewayStatusHarness {
         check(retrying.stateLine == "网络已拦截 · 连接重试 29 轮", "reconnection count identifies transport attempts")
         retrying.detail = "等待网络恢复"
         check(retrying.stateLine == "等待网络恢复", "offline waiting does not imply another retry")
+        // §116: before the password reaches the gateway, the own login
+        // never mentions the phone; a known reason replaces the wait line.
+        let logging = HelperClient()
+        logging.state = .authenticating
+        check(logging.stateLine == "正在连 VPN 网关…" && !logging.stateLine.contains("手机"), "own login before the password: \(logging.stateLine)")
+        logging.lastError = "这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi"
+        check(logging.stateLine == logging.lastError, "own login names the lost router")
+        logging.state = .awaitingApproval
+        check(logging.stateLine == "等你在手机上确认登录", "the phone appears once the gateway waits on it")
         let own = HelperClient()
         for (phase, state, held) in [("protected_login", HelperClient.State.authenticating, true),
                                      ("reconnecting", .reconnecting, true), ("engine_less_hold", .disconnected, true),

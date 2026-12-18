@@ -227,7 +227,7 @@ impl Shared {
                     let _ = done.send(());
                 }
                 Event::Release => c.released = true,
-                Event::PathProbe { token, reachable } => self.path_probed(&mut c, token, reachable),
+                Event::PathProbe { token, reachable, router_lost } => self.path_probed(&mut c, token, reachable, router_lost),
             }
             self.publish(&c);
             if c.released && c.finished && !c.child_alive() {
@@ -692,12 +692,14 @@ impl Shared {
         c.unhooked_attempts = c.unhooked_attempts.saturating_add(1);
         let mut detail = "child exited without connect hook";
         if !c.hook_fired && c.direct_certificate_error.is_none() && !gate_lost {
-            detail = c.transport_error.unwrap_or(LOGIN_NO_TUNNEL);
+            detail = login_exit_detail(c.router_lost, c.transport_error);
             c.last_error = Some(detail.to_owned());
             crate::event_history::record(crate::event_history::Code::LoginTransportFailed,
                 Some(crate::event_history::Detail::VpnGateway), None);
         }
-        if c.unhooked_attempts >= 2 { self.probe_gateway_path(c); }
+        // From the first failed attempt (§116): a Mac that cannot find its
+        // router should say so while the user is still watching.
+        self.probe_gateway_path(c);
         self.handle_post_auth_failure(c, detail);
     }
 

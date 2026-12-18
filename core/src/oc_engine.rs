@@ -154,9 +154,18 @@ const LOGIN_UNREACHABLE: &str = "无法到达 VPN 网关";
 const LOGIN_REFUSED: &str = "VPN 网关拒绝连接";
 const LOGIN_TIMEOUT: &str = "连接 VPN 网关超时";
 const LOGIN_COMPONENT_UNTRUSTED: &str = "内置连接组件缺失或不可信，请重新安装后台服务";
+/// The gateway probe failed and the router's ARP entry is unresolved: the
+/// login never left this Mac, so no phone confirmation can come (§116).
+const LOGIN_NO_ROUTER: &str = "这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi";
+
+/// What an attempt that ended before the tunnel tells the user (§116): a
+/// lost router first, then the transport error openconnect printed.
+fn login_exit_detail(router_lost: bool, transport: Option<&'static str>) -> &'static str {
+    if router_lost { LOGIN_NO_ROUTER } else { transport.unwrap_or(LOGIN_NO_TUNNEL) }
+}
 
 pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
-    [LOGIN_NO_TUNNEL, LOGIN_UNREACHABLE, LOGIN_REFUSED, LOGIN_TIMEOUT, LOGIN_COMPONENT_UNTRUSTED]
+    [LOGIN_NO_TUNNEL, LOGIN_UNREACHABLE, LOGIN_REFUSED, LOGIN_TIMEOUT, LOGIN_COMPONENT_UNTRUSTED, LOGIN_NO_ROUTER]
         .into_iter().find(|label| *label == detail)
 }
 
@@ -194,7 +203,7 @@ enum Event {
     Egress(crate::egress_control::EgressConfig),
     EgressGateLost(u64),
     /// The gateway probe over the physical interface (§81).
-    PathProbe { token: u64, reachable: bool },
+    PathProbe { token: u64, reachable: bool, router_lost: bool },
 }
 
 // MARK: - Helpers (pure)
@@ -504,6 +513,9 @@ struct Core {
     unhooked_attempts: u32,
     path_probe: Option<u64>,
     last_probe_reachable: Option<bool>,
+    /// The last gateway probe failed with the router's ARP entry unresolved
+    /// (§116); cleared by a reachable probe or the connect hook.
+    router_lost: bool,
     last_path_check: Option<Instant>,
     last_path_sweep: Option<Instant>,
     tunnel_retrying: bool,
@@ -627,6 +639,7 @@ impl Engine {
                 unhooked_attempts: 0,
                 path_probe: None,
                 last_probe_reachable: None,
+                router_lost: false,
                 last_path_check: None,
                 last_path_sweep: None,
                 tunnel_retrying: false,

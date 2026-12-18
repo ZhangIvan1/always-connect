@@ -61,7 +61,7 @@ mac_proof = "H1"
 [[feature]]
 id = "own-connection"
 title = "自建连接与证书转接"
-design = ["23", "26", "45", "91", "102.3", "102.4", "104", "105.1", "114", "115"]
+design = ["23", "26", "45", "91", "102.3", "102.4", "104", "105.1", "114", "115", "116"]
 settings = "账号页选择证书、连接页选择模式"
 panel = "连接开关、转接阶段、连接错误与组件重装提示"
 panel_status = ["state", "stateLine", "gatewayTrustFailed", "loginProtectionNotice", "lastError"]

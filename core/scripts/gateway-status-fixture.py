@@ -79,6 +79,9 @@ final class HelperClient {
     var relayGeneration = 1
     var connectedSince: Date?
     var sessionProven = true
+    var lastError: String?
+    /// The production allowlist lives in Rust (login_failure_detail).
+    static func ownLoginError(_ detail: String) -> String? { detail.hasPrefix("这台 Mac 找不到路由器") ? detail : nil }
     func fetchNetworkHeld(completion: @escaping (Bool?) -> Void) { networkHoldReplies.append(completion) }
     func resetGatewayPreparation() {}
     func prepareGatewayWhileDirect() {}

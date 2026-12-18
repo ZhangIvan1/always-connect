@@ -171,9 +171,12 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             return networkHeld ? "未连接，网络仍处暂停（断开即恢复直连）" : "未连接（直连网络）"
         case .connecting: return "连接中…"
         case .authenticating:
-            // The own connection's login waits on the phone silently
-            // (no approval line from openconnect yet, §二十三).
-            return usesCisco ? "认证中…" : "登录中…（手机收到批准请求时请点批准）"
+            // Own connection: the phone only comes in once the password
+            // reached the gateway, which is .awaitingApproval (§30.9). Until
+            // then say what the login is doing, or why the last attempt
+            // ended — the router lost, the gateway silent (§116).
+            if usesCisco { return "认证中…" }
+            return lastError.flatMap(Self.ownLoginError) ?? "正在连 VPN 网关…"
         case .awaitingApproval: return "等你在手机上确认登录"
         case .connected: return "已连接 · \(ProfileStore.loadProfile().server)"
         case .reconnecting:

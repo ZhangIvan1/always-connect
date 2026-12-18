@@ -6,9 +6,9 @@ import Foundation
 ///
 /// - approval: the engine knows a login is waiting on the phone (the
 ///   Cisco engine, right after the password went in).
-/// - ownLogin: the own connection is logging in; openconnect gives no
-///   approval signal yet (§16.5), so the card says "when the request
-///   arrives on the phone" instead of claiming one is pending.
+/// - ownLogin: the own connection is logging in and the password has not
+///   reached the gateway yet; the card says so and never mentions the
+///   phone (§116). The engine reports the real phone wait (§30.9).
 /// - establishing: the login went through, the tunnel is being set up.
 /// - connected / ended / other: the wait is over one way or another.
 ///
@@ -186,7 +186,9 @@ extension ApprovalPromptTracker.Card {
             case .approval:
                 return request > 1 ? "第 \(request) 次请求 · \(waited)" : "登录请求已发到手机 · \(waited)"
             case .ownLogin:
-                return "收到手机请求请批准 · " + Self.clock(now.timeIntervalSince(since))
+                // No phone yet: the password has not reached the gateway
+                // (the real wait is .approval, §30.9, §116).
+                return "正在连 VPN 网关 · " + Self.clock(now.timeIntervalSince(since))
             }
         }
     }

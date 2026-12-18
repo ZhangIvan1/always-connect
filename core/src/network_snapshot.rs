@@ -123,6 +123,17 @@ pub(crate) fn engine_state(code: i32) {
     if RUNTIME.get().is_some() { ENGINE_STATE.store(code, Ordering::Relaxed); }
 }
 
+/// The router's ARP entry on `interface` exists but is unresolved or marked
+/// unreachable: this Mac cannot find its router (§116). A missing entry or
+/// an unreadable table is not evidence either way.
+#[cfg(target_os = "macos")]
+pub(crate) fn router_unresolved(interface: &str, router: std::net::Ipv4Addr) -> bool {
+    system::router_unresolved(interface, router)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn router_unresolved(_interface: &str, _router: std::net::Ipv4Addr) -> bool { false }
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |duration| duration.as_millis() as u64)
 }
