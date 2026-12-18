@@ -351,7 +351,7 @@ enum ControlStatus {
                     row["failure_reason"] = "代理没有回应（超时）"
                 case "密码不对" where routes[index].kind == .hysteria2:
                     row["failure_reason"] = "密码不对"
-                case "证书对不上" where routes[index].kind == .hysteria2:
+                case "证书对不上" where routes[index].kind.passwordOnly:
                     row["failure_reason"] = "证书对不上"
                 default:
                     break

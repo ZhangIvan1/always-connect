@@ -12,15 +12,18 @@ private func proxy_routes_string_free(_ s: UnsafeMutablePointer<CChar>?)
 /// connections straight to an address go through it.
 struct ProxyRoute: Codable, Equatable, Identifiable {
     enum Kind: String, Codable, CaseIterable, Identifiable {
-        case socks5, http, hysteria2
+        case socks5, http, hysteria2, trojan
         var id: String { rawValue }
         var label: String {
             switch self {
             case .socks5: return "SOCKS5"
             case .http: return "HTTP"
             case .hysteria2: return "Hysteria2"
+            case .trojan: return "Trojan"
             }
         }
+        /// The password is the whole credential (no user name).
+        var passwordOnly: Bool { self == .hysteria2 || self == .trojan }
     }
 
     var id = UUID()
@@ -50,6 +53,12 @@ struct ProxyRoute: Codable, Equatable, Identifiable {
     var upMbps: Int?
     var downMbps: Int?
     var hopSeconds: Int?
+    /// Another proxy that takes this one's sites while it cannot be reached
+    /// (spec/trojan-proxy.md §4.2). Never direct, never Cisco.
+    var fallbackID: UUID?
+    /// Trojan: when the local network cannot reach the server, reach it
+    /// through the own connection's tunnel (§4.3). Off unless turned on.
+    var viaCisco: Bool?
 
     var effectivePorts: String {
         if let p = hysteriaPorts, !p.isEmpty { return p }
@@ -63,6 +72,7 @@ struct ProxyRoute: Codable, Equatable, Identifiable {
     var rowSubtitle: String {
         if host.isEmpty { return "\(kind.label) · 还没填链接（导入的代理）" }
         if kind == .hysteria2 { return "Hysteria2 · \(host):\(effectivePorts)" }
+        if kind == .trojan { return "Trojan · \(address)\(viaCisco == true ? " · 直连不通时经 Cisco" : "")" }
         return ProxyLink.display(self).replacingOccurrences(of: "://", with: " · ")
     }
     var summary: String {
@@ -114,6 +124,8 @@ struct ProxyRoute: Codable, Equatable, Identifiable {
         upMbps = try c.decodeIfPresent(Int.self, forKey: .upMbps)
         downMbps = try c.decodeIfPresent(Int.self, forKey: .downMbps)
         hopSeconds = try c.decodeIfPresent(Int.self, forKey: .hopSeconds)
+        fallbackID = try c.decodeIfPresent(UUID.self, forKey: .fallbackID)
+        viaCisco = try c.decodeIfPresent(Bool.self, forKey: .viaCisco)
     }
 }
 
@@ -132,7 +144,7 @@ enum ProxyPasswords {
 
     static func password(for route: ProxyRoute) -> String? {
         guard let stamp = route.passwordStamp else { return nil }
-        if route.kind != .hysteria2, (route.username ?? "").isEmpty { return nil }
+        if !route.kind.passwordOnly, (route.username ?? "").isEmpty { return nil }
         let key = "\(route.id.uuidString)|\(stamp)"
         lock.lock(); defer { lock.unlock() }
         if let known = cache[key] { return known }
@@ -202,6 +214,15 @@ extension ProxyRoute {
             if let hopSeconds { parts.append("hop=\(hopSeconds)") }
             return parts.joined(separator: " ")
         }
+        if kind == .trojan {
+            let safeHost = Self.validHost(host) && !host.contains(":") ? proxyFieldEncode(host) : "invalid"
+            let auth = (password ?? "").isEmpty ? "%00" : proxyFieldEncode(password!)
+            var parts = ["trojan", safeHost, "\(Self.validPort(port) ? port : 0)", "auth=\(auth)"]
+            if let sni, !sni.isEmpty { parts.append("sni=\(proxyFieldEncode(sni))") }
+            if let pinSHA256, !pinSHA256.isEmpty { parts.append("pin=\(proxyFieldEncode(pinSHA256))") }
+            if viaCisco == true { parts.append("cisco=1") }
+            return parts.joined(separator: " ")
+        }
         let host = Self.validHost(host) ? host : "invalid"
         let port = Self.validPort(port) ? port : 0
         var line = "\(kind.rawValue) \(host) \(port)"
@@ -220,7 +241,11 @@ extension AppSettings {
     /// status is the n-th of these.
     var activeProxyRoutes: [ProxyRoute] {
         guard proxiesOn else { return [] }
-        return (proxyRoutes ?? []).filter { $0.enabled && !$0.sites.isEmpty }
+        let all = proxyRoutes ?? []
+        let ruled = all.filter { $0.enabled && !$0.sites.isEmpty }
+        // A backup runs even without sites of its own (spec/trojan-proxy.md §4.2).
+        let backups = Set(ruled.compactMap(\.fallbackID))
+        return all.filter { $0.enabled && (!$0.sites.isEmpty || backups.contains($0.id)) }
     }
 
     /// The proxies' own servers never go through Cisco (DESIGN §69.21,
@@ -266,6 +291,10 @@ extension AppSettings {
                                         obfsPassword: ProxyPasswords.obfsPassword(for: route))
             out.append("proxy:\(index) " + line)
             out.append("proxyhealth:\(index) " + route.healthKey.uuidString)
+            if let backup = route.fallbackID, backup != route.id,
+               let target = activeProxyRoutes.firstIndex(where: { $0.id == backup }) {
+                out.append("fallback:\(index):\(target)")
+            }
             if let dns = route.dns?.wire { out.append("proxydns:\(index) " + dns) }
             let rules = route.sites.compactMap(ListRule.parse)
             for rule in rules {
@@ -317,7 +346,8 @@ struct ProxyLink: Equatable, Decodable {
     }
 
     var summary: String {
-        if kind == .hysteria2, let hysteriaSummary { return hysteriaSummary }
+        // The Rust core words Hysteria2 and Trojan links itself.
+        if kind.passwordOnly, let hysteriaSummary { return hysteriaSummary }
         let address = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
         var text = "\(kind.label)\(assumedKind ? "（未写类型，按 SOCKS5）" : "") · \(address)"
         if let username { text += " · 用户 \(username)\(password == nil ? "" : "，带密码")" }
@@ -337,6 +367,13 @@ struct ProxyLink: Equatable, Decodable {
             if let h = route.hopSeconds { params.append("hop=\(h)") }
             let query = params.isEmpty ? "" : "/?" + params.joined(separator: "&")
             return "hysteria2://\(route.host):\(route.effectivePorts)\(query)"
+        }
+        if route.kind == .trojan {
+            var params: [String] = []
+            if let sni = route.sni, !sni.isEmpty { params.append("sni=\(proxyFieldEncode(sni))") }
+            if let pin = route.pinSHA256, !pin.isEmpty { params.append("pinSHA256=\(proxyFieldEncode(pin))") }
+            let query = params.isEmpty ? "" : "?" + params.joined(separator: "&")
+            return "trojan://\(route.host):\(route.port)\(query)"
         }
         let host = route.host.contains(":") ? "[\(route.host)]" : route.host
         let user = (route.username ?? "").isEmpty ? "" : proxyFieldEncode(route.username!) + "@"

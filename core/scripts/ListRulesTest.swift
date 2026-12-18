@@ -322,6 +322,40 @@ struct ListRulesTest {
               memVault["proxy@proxy-\(hyRoute.id.uuidString)"] == nil
               && memVault["proxy-obfs@proxy-\(hyRoute.id.uuidString)"] == nil)
 
+        // Trojan and backups (spec/trojan-proxy.md, DESIGN §一百一十七).
+        let tj = ProxyLink.parse("trojan://p%40ss@proxy.example.net:8443?sni=cdn.example.net#备用").link
+        check("trojan link parses with password, port, sni and name",
+              tj?.kind == .trojan && tj?.host == "proxy.example.net" && tj?.port == 8443 && tj?.password == "p@ss"
+              && tj?.sni == "cdn.example.net" && tj?.name == "备用" && tj?.summary.hasPrefix("Trojan · proxy.example.net:8443") == true)
+        check("trojan refuses insecure, websocket and IP without sni/pin",
+              ProxyLink.parse("trojan://p@proxy.example.net?allowInsecure=1").problem?.contains("证书") == true
+              && ProxyLink.parse("trojan://p@proxy.example.net?type=ws").problem?.contains("type=ws") == true
+              && ProxyLink.parse("trojan://p@203.0.113.7").problem?.contains("pinSHA256") == true)
+        var tjRoute = ProxyRoute(name: "备用", kind: .trojan, host: "proxy.example.net", port: 8443, sites: [],
+                                 passwordStamp: "t1", sni: "cdn.example.net")
+        tjRoute.viaCisco = true
+        check("trojan keeps its password without a user name",
+              ProxyPasswords.save("p w", for: tjRoute) && ProxyPasswords.password(for: tjRoute) == "p w")
+        check("trojan serverLine encodes password, sni and the Cisco switch",
+              tjRoute.serverLine(password: "p w") == "trojan proxy.example.net 8443 auth=p%20w sni=cdn.example.net cisco=1")
+        check("trojan editing line and row hide the password",
+              ProxyLink.display(tjRoute) == "trojan://proxy.example.net:8443?sni=cdn.example.net"
+              && tjRoute.rowSubtitle == "Trojan · proxy.example.net:8443 · 直连不通时经 Cisco")
+        var backupSettings = AppSettings()
+        var hyMain = ProxyRoute(name: "主", kind: .hysteria2, host: "hy.example.net", port: 443, sites: ["example.org"])
+        hyMain.fallbackID = tjRoute.id
+        let unused = ProxyRoute(name: "闲置", kind: .socks5, host: "198.51.100.8", port: 1080, sites: [])
+        backupSettings.proxyRoutes = [hyMain, unused, tjRoute]
+        check("a backup without sites runs; a proxy without sites that nobody uses does not",
+              backupSettings.activeProxyRoutes.map(\.name) == ["主", "备用"])
+        check("the backup goes to the service as a fallback line by index",
+              backupSettings.proxyLines.contains("fallback:0:1")
+              && backupSettings.proxyLines.contains(where: { $0.hasPrefix("proxy:1 trojan proxy.example.net 8443 ") }))
+        backupSettings.proxyRoutes![2].enabled = false
+        check("a disabled backup sends no fallback line",
+              !backupSettings.proxyLines.contains(where: { $0.hasPrefix("fallback:") }))
+        ProxyPasswords.delete(for: tjRoute)
+
         print("list-rules FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }
