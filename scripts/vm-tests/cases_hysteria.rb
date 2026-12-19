@@ -34,10 +34,10 @@ def case_hy_04(scratch)
 
     vm_proxy_on
     restored = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
-    wait_until(15, 'The reenabled Hysteria2 client did not authenticate before quit') do
+    observed[:before_quit] = vm_hysteria_running(scratch, restored, port)
+    wait_until(10, 'The reenabled managed proxy engine did not authenticate before quit') do
       vm_hysteria_connection_times(log).size > authenticated
     end
-    observed[:before_quit] = vm_hysteria_running(scratch, restored, port)
     begin
       quit_app
       observed[:after_app_quit] = vm_hysteria_stopped('Hysteria2 client or runtime entries survived app quit')

@@ -57,6 +57,7 @@ for f in "$OC/bin/openconnect" "$OC/bin/alwaysconnect-gate" "$RES/proxy-engine/b
     [ -x "$f" ] || bad "missing ${f#"$APP"/}"
 done
 [ ! -e "$RES/hysteria" ] || bad "legacy Resources/hysteria must not exist in bundle"
+[ -z "$(find "$APP" -name 'sing-box-test-server' -print -quit)" ] || bad "test-only sing-box-test-server must not be shipped inside AlwaysConnect.app"
 if otool -L "$OC/bin/openconnect" "$OC/bin/alwaysconnect-gate" "$OC"/lib/*.dylib | grep -E '/opt/homebrew|/usr/local|@rpath' >&2; then
     bad "openconnect or the gate loads build-machine libraries"
 fi

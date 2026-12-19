@@ -16,10 +16,10 @@ public def case_uni_02(scratch)
         vm_proxy_on
         vm_egress_enable(vm_egress_rule)
         address = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
-        wait_until(15, 'The Hysteria2 client did not authenticate before uninstall') do
+        running = vm_hysteria_running(scratch, address, fixture.fetch('tls'))
+        wait_until(10, 'The managed proxy engine did not authenticate before uninstall') do
           !vm_hysteria_connection_times(log).empty?
         end
-        running = vm_hysteria_running(scratch, address, fixture.fetch('tls'))
         state = lifecycle_status
         check(state.values_at(:connection, :holding, :proxy_on, :proxy_running, :egress_on, :egress_active) ==
               ['disconnected', false, true, true, true, true], 'Proxy and exit protection were not both active')
@@ -54,11 +54,11 @@ def case_svc_07(scratch)
       lifecycle_status.values_at(:connection, :holding, :proxy_running, :egress_on, :egress_active) ==
         ['disconnected', false, true, true, true]
     end
-    wait_until(15, 'The new Hysteria2 client did not authenticate') do
-      vm_hysteria_connection_times(log).size > authenticated
-    end
     fresh = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
     after = vm_hysteria_running(scratch, fresh, fixture.fetch('tls'))
+    wait_until(10, 'The new managed proxy engine did not authenticate') do
+      vm_hysteria_connection_times(log).size > authenticated
+    end
     check((before.fetch(:client_pids) & after.fetch(:client_pids)).empty?,
           'The old Hysteria2 client survived the service upgrade')
     check(VMFaults.inspect_guest('hysteria-runtime').fetch('entries') == 0,

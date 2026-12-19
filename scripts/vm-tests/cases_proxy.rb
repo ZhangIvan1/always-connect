@@ -343,8 +343,8 @@ def vm_with_hysteria_fixture(scratch, udp_port: nil)
     vm_hysteria_server(scratch, port, fixture, udp_port: udp_port) do |log|
       vm_proxy_on
       address = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
-      wait_until(15, 'The managed Hysteria2 client did not connect to the fixture') do
-        File.read(log).include?('client connected')
+      wait_until(15, 'The managed proxy engine did not start for the fixture') do
+        vm_hysteria_client_pids.size == 1
       end
       yield fixture, address, log
     end
@@ -450,15 +450,16 @@ def case_hy_02(scratch)
 
     vm_hysteria_server(scratch, port, fixture) do |log, pid|
       vm_proxy_on
-      wait_until(15, 'The managed Hysteria2 client did not authenticate to the first server') do
-        File.read(log).include?('client connected')
+      wait_until(15, 'The managed proxy engine did not start for the first server') do
+        vm_hysteria_client_pids.size == 1
       end
       address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
       address = vm_hysteria_synthetic_address
       observed[:baseline] = { server_pid: pid, address: address.to_s,
                               curl_exit: vm_proxy_https(scratch, HYSTERIA_TARGET, address, port: origin_port),
                               proxy: vm_hysteria_proxy_status, client_pids: vm_hysteria_client_pids }
-      check(observed[:baseline][:client_pids].size == 1, 'Expected one authenticated managed Hysteria2 client')
+      check(observed[:baseline][:client_pids].size == 1 && vm_hysteria_connection_times(log).any?,
+            'Expected one authenticated managed proxy engine connected to the first server')
     end
 
     # The first server has been reaped. Verify the exact UDP listener is gone.
@@ -500,7 +501,7 @@ def case_hy_02(scratch)
         sample = vm_hysteria_https_sample(scratch, origin_port, [5, remaining].min)
         recovery[:last_probe] = sample
         if sample[:curl_exit] == 0 && sample[:fixture_body] &&
-           File.read(log).include?('client connected') && vm_proxy_now <= deadline
+           vm_hysteria_connection_times(log).any? && vm_proxy_now <= deadline
           recovery[:authenticated_and_served] = true
           break
         end
