@@ -300,6 +300,12 @@ cfg = {
                 "override_address": "127.0.0.1",
                 "override_port": p["probe_tls_port"],
             },
+            {
+                "domain": ["tj-post.interop.example", "good-node.interop.example"],
+                "action": "route",
+                "outbound": "direct",
+                "override_address": "127.0.0.1",
+            },
             {"ip_cidr": ["127.0.0.1/32"], "outbound": "direct"},
         ],
         "final": "block",

@@ -321,3 +321,82 @@ fn managed_kind_labels_and_udp_flags() {
     assert!(ManagedKind::Tuic.carries_udp());
     assert!(!ManagedKind::Vmess.carries_udp());
 }
+
+#[test]
+fn root_refuses_to_start_without_valid_nobody() {
+    use super::process::resolve_nobody_with;
+    assert!(resolve_nobody_with(true, || None).is_err());
+    assert!(resolve_nobody_with(true, || Some((0, 0))).is_err());
+    assert!(resolve_nobody_with(true, || Some((0, 65534))).is_err());
+    assert!(resolve_nobody_with(true, || Some((65534, 0))).is_err());
+    assert_eq!(
+        resolve_nobody_with(true, || Some((65534, 65534))),
+        Ok(Some((65534, 65534)))
+    );
+    assert_eq!(resolve_nobody_with(false, || None), Ok(None));
+}
+
+#[test]
+fn is_alive_never_swallows_exit_status_from_try_exited() {
+    use super::process::GenerationLease;
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 42"])
+        .spawn()
+        .expect("spawn sh");
+    let lease = GenerationLease::new(1, child);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while lease.is_alive() {
+        assert!(std::time::Instant::now() < deadline, "child did not exit");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Even after is_alive() observed the exit and returned false, try_exited()
+    // MUST still return the cached ExitStatus so the crash monitor never misses it.
+    let status = lease.try_exited().expect("try_exited must still observe cached status");
+    assert_eq!(status.code(), Some(42));
+}
+
+#[test]
+fn verify_entrances_rejects_hijacked_port_without_sending_credentials() {
+    use super::process::{verify_entrances_ready, GenerationLease};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let decoy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let decoy_port = decoy.local_addr().unwrap().port();
+    decoy.set_nonblocking(true).unwrap();
+    let received_any = Arc::new(AtomicBool::new(false));
+    let received_c = received_any.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let decoy_thread = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            if decoy.accept().is_ok() {
+                received_c.store(true, Ordering::SeqCst);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+
+    // Spawn an unrelated child that is NOT listening on decoy_port.
+    let child = std::process::Command::new("/bin/sleep")
+        .arg("5")
+        .spawn()
+        .expect("spawn sleep");
+    let lease = GenerationLease::new(2, child);
+    let last_err = Mutex::new(None);
+    let res = verify_entrances_ready(
+        &lease,
+        &[(decoy_port, "secret-user".into(), "secret-pass".into())],
+        &last_err,
+        std::time::Duration::from_secs(2),
+    );
+    lease.terminate_now();
+    stop.store(true, Ordering::Relaxed);
+    let _ = decoy_thread.join();
+
+    assert_eq!(res, Err("port-conflict"), "hijacked port must return port-conflict");
+    assert!(
+        !received_any.load(Ordering::SeqCst),
+        "must NEVER connect or send credentials to a port owned by another process"
+    );
+}

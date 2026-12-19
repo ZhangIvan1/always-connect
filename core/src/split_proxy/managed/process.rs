@@ -181,15 +181,28 @@ pub(super) fn resolve_verified_binary() -> Result<PathBuf, &'static str> {
     Err("未找到代理组件")
 }
 
-pub(super) fn nobody_ids() -> Option<(u32, u32)> {
-    if unsafe { libc::geteuid() } != 0 {
-        return None;
+pub(super) fn resolve_nobody_with(
+    is_root: bool,
+    lookup: impl FnOnce() -> Option<(u32, u32)>,
+) -> Result<Option<(u32, u32)>, &'static str> {
+    if !is_root {
+        return Ok(None);
     }
-    let pw = unsafe { libc::getpwnam(c"nobody".as_ptr()) };
-    if pw.is_null() {
-        return None;
+    match lookup() {
+        Some((uid, gid)) if uid != 0 && gid != 0 => Ok(Some((uid, gid))),
+        _ => Err("未找到 nobody 账号，已拒绝以 root 启动代理组件"),
     }
-    Some(unsafe { ((*pw).pw_uid, (*pw).pw_gid) })
+}
+
+pub(super) fn nobody_ids() -> Result<Option<(u32, u32)>, &'static str> {
+    let is_root = unsafe { libc::geteuid() } == 0;
+    resolve_nobody_with(is_root, || {
+        let pw = unsafe { libc::getpwnam(c"nobody".as_ptr()) };
+        if pw.is_null() {
+            return None;
+        }
+        Some(unsafe { ((*pw).pw_uid, (*pw).pw_gid) })
+    })
 }
 
 /// Removes legacy per-run Hysteria2 config dirs left by older versions (spec §7).
@@ -205,14 +218,18 @@ pub fn clean_legacy_runtime_dir() {
     }
 }
 
-/// Spawns `alwaysconnect-proxy run -c stdin`, drops privileges (clearing
-/// supplementary groups), feeds the JSON config via private pipe, and closes stdin.
+/// Spawns `alwaysconnect-proxy run -c stdin`, drops privileges in strict POSIX
+/// order (`setgroups(0, NULL)` -> `setgid` -> `setuid` -> verify non-root) inside
+/// `pre_exec`, feeds the JSON config via private pipe, and closes stdin.
 pub(super) fn spawn_engine(
     bin: &Path,
     config_json: &str,
     as_nobody: Option<(u32, u32)>,
 ) -> std::io::Result<Child> {
     use std::os::unix::process::CommandExt;
+    if unsafe { libc::geteuid() } == 0 && as_nobody.is_none() {
+        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    }
     let mut cmd = Command::new(bin);
     cmd.args(["run", "-c", "stdin"])
         .env_clear()
@@ -221,16 +238,22 @@ pub(super) fn spawn_engine(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     if let Some((uid, gid)) = as_nobody {
-        cmd.uid(uid).gid(gid);
-        // Clear supplementary groups when dropping from root (spec §6).
+        // Do NOT use Command::uid/gid: Rust executes setgid/setuid BEFORE
+        // pre_exec, which would cause setgroups(0, NULL) to fail with EPERM.
+        // Drop supplementary groups first while still root, then gid, then uid.
         unsafe {
             cmd.pre_exec(move || {
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
-                let rc = libc::setgroups(0, std::ptr::null());
-                #[cfg(target_os = "linux")]
-                let rc = libc::setgroups(0, std::ptr::null());
-                if rc != 0 {
+                if libc::setgroups(0, std::ptr::null()) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                if libc::setgid(gid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setuid(uid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::geteuid() != uid || libc::getegid() != gid || libc::geteuid() == 0 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPERM));
                 }
                 Ok(())
             });
@@ -268,60 +291,210 @@ pub(super) fn terminate_child(child: &mut Child) {
     }
 }
 
+struct LeaseState {
+    child: Option<Child>,
+    exited: Option<std::process::ExitStatus>,
+    #[cfg(target_os = "macos")]
+    kq: Option<i32>,
+}
+
 /// Holds a running engine child process alive while active streams reference it;
 /// terminates and reaps the child as soon as the last reference is dropped.
+/// Exit status is cached so status queries (`is_alive`) never swallow an exit
+/// before the crash monitor observes `try_exited`.
 pub struct GenerationLease {
     pub generation: u64,
-    child: Mutex<Option<Child>>,
+    pid: i32,
+    state: Mutex<LeaseState>,
 }
 
 impl GenerationLease {
     pub(super) fn new(generation: u64, child: Child) -> Arc<Self> {
-        Arc::new(GenerationLease { generation, child: Mutex::new(Some(child)) })
+        let pid = child.id() as i32;
+        Arc::new(GenerationLease {
+            generation,
+            pid,
+            state: Mutex::new(LeaseState {
+                child: Some(child),
+                exited: None,
+                #[cfg(target_os = "macos")]
+                kq: None,
+            }),
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn dummy_for_test() -> Arc<Self> {
-        Arc::new(GenerationLease { generation: 0, child: Mutex::new(None) })
+        Arc::new(GenerationLease {
+            generation: 0,
+            pid: 0,
+            state: Mutex::new(LeaseState {
+                child: None,
+                exited: None,
+                #[cfg(target_os = "macos")]
+                kq: None,
+            }),
+        })
     }
 
-    pub(super) fn is_alive(&self) -> bool {
-        let mut guard = self.child.lock().unwrap();
-        let Some(child) = guard.as_mut() else {
-            return false;
-        };
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                *guard = None;
-                false
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    fn poll_locked(st: &mut LeaseState) {
+        if st.exited.is_some() {
+            return;
+        }
+        if let Some(child) = st.child.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                st.exited = Some(status);
+                st.child = None;
             }
-            Ok(None) => true,
-            Err(_) => false,
         }
     }
 
+    pub(super) fn is_alive(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        Self::poll_locked(&mut st);
+        st.child.is_some() && st.exited.is_none()
+    }
+
     pub(super) fn try_exited(&self) -> Option<std::process::ExitStatus> {
-        let mut guard = self.child.lock().unwrap();
-        let child = guard.as_mut()?;
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                *guard = None;
-                Some(status)
+        let mut st = self.state.lock().unwrap();
+        Self::poll_locked(&mut st);
+        st.exited
+    }
+
+    /// Wakes a waiting crash monitor without polling (0 Hz idle wakeups).
+    pub(super) fn wake_monitor(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            let kq = self.state.lock().unwrap().kq;
+            if let Some(fd) = kq {
+                let trigger = libc::kevent {
+                    ident: 1,
+                    filter: libc::EVFILT_USER,
+                    flags: 0,
+                    fflags: libc::NOTE_TRIGGER,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                };
+                unsafe {
+                    libc::kevent(fd, &trigger, 1, std::ptr::null_mut(), 0, std::ptr::null());
+                }
             }
-            _ => None,
+        }
+    }
+
+    /// Blocks until the child process exits or `stop` becomes true, with 0 idle
+    /// wakeups on macOS via kqueue `EVFILT_PROC` + `EVFILT_USER`.
+    pub(super) fn wait_for_exit_or_stop(&self, stop: &std::sync::atomic::AtomicBool) {
+        if stop.load(std::sync::atomic::Ordering::Acquire) || self.try_exited().is_some() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if self.pid <= 0 {
+                return;
+            }
+            let kq = unsafe { libc::kqueue() };
+            if kq >= 0 {
+                unsafe { libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC) };
+                let changes = [
+                    libc::kevent {
+                        ident: 1,
+                        filter: libc::EVFILT_USER,
+                        flags: libc::EV_ADD | libc::EV_CLEAR,
+                        fflags: 0,
+                        data: 0,
+                        udata: std::ptr::null_mut(),
+                    },
+                    libc::kevent {
+                        ident: self.pid as usize,
+                        filter: libc::EVFILT_PROC,
+                        flags: libc::EV_ADD | libc::EV_ONESHOT,
+                        fflags: libc::NOTE_EXIT,
+                        data: 0,
+                        udata: std::ptr::null_mut(),
+                    },
+                ];
+                // Register EVFILT_USER first so wake_monitor can always reach us.
+                let _ = unsafe {
+                    libc::kevent(kq, &changes[0], 1, std::ptr::null_mut(), 0, std::ptr::null())
+                };
+                self.state.lock().unwrap().kq = Some(kq);
+                if !stop.load(std::sync::atomic::Ordering::Acquire) && self.try_exited().is_none() {
+                    let rc = unsafe {
+                        libc::kevent(kq, &changes[1], 1, std::ptr::null_mut(), 0, std::ptr::null())
+                    };
+                    if rc == 0 {
+                        let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
+                        loop {
+                            if stop.load(std::sync::atomic::Ordering::Acquire)
+                                || self.try_exited().is_some()
+                            {
+                                break;
+                            }
+                            let n = unsafe {
+                                libc::kevent(
+                                    kq,
+                                    std::ptr::null(),
+                                    0,
+                                    event.as_mut_ptr(),
+                                    1,
+                                    std::ptr::null(),
+                                )
+                            };
+                            if n > 0 {
+                                break;
+                            }
+                            if n < 0 {
+                                let err = std::io::Error::last_os_error();
+                                if err.kind() == std::io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.state.lock().unwrap().kq = None;
+                unsafe { libc::close(kq) };
+                // Brief wait for child exit status to become reapable after NOTE_EXIT.
+                let reap_deadline = Instant::now() + Duration::from_millis(500);
+                while !stop.load(std::sync::atomic::Ordering::Acquire)
+                    && self.try_exited().is_none()
+                    && Instant::now() < reap_deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return;
+            }
+        }
+        while !stop.load(std::sync::atomic::Ordering::Acquire) && self.try_exited().is_none() {
+            std::thread::sleep(Duration::from_millis(250));
         }
     }
 
     pub(super) fn terminate_now(&self) {
-        if let Some(mut child) = self.child.lock().unwrap().take() {
-            terminate_child(&mut child);
+        let mut child = {
+            let mut st = self.state.lock().unwrap();
+            st.child.take()
+        };
+        if let Some(mut c) = child.take() {
+            terminate_child(&mut c);
+            if let Ok(Some(status)) = c.try_wait() {
+                self.state.lock().unwrap().exited = Some(status);
+            }
         }
+        self.wake_monitor();
     }
 }
 
 impl Drop for GenerationLease {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.lock().unwrap().take() {
+        let mut st = self.state.lock().unwrap();
+        if let Some(mut child) = st.child.take() {
             terminate_child(&mut child);
         }
     }
@@ -381,14 +554,16 @@ pub(super) fn drain_stderr(
         .ok();
 }
 
-/// Verifies every local SOCKS5 entrance by completing an authenticated SOCKS5
-/// greeting with its exact random credentials (spec §3).
+/// Verifies every local SOCKS5 entrance: first confirms our exact child PID owns
+/// the listening socket on `127.0.0.1:<port>` (so per-run random credentials are
+/// never sent to a hijacked port), then completes an authenticated SOCKS5 greeting.
 pub(super) fn verify_entrances_ready(
     lease: &GenerationLease,
     entrances: &[(u16, String, String)],
     last_error: &Mutex<Option<&'static str>>,
     timeout: Duration,
 ) -> Result<(), &'static str> {
+    let child_pid = lease.pid();
     let deadline = Instant::now() + timeout;
     let mut confirmed = vec![false; entrances.len()];
     while Instant::now() < deadline {
@@ -401,6 +576,15 @@ pub(super) fn verify_entrances_ready(
         let mut all_ok = true;
         for (i, (port, user, pass)) in entrances.iter().enumerate() {
             if confirmed[i] {
+                continue;
+            }
+            // Confirm our spawned child owns the listening port BEFORE sending credentials.
+            if child_pid > 0 && !crate::split_proxy::owner::owns_listener(child_pid, *port) {
+                let others = crate::split_proxy::owner::listeners(*port);
+                if others.iter().any(|&p| p != child_pid) {
+                    return Err("port-conflict");
+                }
+                all_ok = false;
                 continue;
             }
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));

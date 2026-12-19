@@ -1517,16 +1517,19 @@ fn interop_with_managed_proxy_engine() {
         let iso_relay = rig(&list(&iso_refs));
         manager.sync_on_path(isolated_map.clone(), iso_relay.routing.clone(), None, path, false);
         let deadline = Instant::now() + Duration::from_secs(10);
-        let good_socks = loop {
-            if let Some(s) = manager.running_socks_for(&trojan_spec) {
-                break s;
-            }
+        while manager.running_socks_for(&trojan_spec).is_none() {
             assert!(Instant::now() < deadline, "healthy node blocked by bad sibling node");
             std::thread::sleep(Duration::from_millis(50));
-        };
-        // Open an in-flight stream on the good node before swapping config (adding another healthy node).
-        let (mut inflight, _) = open_through(&good_socks, &Target::Ip(Ipv4Addr::LOCALHOST), tcp_origin.address.port())
-            .expect("open inflight stream before swap");
+        }
+        // Open an in-flight stream through the real relay (which holds Arc<GenerationLease>)
+        // BEFORE swapping config (adding another healthy node).
+        let opens_before = iso_relay.routing.connections();
+        let mut inflight = iso_relay.open("good-node.interop.example", tcp_origin.address.port());
+        let open_deadline = Instant::now() + Duration::from_secs(3);
+        while iso_relay.routing.connections() == opens_before {
+            assert!(Instant::now() < open_deadline, "relay did not open inflight stream");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         isolated_map.insert(2, ss_spec.clone());
         manager.sync_on_path(isolated_map, iso_relay.routing.clone(), None, path, false);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1537,6 +1540,105 @@ fn interop_with_managed_proxy_engine() {
         // In-flight stream opened on old generation MUST survive config swap!
         round_trip(&mut inflight, "");
         drop(inflight);
+
+        // Reordering two healthy nodes must keep the EXACT same PID (zero restart)!
+        let mut ordered_a = std::collections::BTreeMap::new();
+        ordered_a.insert(0, trojan_spec.clone());
+        ordered_a.insert(1, ss_spec.clone());
+        manager.sync_on_path(ordered_a, iso_relay.routing.clone(), None, path, false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while manager.running_socks_for(&trojan_spec).is_none() || manager.running_socks_for(&ss_spec).is_none() {
+            assert!(Instant::now() < deadline, "ordered_a did not become ready");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let pid_before_reorder = manager.running_pid().expect("running pid");
+        let mut ordered_b = std::collections::BTreeMap::new();
+        ordered_b.insert(0, ss_spec.clone());
+        ordered_b.insert(1, trojan_spec.clone());
+        manager.sync_on_path(ordered_b.clone(), iso_relay.routing.clone(), None, path, false);
+        assert_eq!(
+            manager.running_pid(),
+            Some(pid_before_reorder),
+            "reordering proxies must reuse the running sing-box process without restart"
+        );
+
+        // 5. Real SIGKILL crash recovery AFTER handover reuse into a NEW Routing,
+        //    while another thread concurrently polls engine_status() & running_process_count()!
+        let post_handover_lines = vec![
+            format!("proxy:0 {}", ss_spec.to_rule_line()),
+            format!("proxy:1 {}", trojan_spec.to_rule_line()),
+            "via:0:full:ss-post.interop.example".into(),
+            "via:1:full:tj-post.interop.example".into(),
+        ];
+        let post_refs: Vec<&str> = post_handover_lines.iter().map(String::as_str).collect();
+        let post_relay = rig(&list(&post_refs));
+        manager.sync_on_path(ordered_b.clone(), post_relay.routing.clone(), None, None, false);
+        manager.sync_on_path(ordered_b.clone(), post_relay.routing.clone(), None, path, false);
+        assert_eq!(
+            manager.running_pid(),
+            Some(pid_before_reorder),
+            "handover on same path into new Routing must reuse running PID"
+        );
+
+        let polling = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let polling_c = polling.clone();
+        let poller = std::thread::spawn(move || {
+            while polling_c.load(Ordering::Relaxed) {
+                let _ = managed::shared().engine_status();
+                let _ = managed::shared().running_process_count();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        // Kill the real sing-box child process abruptly!
+        assert_eq!(unsafe { libc::kill(pid_before_reorder, libc::SIGKILL) }, 0);
+        // Wait for the 0-Hz kqueue crash monitor to restart a replacement PID and
+        // republish entrances into post_relay.routing!
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let new_pid = loop {
+            if let Some(pid) = manager.running_pid() {
+                if pid != pid_before_reorder && manager.running_socks_for(&trojan_spec).is_some() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "crash monitor did not restart sing-box after SIGKILL + handover");
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        polling.store(false, Ordering::Relaxed);
+        let _ = poller.join();
+        assert_ne!(new_pid, pid_before_reorder);
+        let mut recovered = post_relay.open("tj-post.interop.example", tcp_origin.address.port());
+        round_trip(&mut recovered, "");
+    }
+
+    // 6. Primary + Backup managed proxies both unavailable -> fail closed (0 direct fallback),
+    //    while an independent native SOCKS5 proxy keeps working uninterrupted!
+    {
+        let native_socks = socks_proxy(tcp_origin.address, Behaviour::default());
+        let lines = list(&[
+            "proxy:0 trojan 203.0.113.10 443 auth=pw sni=primary.example.net",
+            "proxy:1 anytls 203.0.113.11 9443 auth=pw sni=backup.example.net",
+            "proxybackup:0 1",
+            &format!("proxy:2 socks5 127.0.0.1 {}", native_socks.port),
+            "via:0:full:both-down.interop.example",
+            "via:2:full:native-ok.interop.example",
+        ]);
+        let r = rig(&lines);
+        r.routing.set_managed_unavailable(0, "代理组件意外退出，正在重启".into());
+        r.routing.set_managed_unavailable(1, "代理组件意外退出，正在重启".into());
+        let before_origin = tcp_origin.accepted.load(Ordering::SeqCst);
+        refused(r.open("both-down.interop.example", tcp_origin.address.port()));
+        assert_eq!(
+            tcp_origin.accepted.load(Ordering::SeqCst),
+            before_origin,
+            "when primary & backup managed proxies are both unavailable, traffic MUST fail closed with 0 direct fallback"
+        );
+        // Meanwhile, native Rust SOCKS5 proxy keeps serving uninterrupted!
+        let mut native_stream = r.open("native-ok.interop.example", tcp_origin.address.port());
+        round_trip(&mut native_stream, "");
+        assert_eq!(
+            native_socks.asked.recv_timeout(Duration::from_secs(2)).unwrap(),
+            format!("native-ok.interop.example:{}", tcp_origin.address.port())
+        );
     }
 
     // Stop cleanly -> zero running processes.

@@ -16,7 +16,7 @@ mod tests;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::network_guard;
@@ -76,10 +76,15 @@ struct ManagerInner {
     last_path: Option<(String, String)>,
     path_ready: bool,
     current: Option<LiveGeneration>,
+    /// Previous generations still draining unchanged in-flight streams; terminated
+    /// immediately on stop_all or physical_network_lost so nothing outlives stop.
+    draining: Vec<Weak<GenerationLease>>,
     /// Nodes that failed validation or DNS resolution in the latest sync.
     unavailable: HashMap<usize, String>,
     /// Trojan per-node tunnel preference deadline (60s after a tunnel success).
     tunnel_until: HashMap<usize, Instant>,
+    /// Whether the active session allows Trojan via-own-tunnel retry.
+    allow_vpn_tunnel: bool,
     backoff_step: usize,
     /// Optional override for tests (replaces live VPN utun lookup).
     #[cfg(test)]
@@ -167,6 +172,7 @@ impl ManagedManager {
         state.handover_token = state.handover_token.wrapping_add(1);
         state.routing = Some(routing.clone());
         state.resolver = resolver.clone();
+        state.allow_vpn_tunnel = allow_vpn_tunnel;
 
         let next_path = physical_path.map(|(iface, gw)| (iface.to_owned(), gw.to_owned()));
         let path_changed = state.last_path.is_some() && next_path.is_some() && state.last_path != next_path;
@@ -236,37 +242,39 @@ impl ManagedManager {
             state.backoff_step = 0;
         }
 
-        // Immediately revoke any node whose config/secret/host changed or was removed
-        // so a failed startup can never keep serving revoked credentials (spec §3).
+        // Match reusable live entrances by (spec, tunnel_if) regardless of list
+        // position so reordering proxies or resuming a handover reuses the
+        // running process without restarting. Any removed/changed node is
+        // revoked immediately so a failed restart can never serve old credentials.
         let tunnel_if = allow_vpn_tunnel.then(|| active_vpn_tunnel_if(&state)).flatten();
         if let Some(cur) = &mut state.current {
-            let mut revoked = Vec::new();
-            for (&idx, fp) in &cur.fingerprints {
-                let want_if = specs
-                    .get(&idx)
-                    .filter(|s| s.allows_via_cisco())
-                    .and_then(|_| tunnel_if.clone());
-                if path_changed || specs.get(&idx) != Some(&fp.spec) || fp.tunnel_if != want_if {
-                    revoked.push(idx);
-                }
-            }
-            for idx in revoked {
-                cur.entrances.remove(&idx);
-                if specs.contains_key(&idx) {
-                    routing.set_managed_unavailable(idx, "正在应用新的代理配置…".into());
-                }
-            }
-            // Fast path: if every desired node is already live with the exact same
-            // spec, path, and tunnel binding, re-publish existing entrances without
-            // restarting the shared process (handles rule edits, reorders, handovers).
-            if !path_changed && cur.fingerprints.len() == specs.len() && cur.entrances.len() == specs.len() {
-                let unchanged = specs.iter().all(|(idx, spec)| {
-                    let want_if = spec.allows_via_cisco().then(|| tunnel_if.clone()).flatten();
-                    cur.fingerprints.get(idx).is_some_and(|fp| {
-                        fp.spec == *spec && fp.tunnel_if == want_if
+            if !path_changed && cur.lease.as_ref().is_some_and(|l| l.is_alive()) {
+                let mut pool: Vec<(NodeFingerprint, NodeEntrance)> = cur
+                    .fingerprints
+                    .iter()
+                    .filter_map(|(old_idx, fp)| {
+                        cur.entrances
+                            .get(old_idx)
+                            .map(|ent| (fp.clone(), ent.clone()))
                     })
-                });
-                if unchanged {
+                    .collect();
+                let mut remapped_fp: BTreeMap<usize, NodeFingerprint> = BTreeMap::new();
+                let mut remapped_ent: HashMap<usize, NodeEntrance> = HashMap::new();
+                for (&new_idx, spec) in &specs {
+                    let want_if = spec.allows_via_cisco().then(|| tunnel_if.clone()).flatten();
+                    if let Some(pos) = pool
+                        .iter()
+                        .position(|(fp, _)| fp.spec == *spec && fp.tunnel_if == want_if)
+                    {
+                        let (fp, ent) = pool.remove(pos);
+                        remapped_fp.insert(new_idx, fp);
+                        remapped_ent.insert(new_idx, ent);
+                    }
+                }
+                if remapped_ent.len() == specs.len() && pool.is_empty() {
+                    // Exact same set of nodes (possibly reordered or resumed after handover).
+                    cur.fingerprints = remapped_fp;
+                    cur.entrances = remapped_ent;
                     let entries: Vec<(usize, NodeEntrance)> =
                         cur.entrances.iter().map(|(&idx, ent)| (idx, ent.clone())).collect();
                     state.specs = specs;
@@ -275,6 +283,20 @@ impl ManagedManager {
                         routing.set_managed_ready_entrance(idx, ent);
                     }
                     return;
+                }
+                // Partial change: keep only unchanged indices live while reconciling;
+                // revoke changed/added indices immediately.
+                cur.fingerprints = remapped_fp;
+                cur.entrances = remapped_ent;
+                for &idx in specs.keys() {
+                    if !cur.entrances.contains_key(&idx) {
+                        routing.set_managed_unavailable(idx, "正在应用新的代理配置…".into());
+                    }
+                }
+            } else {
+                cur.entrances.clear();
+                for &idx in specs.keys() {
+                    routing.set_managed_unavailable(idx, "正在应用新的代理配置…".into());
                 }
             }
         }
@@ -290,6 +312,7 @@ impl ManagedManager {
     pub fn physical_network_lost(&self, routing: &Arc<Routing>) {
         let mut state = self.inner.lock().unwrap();
         state.path_ready = false;
+        state.last_path = None;
         state.desired_rev = state.desired_rev.wrapping_add(1);
         state.tunnel_until.clear();
         let keys: Vec<usize> = state.specs.keys().copied().collect();
@@ -301,6 +324,11 @@ impl ManagedManager {
         if let Some(old) = state.current.take() {
             old.stop_monitor.store(true, Ordering::Release);
             if let Some(lease) = old.lease {
+                lease.terminate_now();
+            }
+        }
+        for weak in state.draining.drain(..) {
+            if let Some(lease) = weak.upgrade() {
                 lease.terminate_now();
             }
         }
@@ -353,6 +381,11 @@ impl ManagedManager {
         if let Some(old) = state.current.take() {
             old.stop_monitor.store(true, Ordering::Release);
             if let Some(lease) = old.lease {
+                lease.terminate_now();
+            }
+        }
+        for weak in state.draining.drain(..) {
+            if let Some(lease) = weak.upgrade() {
                 lease.terminate_now();
             }
         }
@@ -442,6 +475,12 @@ impl ManagedManager {
             .and_then(|c| c.lease.as_ref())
             .filter(|l| l.is_alive())
             .map_or(0, |_| 1)
+    }
+
+    pub fn running_pid(&self) -> Option<i32> {
+        let state = self.inner.lock().unwrap();
+        let lease = state.current.as_ref()?.lease.as_ref()?;
+        lease.is_alive().then(|| lease.pid()).filter(|&p| p > 0)
     }
 
     pub fn engine_status(&self) -> (bool, usize) {
@@ -557,7 +596,21 @@ fn reconcile_worker(
     }
 
     // Start the new shared process with up to 3 attempts on port conflict.
-    let ids = process::nobody_ids();
+    let ids = match process::nobody_ids() {
+        Ok(ids) => ids,
+        Err(reason) => {
+            let mut state = inner.lock().unwrap();
+            if state.desired_rev != rev {
+                return;
+            }
+            for &idx in fingerprints.keys() {
+                state.unavailable.insert(idx, reason.to_owned());
+                routing.set_managed_unavailable(idx, reason.to_owned());
+            }
+            log_folded(0, reason);
+            return;
+        }
+    };
     let mut last_fail: &'static str = "代理组件未能启动";
     let mut started: Option<(
         Arc<GenerationLease>,
@@ -719,13 +772,17 @@ fn reconcile_worker(
         });
         if let Some(old) = old {
             old.stop_monitor.store(true, Ordering::Release);
-            // Only keep old lease alive via in-flight stream Arc clones if at least
-            // one unchanged node existed; otherwise force immediate shutdown.
-            let any_unchanged = old.fingerprints.iter().any(|(idx, old_fp)| {
-                fingerprints.get(idx) == Some(old_fp)
-            });
-            if !any_unchanged {
-                if let Some(old_lease) = old.lease {
+            if let Some(old_lease) = old.lease {
+                old_lease.wake_monitor();
+                // Only keep old lease alive via in-flight stream Arc clones if at least
+                // one unchanged node existed; otherwise force immediate shutdown.
+                let any_unchanged = old.fingerprints.values().any(|old_fp| {
+                    fingerprints.values().any(|new_fp| new_fp == old_fp)
+                });
+                if any_unchanged {
+                    state.draining.retain(|w| w.strong_count() > 0);
+                    state.draining.push(Arc::downgrade(&old_lease));
+                } else {
                     old_lease.terminate_now();
                 }
             }
@@ -736,55 +793,69 @@ fn reconcile_worker(
         }
     }
 
-    // Monitor the shared process for unexpected exit; on crash, immediately
-    // revoke all nodes in this generation and schedule backoff restart.
+    // Monitor the shared process for unexpected exit with 0 Hz idle wakeups
+    // (kqueue EVFILT_PROC on macOS). Dynamically reads current `routing` and
+    // `desired_rev` so handover reuse and proxy reordering never break recovery.
     let mon_inner = inner.clone();
     std::thread::Builder::new()
         .name("ac-proxy-watch".into())
         .spawn(move || {
-            loop {
-                if stop_monitor.load(Ordering::Acquire) {
-                    return;
-                }
-                if lease.try_exited().is_some() {
-                    let retry = {
-                        let mut state = mon_inner.lock().unwrap();
-                        let still_current = state
-                            .current
-                            .as_ref()
-                            .is_some_and(|c| c.generation == gen_id);
-                        if !still_current || state.desired_rev != rev || !state.path_ready {
-                            return;
-                        }
-                        state.current = None;
-                        state.tunnel_until.clear();
-                        let reason = last_err
-                            .lock()
-                            .unwrap()
-                            .unwrap_or("代理组件意外退出，正在重启");
-                        let keys: Vec<usize> = state.specs.keys().copied().collect();
-                        for idx in keys {
-                            state.unavailable.insert(idx, reason.to_owned());
-                            routing.set_managed_unavailable(idx, reason.to_owned());
-                        }
-                        log_folded(0, reason);
-                        let secs = BACKOFF_SECS[state.backoff_step.min(BACKOFF_SECS.len() - 1)];
-                        state.backoff_step = (state.backoff_step + 1).min(BACKOFF_SECS.len() - 1);
-                        (Duration::from_secs(secs), state.specs.clone(), state.resolver.clone())
-                    };
-                    schedule_retry(
-                        mon_inner,
-                        rev,
-                        retry.0,
-                        retry.1,
-                        routing,
-                        retry.2,
-                        tunnel_if,
-                    );
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(200));
+            lease.wait_for_exit_or_stop(&stop_monitor);
+            if stop_monitor.load(Ordering::Acquire) {
+                return;
             }
+            if lease.try_exited().is_none() {
+                return;
+            }
+            let retry = {
+                let mut state = mon_inner.lock().unwrap();
+                let still_current = state
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| c.generation == gen_id);
+                if !still_current {
+                    return;
+                }
+                state.current = None;
+                state.tunnel_until.clear();
+                let cur_routing = state.routing.clone().unwrap_or_else(|| routing.clone());
+                let reason = last_err
+                    .lock()
+                    .unwrap()
+                    .unwrap_or("代理组件意外退出，正在重启");
+                let keys: Vec<usize> = state.specs.keys().copied().collect();
+                for idx in keys {
+                    state.unavailable.insert(idx, reason.to_owned());
+                    cur_routing.set_managed_unavailable(idx, reason.to_owned());
+                }
+                log_folded(0, reason);
+                if !state.path_ready || state.specs.is_empty() {
+                    return;
+                }
+                let secs = BACKOFF_SECS[state.backoff_step.min(BACKOFF_SECS.len() - 1)];
+                state.backoff_step = (state.backoff_step + 1).min(BACKOFF_SECS.len() - 1);
+                let cur_tunnel_if = state
+                    .allow_vpn_tunnel
+                    .then(|| active_vpn_tunnel_if(&state))
+                    .flatten();
+                (
+                    state.desired_rev,
+                    Duration::from_secs(secs),
+                    state.specs.clone(),
+                    cur_routing,
+                    state.resolver.clone(),
+                    cur_tunnel_if,
+                )
+            };
+            schedule_retry(
+                mon_inner,
+                retry.0,
+                retry.1,
+                retry.2,
+                retry.3,
+                retry.4,
+                retry.5,
+            );
         })
         .ok();
 }

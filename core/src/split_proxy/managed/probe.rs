@@ -89,8 +89,12 @@ pub fn probe_spec(
             bind_interface: None,
             spec: spec.clone(),
         };
+        let ids = match nobody_ids() {
+            Ok(ids) => ids,
+            Err(reason) => return Probe { level: Level::Fail, text: reason.into(), millis: None },
+        };
         let config = build_engine_config(&[entrance]);
-        let mut child = match spawn_engine(&bin, &config, nobody_ids()) {
+        let mut child = match spawn_engine(&bin, &config, ids) {
             Ok(c) => c,
             Err(e) => {
                 return Probe {
