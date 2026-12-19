@@ -653,6 +653,14 @@ jobs:
       - name: Split list rules (domains, geosite, geoip, networks; bundled data)
         # Sources/App/ListRules.swift with Sources/App/GeoData (DESIGN.md §26.13).
         run: scripts/list-rules-test.sh
+      - name: Saved App settings through nine managed proxy entrances (loopback)
+        timeout-minutes: 10
+        env:
+          PROXY_ENGINE_STRICT_GO: '1'
+          PROXY_ENGINE_RUN_TESTS: '1'
+        run: scripts/proxy-engine-interop-test.sh
+      - name: Proxy engine install rollback and legacy cleanup (stub launchctl)
+        run: scripts/service-swap-test.sh
       - name: Configuration sharing (export, import, undo; stand-in service and keychain)
         # Sources/App/ConfigShare.swift with the Rust core (DESIGN.md §七十五), in a
         # settings suite of its own. Two Macs sharing a real file are Mac proof (L36).

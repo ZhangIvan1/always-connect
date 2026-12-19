@@ -9,6 +9,7 @@
 #   - Trojan classified retry (0x81/0x82/0x01 never retry tunnel; 0x83/0x84 retry & prefer 60s)
 # Touches only loopback and a temporary directory.
 set -euo pipefail
+umask 077
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
@@ -23,9 +24,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# shellcheck source=../third_party/sing-box/VERSION
+. "$ROOT/third_party/sing-box/VERSION"
 CACHE_DIR=${PROXY_ENGINE_CACHE_DIR:-"$ROOT/.local-build/sing-box-cache"}
 OUT_DIR="$WORK/engine-out"
-SERVER_BIN="$CACHE_DIR/sing-box-test-server-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+SERVER_BIN="$CACHE_DIR/sing-box-test-server-${UPSTREAM_VERSION}-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
 
 echo "== 1 build minimal proxy engine + test-only sing-box reference server"
 if [ -x "$SERVER_BIN" ]; then
@@ -284,7 +287,10 @@ cfg = {
             "listen": "127.0.0.1", "listen_port": p["vmess_wss_port"],
             "users": [{"uuid": vmess_uuid, "alterId": 0}],
             "tls": tls_cfg,
-            "transport": {"type": "ws", "path": "/interop-ws"},
+            # Keep the query separate from early data. With its default
+            # setting the reference server treats every suffix as Base64.
+            "transport": {"type": "ws", "path": "/interop-ws",
+                          "early_data_header_name": "Sec-WebSocket-Protocol"},
         },
     ],
     "outbounds": [
@@ -311,6 +317,16 @@ cfg = {
         "final": "block",
     },
 }
+# A generic echo would also pass if two local entrances were accidentally
+# swapped. Each name below is reachable from exactly one reference inbound.
+for index, inbound in enumerate(cfg["inbounds"]):
+    names = [f"node{index}.interop.example"]
+    if inbound["tag"] == "trojan-in":
+        names.append("switch.interop.example")
+    cfg["route"]["rules"].insert(0, {
+        "inbound": [inbound["tag"]], "domain": names, "action": "route",
+        "outbound": "direct", "override_address": "127.0.0.1",
+    })
 with open(cfg_out, "w") as f:
     json.dump(cfg, f, indent=2)
 
@@ -347,6 +363,12 @@ with open(manifest_out, "w") as f:
     json.dump(manifest, f, indent=2)
 PY
 
+if [ "$(uname -s)" = Darwin ]; then
+    echo "== SGP-02 generate relay rules through the App, in-memory vault and plist"
+    "$ROOT/scripts/list-rules-test.sh" --proxy-interop "$MANIFEST"
+    test -s "$WORK/app-rules.json"
+fi
+
 SERVER_LOG="$WORK/server.log"
 "$SERVER_BIN" run -c "$SERVER_CFG" >"$SERVER_LOG" 2>&1 &
 SRV_PID=$!
@@ -366,10 +388,29 @@ echo "== 5 run Rust 7-protocol interop & classified retry suite"
 if ! (cd "$ROOT/core" && \
         AC_PROXY_ENGINE_BIN="$ENGINE_BIN" \
         AC_INTEROP_MANIFEST="$MANIFEST" \
-        cargo test --lib interop_with_managed_proxy_engine -- --ignored --nocapture); then
+        cargo test --locked --lib -- split_proxy::tests::interop_with_managed_proxy_engine \
+            --exact --ignored --nocapture) 2>&1 | tee "$WORK/results.log"; then
     echo "--- reference sing-box server log ---" >&2
     tail -60 "$SERVER_LOG" >&2
     exit 1
 fi
 
+# cargo reports success even if a renamed filter selects zero tests, and
+# every named E2E regression milestone must be observed explicitly.
+grep -q '^test result: ok. 1 passed; 0 failed;' "$WORK/results.log" || {
+    echo "Expected exactly one completed interop suite" >&2
+    exit 1
+}
+for marker in "PASS SGP-02" "PASS TRJ-02"; do
+    grep -q "$marker" "$WORK/results.log" || {
+        echo "Missing expected interop milestone: $marker" >&2
+        exit 1
+    }
+done
+if [ "$(uname -s)" = Darwin ]; then
+    grep -q "PASS SGP-03" "$WORK/results.log" || {
+        echo "Missing expected macOS interop milestone: PASS SGP-03" >&2
+        exit 1
+    }
+fi
 echo "PASS all 7 managed proxy protocols + leaf cert pinning + shared process + classified retry"

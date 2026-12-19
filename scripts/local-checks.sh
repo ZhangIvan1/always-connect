@@ -35,8 +35,13 @@ install-policy dns-forwarder dns-picker rust-notices app-notices"
 # the dumped vpnc-script, ports 4463/4464 (relay), and the harnesses that
 # measure waits (process sweep, session, approval wait).
 SERIAL="gateway drop-episode internal-reconnect pf pfctl-parse vpnc-script vpnc-route-plan process-sweep
-session helper-uid relay approval-wait control"
+session helper-uid relay approval-wait control proxy-engine"
 
+check_proxy-engine() {
+  PROXY_ENGINE_RUN_TESTS=1 "$REPO/scripts/proxy-engine-interop-test.sh" > "$WORK/ac-proxy-engine.log" 2>&1 \
+    && pass proxy-engine \
+    || { fail proxy-engine; tail -40 "$WORK/ac-proxy-engine.log" || true; }
+}
 check_dns-picker() { "$REPO/scripts/dns-picker-test.sh" && pass dns-picker || fail dns-picker; }
 check_control() { "$REPO/scripts/control-test.sh" && pass control || fail control; }
 check_ffi-abi() { python3 -I "$REPO/scripts/ffi-abi-check.py" && pass ffi-abi || fail ffi-abi; }
@@ -205,7 +210,12 @@ if [ -x "$RES/proxy-engine/bin/alwaysconnect-proxy" ]; then
   codesign --verify --strict "$RES/proxy-engine/bin/alwaysconnect-proxy" || { echo "  proxy-engine codesign verify failed"; NOK=0; }
   for f in VERSIONS SOURCES README-GPL.txt licenses/sing-box/LICENSE licenses/GPL-3.0.txt; do
     [ -s "$RES/proxy-engine/$f" ] || { echo "  missing proxy-engine/$f"; NOK=0; }; done
+  for p in "$REPO"/third_party/sing-box/patches/*.patch; do
+    [ -s "$RES/proxy-engine/patches/$(basename "$p")" ] || { echo "  missing proxy-engine/patches/$(basename "$p")"; NOK=0; }; done
   grep -q "^sing-box .* https://" "$RES/proxy-engine/SOURCES" || { echo "  no sing-box source line"; NOK=0; }
+  ! grep -q "sudo /bin/bash.*dev-helper.sh" "$RES/proxy-engine/README-GPL.txt" || { echo "  unsafe sudo guidance in README-GPL.txt"; NOK=0; }
+else
+  echo "  missing proxy-engine/bin/alwaysconnect-proxy"; NOK=0
 fi
 [ -x "$RES/openconnect/bin/alwaysconnect-gate" ] &&
   codesign --verify --strict "$RES/openconnect/bin/alwaysconnect-gate" &&

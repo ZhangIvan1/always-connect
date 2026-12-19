@@ -2395,21 +2395,22 @@ refs = ["DESIGN §117.2", "DESIGN §118", "L90", "L91"]
 id = "TRJ-02"
 feature = "split-proxy"
 type = "regression"
-priority = "P1"
+priority = "P0"
 method = "mock"
 group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:cd core && cargo test split_proxy::managed::tests"
-timeout_sec = 300
-title = "代理连不上时网站改经备用代理，不改走直连或 Cisco；重复失败只记一行（模拟）"
-run = ["cd core && cargo test split_proxy::managed::tests"]
+entry = "mock:scripts/proxy-engine-interop-test.sh"
+timeout_sec = 600
+title = "HY2 上游失败时原请求经 Trojan 到达，主备双故障时拒绝新请求"
+run = ["scripts/proxy-engine-interop-test.sh", "cd core && cargo test split_proxy::managed::tests"]
 expect = [
-  "主代理一条连接失败后同一连接改经备用，之后 60 秒备用先走；没设备用时照旧拒绝；互相指向的一对都不生效",
+  "HY2 认证失败后同一请求经仅接受 Trojan 的服务端规则收到回显，下一个请求沿用 60 秒备用窗口且截止时间不变",
+  "主备都不可用时新流被拒绝，源站接收数不增加，已有流和其他节点仍能双向传输",
   "同一代理同一原因 10 分钟内只写第一次，过后注明折叠了几次",
 ]
-refs = ["DESIGN §117.3", "DESIGN §117.5", "DESIGN §118", "L90"]
+refs = ["DESIGN §117.3", "DESIGN §117.5", "DESIGN §118.6", "L90"]
 notes = "2026-12-18 维护者在一个挡 UDP 的 Wi-Fi 上，Hysteria2 每 35 秒报「UDP 出不去」约 4 小时，网站一直打不开；重复报错挤掉了后台服务日志里同时段 SOCKS5 的记录"
 
 [[case]]
@@ -2432,6 +2433,68 @@ expect = [
   "七种协议均可正常连通且出口 IP 为代理节点，多节点共享 1 个 nobody 无附属组进程，无旧 Hysteria2 残留",
 ]
 refs = ["DESIGN §118", "L91"]
+
+[[case]]
+id = "SGP-02"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/proxy-engine-interop-test.sh"
+timeout_sec = 600
+title = "九条链接经 App 保存重读后分别命中指定协议入口"
+run = ["scripts/proxy-engine-interop-test.sh"]
+expect = [
+  "macOS 上经 Swift、Rust 链接解析、内存钥匙串和偏好编解码生成规则，凭据不会落入偏好",
+  "同一进程的九个入口各自只接受指定域名，真实转发逐一双向回显，Reality 非空 short ID 保留",
+]
+refs = ["DESIGN §118.6", "L91"]
+notes = "直接构造 Rust 节点时互通通过，实际 App 链接中的 sid 却在跨语言解码时丢失。回环服务端拒绝了 VLESS-Reality 握手。"
+
+[[case]]
+id = "SGP-03"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/proxy-engine-interop-test.sh"
+timeout_sec = 600
+title = "带查询参数的 VMess-WSS 路径和凭据失败隔离"
+run = ["scripts/proxy-engine-interop-test.sh", "scripts/list-rules-test.sh", "scripts/config-share-test.sh"]
+expect = [
+  "拒绝重复 TLS 字段和格式错误的 TLS 选项。批量写入失败不覆盖原凭据，旧配置仍能转发",
+  "读不到 WSS 路径时保留规则并拒绝连接，普通 WS 不受影响。恢复路径后查询参数和转义保持原值，WSS 回显成功",
+]
+refs = ["DESIGN §118.6", "L91"]
+notes = "实测带参数的链接把问号编码进路径，服务端报 bad path。之前读取失败还会将路径替换为根路径。"
+
+[[case]]
+id = "SGP-04"
+feature = "split-proxy"
+type = "fault"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/service-swap-test.sh"
+timeout_sec = 300
+title = "新引擎安装受阻时保留旧版，成功后清理旧客户端（脚本替身）"
+run = ["scripts/service-swap-test.sh", "scripts/uninstall-test.sh"]
+expect = [
+  "组件缺失时拒绝切换，启动失败时恢复旧后台服务、旧引擎和启动配置",
+  "仅在切换成功后删除旧客户端目录，卸载覆盖新旧两套路径",
+]
+refs = ["DESIGN §118.6", "L91"]
 
 [[case]]
 id = "TRJ-03"

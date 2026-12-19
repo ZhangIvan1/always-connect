@@ -6829,7 +6829,6 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
 - 脚本级与 UI harness（`scripts/connections-ui-test.sh`，对应 `WIZ-01`）：覆盖 `WizardLogic` 展示判定、账号自动保存校验、推荐模式与摘要、`ActionDispatcher` 负例与 `local.wizard_completed` 权限边界，以及真实 `WizardView` 三步在 `640 × 540` 窗口下的按钮可见性、无多余「保存」按钮、2 台服务器无需滚动条等布局断言，并离屏渲染各步深色画面目检。已在去掉修复的旧向导代码上对照确认回归用例会失败。
 - 需实测（`I47`、`WIZ-02`）：真机首次安装（含装后台服务、拖放/导入 `.toml`、只输密码点下一步自动保存、按网站分流或经 Cisco 完成并连接，以及 macOS 14 回落经 Cisco）。
 
-<<<<<<< HEAD
 ## 一百二十、不需要手机确认的 VPN 不再弹确认窗，补齐旧版 AnyConnect、多登录组与切服准备（2026-12-19）
 
 ### 120.1 起因与排查
@@ -6867,8 +6866,7 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
   - `scripts/cisco-engine-test.sh`（新增 `fast-no-approval` 场景：模拟多组 `Group:` 提示 + 横幅 `accept? [y/n]:` + 立即通过的网关，断言选中 `Normal`、接受横幅、成功连上且全程无 `awaitingApproval`；原需手机批准的 `good` 与超时场景照常通过）。
   - `scripts/approval-wait-test.sh`（真实 `openconnect 9.21` + `AlwaysConnectHelper` + `mock-anyconnect.py` 新增 `badgroup` 与 `otp` 场景：断言立即以 `auth-failure` 停下、报出准确原因、无 `awaiting-approval`、无二次重试）。
 - 需实测（I48）：在真实无需手机确认的企业 VPN（含旧版 AnyConnect CLI、多登录组或登录横幅）及连接中切到新服务器时核对全程无确认弹窗且能直接连上。
-||||||| parent of 9d2b78b (Add App model, UI, config share, safe downgrade encoding, VM test wiring, and docs for unified sing-box proxy engine)
-=======
+
 ## 一百一十八、七种分流代理统一接入精简版 sing-box（2026-12-19）
 
 ### 118.1 架构与清理（取代 §七十独立 Hysteria2 客户端与 §117.2 Rust 内置 Trojan 客户端）
@@ -6880,15 +6878,16 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
   - **Trojan、Hysteria2、VLESS-Reality、AnyTLS、Shadowsocks 2022、TUIC v5、VMess-WS / WSS** 全部统一接入后台服务监管的**单个精简版 sing-box 独立子进程** `alwaysconnect-proxy`；删除旧 Rust Trojan 客户端（`split_proxy/trojan/*`）、旧独立 Hysteria2 客户端（`split_proxy/hysteria/*`、`scripts/bundle-hysteria.sh`、`scripts/hysteria-interop-test.sh`、`ac_hysteria_*` FFI 与 `third_party/licenses/hysteria-MIT.txt`）。
 - **Rust 仍是唯一架构中枢**：代理网卡、DNS 转发、分流匹配、主备代理与 60 秒粘滞、出口保护、自定义代理 DNS、Trojan 经自建 VPN 隧道重试判定、流量统计与进程监管仍在 Rust（`core/src/split_proxy/managed/`）。
 
-### 118.2 精简版 sing-box 构建、四项兼容补丁与 GPL-3.0 交付
+### 118.2 精简版 sing-box 构建、五项兼容补丁与 GPL-3.0 交付
 
-- 上游源码固定在 `third_party/sing-box/VERSION`（`SagerNet/sing-box v1.14.10`，SHA-256 校验，固定 Go `1.27.4`，构建标签 `with_quic,with_utls,http2legacy`），由 `scripts/bundle-proxy-engine.sh` 从源码离线可重建编译并打包为 `AlwaysConnect.app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy`，安装后台服务时复制到 `/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy`（`root:wheel`、`go-w`、同叶证书签名校验），并自动清理旧版 Hysteria2 三个目录。
-- 四个补丁（`third_party/sing-box/patches/`，均带 Go 单测）：
+- 上游源码固定在 `third_party/sing-box/VERSION`（`SagerNet/sing-box v1.14.10`，SHA-256 校验，固定 Go `1.27.4`，构建标签 `with_quic,with_utls,http2legacy`），由 `scripts/bundle-proxy-engine.sh` 从源码离线可重建编译并打包为 `AlwaysConnect.app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy`，安装后台服务时由 `scripts/dev-helper.sh` 先校验全部组件与 CDHash 齐备、暂存并带备份原子切换至 `/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy`（`root:wheel`、`go-w`、同叶证书签名校验），失败自动回滚保留旧版，仅在启动成功后才清理旧版 Hysteria2 三个目录。
+- 五个最小兼容补丁（`third_party/sing-box/patches/`，均带 Go 单测）：
   1. `0001-tls-certificate-sha256.patch`：实现严格叶证书 DER SHA-256 指纹校验（`certificate_sha256` 校验 `rawCerts[0]`，不降级为 SPKI，拒绝同公钥重签叶证书与非叶 CA 证书，TLS 与 QUIC 均生效）。
   2. `0002-trojan-spare-tls.patch`：为 plain TLS-over-TCP Trojan 恢复单条 30 秒空闲回收预连接，切网或关闭空闲连接时立即回收。
   3. `0003-socks-classified-errors-and-udp-lock.patch`：为本地 SOCKS5 入站输出固定私有错误码（`0x81` 证书/Reality、`0x82` 认证、`0x83` 建连超时/不可达、`0x84` 瞬时 TLS 中断、`0x85` `bind_interface` 失败、`0x01` 保守未知），并在回环 UDP ASSOCIATE 锁定首包来源端口。
   4. `0004-minimal-proxy-engine-entry.patch`：精简入口 `cmd/alwaysconnect-proxy/main.go`，仅注册 `socks` 入站与 `block` + 7 种托管出站，不编译 `direct`、`tun`、`clash_api`、`v2ray_api`、`wireguard`、`ssh`、`tor`，启动时强校验全 `127.0.0.1` 认证入站并经 `run -c stdin` 私有管道读入白名单 JSON 配置（零落盘）。
-- **GPL-3.0-or-later 对应源码**：`scripts/package-sources.sh` 与 `scripts/verify-release.sh` 将上游源码包、补丁、构建脚本、许可证与精确编译期 Go 模块缓存（`sing-box-1.14.10-gomod-proxy.tar.gz`，离线 `GOPROXY=file://` 重建验证通过）随 Release 的 `third-party-sources.tar.gz` 一并分发，并在打包前检查无构建机路径泄露与无旧 `Resources/hysteria` 残留。
+  5. `0005-websocket-request-query.patch`：修复 `transport/v2raywebsocket/client.go` 将含 `?` 的 WebSocket 路径整段传给 `URLSetPath` 导致 `?` 被编码为 `%3F` 的问题；仅按字面 `?` 拆分 `RawQuery` 与 `ForceQuery`，完整保留路径转义字节、重复查询键与签名。
+- **GPL-3.0-or-later 对应源码**：`scripts/package-sources.sh` 与 `scripts/verify-release.sh` 将上游源码包、五项补丁、构建脚本、许可证与精确编译期 Go 模块缓存（`sing-box-1.14.10-gomod-proxy.tar.gz`，离线 `GOPROXY=file://` 重建验证通过）随 Release 的 `third-party-sources.tar.gz` 一并分发，`README-GPL.txt` 指导重编重签后经 App 自身授权入口（`PrivilegedBundle`）安装，不在用户可写 `.app` 包内直接 `sudo` 执行脚本；打包前检查无构建机路径泄露与无旧 `Resources/hysteria` 残留。
 
 ### 118.3 单进程共享、降权与故障恢复
 
@@ -6904,9 +6903,20 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
 
 ### 118.5 验证级别
 
-- **Go 补丁单测**（`PROXY_ENGINE_RUN_TESTS=1`，`common/tls`、`protocol/trojan`、`protocol/socks`、`cmd/alwaysconnect-proxy`）：叶证书 DER 指纹（含同公钥重签与非叶拒绝）、Trojan 预连接复用与 30 秒超时、SOCKS5 分类错误码与 UDP 首包锁定、精简入口白名单与 `box.New` 启动均通过。
-- **Rust 单测与整环联调**（`cd core && cargo test` + `scripts/proxy-engine-interop-test.sh`）：全部 7 种托管协议（9 入口，含 Hysteria2 salamander 与 VMess-WS/WSS）通过真实环回 `sing-box` 服务端握手、TCP 双向及适用 UDP 转发；叶证书错指纹 / 同公钥重签 / CA 非叶、错密码、错 Reality 公钥均故障关闭；9 入口共享 1 个进程、节点重排 PID 不变、真实 relay 热切换保活、跨交接 `SIGKILL` 并发轮询下自动恢复、主备全失效 0 直连且原生 SOCKS5 不中断、root 无 `nobody` 拒绝、端口抢占零凭据发送、Trojan 分类重试均通过。
-- **双架构离线构建与包检查**：`darwin/arm64`（20 MB / 压缩 7.67 MB，`minos 13.0`）与 `darwin/amd64`（22 MB / 压缩 8.34 MB，`minos 13.0`）均完成编译与无构建机路径扫描，精确 Go 模块缓存离线重建通过；`scripts/build-local.sh --tests`、架构门禁、FFI ABI、功能六面登记、卸载/恢复脚本单测与 0.7.21 兼容/降级单测均通过。
+- **Go 补丁单测**（`PROXY_ENGINE_RUN_TESTS=1`，`common/tls`、`protocol/trojan`、`protocol/socks`、`cmd/alwaysconnect-proxy`、`transport/v2raywebsocket`）：叶证书 DER 指纹（含同公钥重签与非叶拒绝）、Trojan 预连接复用与 30 秒超时、SOCKS5 分类错误码与 UDP 首包锁定、精简入口白名单与 `box.New` 启动、WebSocket 路径与查询参数原样保留均通过。
+- **Rust 单测与跨语言整环联调**（`cd core && cargo test` + `scripts/proxy-engine-interop-test.sh`，含 §118.6 的 `SGP-02`–`SGP-04` 与 `TRJ-02`）：全部 7 种托管协议（9 入口，含 Hysteria2 salamander 与带查询参数的 VMess-WSS）通过真实环回 `sing-box` 服务端握手、TCP 双向及适用 UDP 转发；叶证书错指纹 / 同公钥重签 / CA 非叶、错密码、错 Reality 公钥、重复键/别名与不支持非空参数均故障关闭；9 入口共享 1 个进程、节点重排 PID 不变、真实 relay 热切换保活、跨交接 `SIGKILL` 并发轮询下自动恢复、主备切换与双故障 0 直连且原生 SOCKS5 不中断、root 无 `nobody` 拒绝、端口抢占零凭据发送、Trojan 分类重试均通过。
+- **双架构离线构建与包检查**：`darwin/arm64`（19.36 MiB / gzip 7.31 MiB，`minos 13.0`）与 `darwin/amd64`（21.09 MiB / gzip 8.22 MiB，`minos 13.0`，Rosetta 可运行）均完成编译与无构建机路径扫描，精确 Go 模块缓存离线双架构重建与五组 Go 单测通过；`scripts/build-local.sh --tests`（含 `proxy-engine` 与 `service-swap`）、架构门禁、FFI ABI、功能六面登记、卸载/恢复脚本单测与 0.7.21 兼容/降级单测均通过。
 - **需实测（L91、N5）**：真实 Mac 与真实多协议公网服务端连通、隔离虚拟机/真机下以 `root -> nobody` 实际降权后核对 UID/GID/附属组、真实旧版升级清理及长期运行常驻开销、Intel 真机实测。
->>>>>>> 46f175a (Add App model, UI, config share, safe downgrade encoding, VM test wiring, and docs for unified sing-box proxy engine)
->>>>>>> 9d2b78b (Add App model, UI, config share, safe downgrade encoding, VM test wiring, and docs for unified sing-box proxy engine)
+
+### 118.6 跨语言端到端回归（SGP-02–04、TRJ-02）与沉淀出的真实缺陷
+
+针对本次大改动，在 `scripts/proxy-engine-interop-test.sh`（macOS 与 Linux CI、`scripts/local-checks.sh` 的 `proxy-engine` 项）中接入真实 App 持久化与跨语言端到端回路（[core/scripts/ManagedProxyRoutes.swift](core/scripts/ManagedProxyRoutes.swift) + [core/src/split_proxy/tests/managed_e2e.rs](core/src/split_proxy/tests/managed_e2e.rs)），并实际复现并修复了两项跨层缺陷：
+
+- **缺陷 1（VLESS `shortID` 跨语言丢失）**：`core/src/split_proxy/link.rs` 的 `Link` 使用 `#[serde(rename_all = "camelCase")]` 将 `short_id` 编为 `"shortId"`，与 Swift `ProxyLink.shortID` 字段名不一致，导致 App 解析 VLESS-Reality 链接时静默丢掉 `sid`、回环服务端拒绝握手。修复为在 `short_id` 上显式标注 `#[serde(rename = "shortID")]`，并在 `SGP-02` 端到端链路断言非空 `sid` 经 Swift → plist → Rust → `alwaysconnect-proxy` → Reality 服务端原样保留并回显成功。
+- **缺陷 2（带查询参数的 VMess-WSS 路径把 `?` 编进路径）**：上游 `sing-box` `transport/v2raywebsocket/client.go` 将含 `?` 的完整 `options.Path` 传给 `URLSetPath`，把 `?` 百分号编码进路径导致服务端报 `bad path`。修复为新增第 5 项最小补丁 `0005-websocket-request-query.patch`（含 `TestRequestTargetWithQuery`），仅按字面 `?` 拆分 `RawQuery` 与 `ForceQuery`，保留路径转义与查询参数原值。
+- **四条沉淀的端到端回归用例（均登记于 `spec/vm-tests/cases.toml` 并接入 `local-checks.sh` 与 CI）**：
+  - **SGP-02**：9 条链接（7 种托管协议共 9 个入口）经 Swift `ProxyLink.parse`、内存钥匙串单次原子写入（`SecretVault.commit`）、XML plist 编码校验无凭据落盘与解码往返后生成真实 `proxyLines`，由单共享 `alwaysconnect-proxy` 进程逐一命中服务端各自独立放行该域名的 9 个入站并完成双向回显。
+  - **SGP-03**：严格拒绝 VMess 重复键/畸形 `tls` 与各协议不支持的非空参数；模拟批量导入及跨协议编辑（HY2 → TUIC）钥匙串写入失败，核验原凭据与原路由零损失；模拟读取不到 VMess `wsPathStamp` 对应密路径，核验规则保留但发 `wspath=%00` 故障关闭（0 字节到达源站）、普通 WS 不受影响、分享不回落 `/`；恢复密路径后含查询参数与转义（`?ticket=fixture-only&sig=a%2Fb%3Dc`）的 WSS 双向回显成功。
+  - **TRJ-02（修订）**：修正原测试误写的 `proxybackup:0 1` 为真实 `fallback:0:2` 语法；构造 HY2 上游认证失败，核验同一条请求经唯一放行 `switch.interop.example` 的 Trojan 入口完成回显，下一条请求沿用 60 秒粘滞窗口且不重探主代理；主备同时不可用时新连接拒绝（源站计数不增）且已有在途流与其他节点保持可用。
+  - **SGP-04**：在 `scripts/service-swap-test.sh` 验证 `dev-helper.sh` 缺失 `alwaysconnect-proxy`/`alwaysconnect-gate` 时先拒绝切换、不动旧安装与旧目录；新服务启动失败时完整回滚旧二进制/目录/plist 并重拉旧服务、不删旧 Hysteria2 目录；仅切换成功后清理旧目录；同时断言 `README-GPL.txt` 不含对可写 `.app` 包执行 `sudo` 的指引。
+- **防漏跑守卫**：`scripts/proxy-engine-interop-test.sh` 除强制 `--exact` 与断言 `1 passed; 0 failed` 外，显式核对日志中出现 `PASS SGP-02`、`PASS TRJ-02` 与 macOS 的 `PASS SGP-03`；`scripts/local-checks.sh` 的 `app-notices` 强校验包内存在签名有效的 `alwaysconnect-proxy` 与全部五项补丁文件。

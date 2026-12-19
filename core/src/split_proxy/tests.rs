@@ -1229,6 +1229,8 @@ fn managed_hysteria_fails_closed_until_ready_and_attributes_leg_to_server_ip() {
     }
 }
 
+mod managed_e2e;
+
 /// Real sing-box reference server + managed proxy engine interop (run by
 /// `scripts/proxy-engine-interop-test.sh` in CI and locally).
 /// Env:
@@ -1617,12 +1619,13 @@ fn interop_with_managed_proxy_engine() {
         let lines = list(&[
             "proxy:0 trojan 203.0.113.10 443 auth=pw sni=primary.example.net",
             "proxy:1 anytls 203.0.113.11 9443 auth=pw sni=backup.example.net",
-            "proxybackup:0 1",
+            "fallback:0:1",
             &format!("proxy:2 socks5 127.0.0.1 {}", native_socks.port),
             "via:0:full:both-down.interop.example",
             "via:2:full:native-ok.interop.example",
         ]);
         let r = rig(&lines);
+        assert_eq!(r.routing.table().fallback(0), Some(1));
         r.routing.set_managed_unavailable(0, "代理组件意外退出，正在重启".into());
         r.routing.set_managed_unavailable(1, "代理组件意外退出，正在重启".into());
         let before_origin = tcp_origin.accepted.load(Ordering::SeqCst);
@@ -1645,6 +1648,8 @@ fn interop_with_managed_proxy_engine() {
     manager.stop_all();
     assert_eq!(manager.running_process_count(), 0);
     assert!(manager.running_socks_for(&hy2_spec).is_none());
+
+    managed_e2e::check_routes(&manifest_path, rule_lines, &tcp_origin);
 }
 
 fn verify_trojan_classified_tunnel_retry(origin: &Origin) {
