@@ -17,10 +17,11 @@ stats) banner; printf '[ Address Information ]\n    Server Address:             
 disconnect) echo cancel >> "$DIR/cancellations"; banner; echo Disconnected > "$DIR/state"; printf '  >> state: Disconnecting\n  >> state: Disconnected\n' ;;
 -s)
     banner
-    read -r cmd; read -r user; read -r pass
+    read -r cmd || exit 1
     echo "$cmd" >> "$DIR/commands"
     printf 'VPN> %s\n  >> contacting host for login information...\n' "$cmd"
-    case "$pass" in
+    MODE=$(cat "$DIR/mode" 2>/dev/null || echo "")
+    case "$MODE" in
     certfail)
         # The banner may mention a previous session before the current failure.
         printf '  >> state: Connected\n  >> state: Disconnected\n  >> error: Certificate validation failure.'
@@ -42,26 +43,58 @@ disconnect) echo cancel >> "$DIR/cancellations"; banner; echo Disconnected > "$D
         echo Connected > "$DIR/state"
         printf '  >> state: Connected\n'
         exit 0 ;;
-    good|bad|pushfail|noapprove|quickfail|slow) ;;
-    *) printf '  >> error: The VPN connection failed due to unsuccessful domain name resolution.\n'; exit 0 ;;
+    flaky)
+        printf '  >> error: The VPN connection failed due to unsuccessful domain name resolution.\nVPN> '
+        read -r _rest || true
+        exit 0 ;;
     esac
-    printf '\n  >> Please enter your username and password.\nGroup: Staff\n\nUsername: [default] '
+    if [ "$MODE" = group-banner ]; then
+        printf '\n  >> Please enter your username and password.\n0) Staff\n1) Normal\nGroup: [Staff] '
+        read -r grp || exit 1
+        echo "$grp" > "$DIR/group"
+        if [ "$grp" != "Normal" ]; then
+            printf '\n  >> Login error.\nVPN> '
+            read -r _rest || true
+            exit 0
+        fi
+        printf '\nUsername: [default] '
+    else
+        printf '\n  >> Please enter your username and password.\nGroup: Staff\n\nUsername: [default] '
+    fi
+    read -r user || exit 1
+    read -r pass || exit 1
     # Quick failure arrives immediately, well below the 0.5s test threshold.
     # Expiry still waits 0.3 + 1s, clearly above that same threshold.
-    if [ "$pass" != quickfail ]; then sleep 0.3; fi
+    case "$pass" in
+    fast)
+        if [ "$MODE" = group-banner ]; then
+            printf '\nAuthorized users only.\naccept? [y/n]: '
+            read -r accept || exit 1
+            echo "$accept" > "$DIR/banner"
+            if [ "$accept" != "y" ]; then
+                printf '\n  >> error: Banner declined.\n'
+                exit 1
+            fi
+        fi
+        echo Connected > "$DIR/state"
+        printf '  >> state: Connecting\n  >> notice: Establishing VPN session...\n  >> state: Connected\nVPN> goodbye...\n'
+        exit 0 ;;
+    quickfail)
+        printf '\n  >> Login failed.\n'
+        # Close output but retain the process for 1s: reaping time must
+        # not turn this immediate rejection into approval expiration.
+        exec 1>&- 2>&-
+        sleep 1
+        exit 0 ;;
+    esac
+    sleep 0.3
     case "$pass" in
     slow) echo Connecting > "$DIR/state"; exec sleep 30 ;;
     good) sleep 1; echo Connected > "$DIR/state"
           printf '  >> state: Connecting\n  >> notice: Establishing VPN session...\n  >> state: Connected\nVPN> goodbye...\n' ;;
-    bad)  printf '\n  >> Login error.\n' ;;
-    noapprove) sleep 1; printf '\n  >> Login failed.\n' ;;
-    quickfail) printf '\n  >> Login failed.\n'
-               # Close output but retain the process for 1s: reaping time must
-               # not turn this immediate rejection into approval expiration.
-               exec 1>&- 2>&-
-               sleep 1 ;;
-
-    *)    printf '\n  >> error: The VPN connection failed: no response from the gateway.\n' ;;
+    bad)  printf '\n  >> Login error.\nVPN> '; read -r _rest || true ;;
+    noapprove) sleep 1; printf '\n  >> Login failed.\nVPN> '; read -r _rest || true ;;
+    *)    printf '\n  >> error: The VPN connection failed: no response from the gateway.\nVPN> '; read -r _rest || true ;;
     esac
     ;;
 esac

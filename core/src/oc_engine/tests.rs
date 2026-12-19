@@ -906,6 +906,71 @@ fn live_tunnel_binding_recovers_after_short_outage_without_another_hook() {
 }
 
 #[test]
+fn pre_tunnel_auth_and_config_errors_surface_real_reason_and_stop_retrying() {
+    let details = Arc::new(Mutex::new(Vec::<String>::new()));
+    let terminals = Arc::new(Mutex::new(Vec::<i32>::new()));
+    let seen = details.clone();
+    let ended = terminals.clone();
+    let (engine, support) = split_engine_with_hooks("pretunnel-classify", Hooks {
+        state: Box::new(move |_, detail| seen.lock().unwrap().push(detail.to_owned())),
+        terminal: Box::new(move |code| ended.lock().unwrap().push(code)),
+        network_available: Box::new(|| true), physical_network: Box::new(|_| None), local_dns: Box::new(|_| vec![]),
+        system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| false), stopped: Box::new(|| {}),
+    });
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.driver.start();
+        c.driver.on_authenticated();
+        // Invalid authgroup reported by openconnect stops cleanly instead of spinning as LOGIN_NO_TUNNEL.
+        engine.shared.handle_line(&mut c, "Auth choice \"WrongGroup\" not available", false);
+        assert_eq!(c.auth_error, Some(LOGIN_BAD_GROUP));
+        assert_eq!(login_failure_detail(LOGIN_BAD_GROUP), Some(LOGIN_BAD_GROUP));
+        engine.shared.child_exited(&mut c);
+        assert_eq!(c.last_error.as_deref(), Some(LOGIN_BAD_GROUP));
+        assert_eq!(c.last_terminal, Some(Terminal::AuthFailure));
+        assert_eq!(terminals.lock().unwrap().as_slice(), &[Terminal::AuthFailure as i32]);
+    }
+    drop(engine);
+    std::fs::remove_dir_all(&support).unwrap();
+
+    // Missing client certificate TLS alert surfaces clearly without relay.
+    let (engine2, support2) = split_engine("pretunnel-cert-required");
+    {
+        let mut c = engine2.shared.core.lock().unwrap();
+        engine2.shared.handle_line(&mut c, "Failed to read from TLS/DTLS socket: A TLS fatal alert has been received.", false);
+        assert_eq!(c.transport_error, Some(LOGIN_CLIENT_CERT_REQUIRED));
+        assert_eq!(login_exit_detail(false, c.transport_error), LOGIN_CLIENT_CERT_REQUIRED);
+        assert_eq!(login_failure_detail(LOGIN_CLIENT_CERT_REQUIRED), Some(LOGIN_CLIENT_CERT_REQUIRED));
+    }
+    drop(engine2);
+    std::fs::remove_dir_all(&support2).unwrap();
+
+    // Extra interactive prompt (OTP / secondary password) before password stops instead of looping.
+    let terminals3 = Arc::new(Mutex::new(Vec::<i32>::new()));
+    let ended3 = terminals3.clone();
+    let (engine3, support3) = split_engine_with_hooks("pretunnel-otp", Hooks {
+        state: Box::new(|_, _| {}),
+        terminal: Box::new(move |code| ended3.lock().unwrap().push(code)),
+        network_available: Box::new(|| true), physical_network: Box::new(|_| None), local_dns: Box::new(|_| vec![]),
+        system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| false), stopped: Box::new(|| {}),
+    });
+    {
+        let mut c = engine3.shared.core.lock().unwrap();
+        c.driver.start();
+        c.driver.on_authenticated();
+        c.fed = Credential::Password;
+        engine3.shared.handle_line(&mut c, "fgets (stdin): Inappropriate ioctl for device", false);
+        engine3.shared.child_exited(&mut c);
+        assert_eq!(c.last_error.as_deref(), Some(LOGIN_EXTRA_INPUT));
+        assert_eq!(c.last_terminal, Some(Terminal::AuthFailure));
+        assert_eq!(terminals3.lock().unwrap().as_slice(), &[Terminal::AuthFailure as i32]);
+        assert_eq!(login_failure_detail(LOGIN_EXTRA_INPUT), Some(LOGIN_EXTRA_INPUT));
+    }
+    drop(engine3);
+    std::fs::remove_dir_all(&support3).unwrap();
+}
+
+#[test]
 fn startup_cleanup_reports_pending_when_script_exits_unsuccessfully() {
     let dir=std::env::temp_dir().join(format!("ac-pending-{}",std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -1587,6 +1587,32 @@ expect = [
 refs = ["DESIGN §115", "I45"]
 notes = "2026-12-17 真机上隧道对端无响应重连后网站名单自动更新，放行名单被换成本机网段加规则网段，Hysteria2 代理服务器被拦、代理一直不通；去掉修复时本用例失败，列出的放行名单与真机一致"
 
+[[case]]
+id = "OWN-08"
+feature = "phone-approval"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/approval-prompt-test.sh"
+timeout_sec = 300
+title = "无需手机确认或隧道前失败时不弹确认窗，多登录组与横幅可正常连接（整环模拟）"
+run = [
+  "scripts/approval-prompt-test.sh",
+  "scripts/cisco-engine-test.sh",
+  "scripts/approval-wait-test.sh",
+]
+expect = [
+  "快速通过登录与隧道前失败退避（含「连接在隧道建立前中断」）均不弹出手机确认气泡，回应后退出立即收起卡片",
+  "Cisco 引擎在多登录组 Group: 提示与 accept? [y/n]: 横幅下按配置的组名应答并直接连上，全程无 awaitingApproval",
+  "真实 openconnect 遇到错登录组或额外验证输入时直接以 auth-failure 停下并给出准确提示，无 awaiting-approval 且不无限重试",
+]
+refs = ["DESIGN §120", "I48"]
+notes = "2026-12-19 用户反馈无需手机确认的 VPN 仍弹出确认窗口且自动消不掉，同时连不上：自建连接把失败退避当成登录中每轮重弹带手机图标的气泡，Cisco 引擎在 Username: 立刻上报 awaitingApproval 且未识别旧版 AnyConnect CLI 与 Group:/横幅交互，OpenConnect 错组和额外输入被吞成「连接在隧道建立前中断」无限重试"
+
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
 [[case]]

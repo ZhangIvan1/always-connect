@@ -535,6 +535,7 @@ impl Shared {
 
     pub(super) fn credential_sent(self: &Arc<Self>, c: &mut Core) {
         c.credential_sent_at = Some(Instant::now());
+        c.credential_sent_in_attempt = true;
         c.last_credential_wait = 0.0;
         c.approval_waited = false;
         let quiet = c.config.approval_quiet_secs;
@@ -574,7 +575,7 @@ impl Shared {
 
     // MARK: Child exit
 
-    fn child_exited(self: &Arc<Self>, c: &mut Core) {
+    pub(super) fn child_exited(self: &Arc<Self>, c: &mut Core) {
         self.log_path(c, "exit", None);
         self.retire_datagram(c);
         // This intent belongs to the exiting child, even when another offline
@@ -662,6 +663,29 @@ impl Shared {
             self.report(c, &e);
             self.finish_terminal(c, Terminal::AuthFailure, &e);
             return;
+        }
+        if let Some(err) = c.auth_error {
+            c.driver.on_auth_outcome(AuthOutcome::Rejected);
+            c.last_error = Some(err.to_owned());
+            self.report(c, err);
+            self.finish_terminal(c, Terminal::AuthFailure, err);
+            return;
+        }
+        if c.saw_stdin_eof && c.fed == Credential::Password && !c.hook_fired && !gate_lost {
+            if !c.credential_sent_in_attempt {
+                c.driver.on_auth_outcome(AuthOutcome::Rejected);
+                c.last_error = Some(LOGIN_EXTRA_INPUT.to_owned());
+                self.report(c, LOGIN_EXTRA_INPUT);
+                self.finish_terminal(c, Terminal::AuthFailure, LOGIN_EXTRA_INPUT);
+                return;
+            }
+            if !c.approval_waited && c.last_credential_wait < c.config.approval_expiry_minimum {
+                c.driver.on_auth_outcome(AuthOutcome::Rejected);
+                c.last_error = Some(LOGIN_REJECTED_OR_EXTRA.to_owned());
+                self.report(c, LOGIN_REJECTED_OR_EXTRA);
+                self.finish_terminal(c, Terminal::AuthFailure, LOGIN_REJECTED_OR_EXTRA);
+                return;
+            }
         }
         if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost {
             // Cookie refused before any tunnel: drop it, password once.

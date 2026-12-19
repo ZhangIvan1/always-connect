@@ -20,9 +20,6 @@ import SwiftUI
 final class ApprovalPrompt {
     static let shared = ApprovalPrompt()
 
-    /// Own connection: how long "logging in" must last before the
-    /// bubble shows, so a quick cookie resume never flashes it.
-    static let ownLoginDelay: TimeInterval = 3
     /// How long the green "已连接" stays before the bubble goes.
     static let successLinger: TimeInterval = 1.6
 
@@ -30,12 +27,13 @@ final class ApprovalPrompt {
     var anchor: () -> NSStatusBarButton? = { nil }
     /// Opens the menu-bar panel (set by AppDelegate).
     var openPanel: () -> Void = {}
+    /// Whether the menu-bar panel is currently visible (set by AppDelegate).
+    var isPanelOpen: () -> Bool = { false }
 
     private var tracker = ApprovalPromptTracker()
     private let model = ApprovalCardModel()
     private var panel: ApprovalCardPanel?
     private var cancellable: AnyCancellable?
-    private var ownLoginItem: DispatchWorkItem?
     private var lingerItem: DispatchWorkItem?
 
     private init() {}
@@ -100,20 +98,8 @@ final class ApprovalPrompt {
     }
 
     private func stateChanged(_ signal: ApprovalPromptTracker.Signal) {
-        ownLoginItem?.cancel()
-        ownLoginItem = nil
         guard ProfileStore.loadAppSettings().isApprovalCardOn else { return }
-        if signal == .newAttempt { apply(.newAttempt) }
-        guard signal == .ownLogin || signal == .newAttempt else { apply(signal); return }
-        let item = DispatchWorkItem { [weak self] in
-            let client = HelperClient.shared
-            let current = ApprovalPromptTracker.ownLoginSignal(client.detail)
-            guard !client.gatewayTrustFailed, client.state == .authenticating, !client.usesCisco,
-                  current == .ownLogin || current == .newAttempt else { return }
-            self?.apply(.ownLogin)
-        }
-        ownLoginItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.ownLoginDelay, execute: item)
+        apply(signal)
     }
 
     private func apply(_ signal: ApprovalPromptTracker.Signal) {
@@ -121,6 +107,10 @@ final class ApprovalPrompt {
         case .none:
             break
         case .show(let card):
+            if isPanelOpen() {
+                tracker.hide()
+                return
+            }
             lingerItem?.cancel()
             model.card = card
             present()

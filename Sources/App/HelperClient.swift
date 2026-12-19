@@ -277,7 +277,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                   let password = self?.storedPassword(server: profile.server, username: username)
             else { return nil }
             return CiscoEngine.Credentials(
-                entry: profile.server, username: username, password: password)
+                entry: profile.server, group: profile.group, username: username, password: password)
         }
         // A Cisco engine still winding down after the switch to the own
         // connection must not speak for the session any more.

@@ -1,14 +1,16 @@
 import Foundation
 
 /// What the approval card shows, decided from the connection state
-/// alone (DESIGN.md §29.1). Foundation only, so the contract runs in
-/// scripts/approval-prompt-test.sh without AppKit or a Helper.
+/// alone (DESIGN.md §29.1, §120). Foundation only, so the contract runs
+/// in scripts/approval-prompt-test.sh without AppKit or a Helper.
 ///
-/// - approval: the engine knows a login is waiting on the phone (the
-///   Cisco engine, right after the password went in).
-/// - ownLogin: the own connection is logging in and the password has not
-///   reached the gateway yet; the card says so and never mentions the
-///   phone (§116). The engine reports the real phone wait (§30.9).
+/// - approval: either engine confirmed a login is waiting on the phone
+///   (password sent and the gateway stayed silent past the quiet window,
+///   §30.9, §120). Only this (or an expired phone approval) opens a card.
+/// - ownLogin: generic authenticating status before phone approval; never
+///   opens a card (a VPN that needs no phone approval or fails before the
+///   tunnel must not raise a confirmation bubble, §120). Keeps an already
+///   visible post-approval/expired card on unrelated status readbacks.
 /// - establishing: the login went through, the tunnel is being set up.
 /// - connected / ended / other: the wait is over one way or another.
 ///
@@ -54,7 +56,22 @@ struct ApprovalPromptTracker {
         switch detail {
         case "approval answered": return .gatewayReply
         case "tunnel negotiation accepted": return .configuring
-        default: return .ownLogin
+        case "openconnect exited",
+             "连接在隧道建立前中断",
+             "无法到达 VPN 网关",
+             "VPN 网关拒绝连接",
+             "连接 VPN 网关超时",
+             "内置连接组件缺失或不可信，请重新安装后台服务":
+            return .other
+        default:
+            if detail.hasPrefix("这台 Mac 找不到路由器")
+                || detail.hasPrefix("网关没有这个登录组")
+                || detail.hasPrefix("VPN 网关需要客户端证书")
+                || detail.hasPrefix("网关要求额外验证输入")
+                || detail.hasPrefix("登录未通过") {
+                return .other
+            }
+            return .ownLogin
         }
     }
 
@@ -83,31 +100,35 @@ struct ApprovalPromptTracker {
             // Later status readbacks cannot turn an answered request back into a phone prompt.
             // Only a new CLI attempt or a real new approval wait can start one.
             return close(success: false)
-        case .approval, .ownLogin:
-            if signal == .ownLogin, card?.stage == .gatewayReply || card?.stage == .configuring
-                || card?.stage == .expired { return .none }
-            let kind: Kind = signal == .approval ? .approval : .ownLogin
-            if let card, card.kind == kind, card.stage == .waiting {
+        case .ownLogin:
+            // Never open the phone-approval bubble before the engine actually
+            // enters awaitingApproval (§120). Keep an active post-approval or
+            // expiry card on unrelated status readbacks; if a waiting card was
+            // up and the state left awaitingApproval without a reply, close it.
+            guard let current = card else { return .none }
+            if current.stage == .gatewayReply || current.stage == .configuring || current.stage == .expired {
+                return .none
+            }
+            return close(success: false)
+        case .approval:
+            if let card, card.kind == .approval, card.stage == .waiting {
                 return .none  // the same state pushed again
             }
-            // Only phone requests count: "logging in" turning into a
-            // real approval wait is still the first request.
-            if kind == .approval { requests += 1 }
-            let wasHidden = card?.kind == .ownLogin && card?.stage == .waiting && hidden
-            let next = Card(kind: kind, request: max(requests, 1), since: now)
+            requests += 1
+            let next = Card(kind: .approval, request: max(requests, 1), since: now)
             card = next
-            // Hidden while logging in = hidden for this login's approval too.
-            hidden = wasHidden
-            return wasHidden ? .none : .show(next)
+            hidden = false
+            return .show(next)
         case .gatewayReply, .configuring:
+            // Only update an existing phone-approval wait; a quick login that
+            // needed no phone approval never opens the bubble (§120).
+            guard let previous = card else { return .none }
             let stage: Stage = signal == .configuring ? .configuring : .gatewayReply
-            guard card?.stage != stage, !(card?.stage == .configuring && stage == .gatewayReply) else { return .none }
-            let previous = card
-            let next = Card(kind: .ownLogin, request: previous?.request ?? max(requests, 1),
-                            since: previous?.since ?? now, stage: stage)
+            guard previous.stage != stage, !(previous.stage == .configuring && stage == .gatewayReply) else { return .none }
+            let next = Card(kind: previous.kind, request: previous.request,
+                            since: previous.since, stage: stage)
             card = next
-            if hidden { return .none }
-            return previous == nil ? .show(next) : .update(next)
+            return hidden ? .none : .update(next)
         case .expired(let seconds):
             // The wait is over without an answer: say so and when the next
             // request goes out, instead of "网关已回应" (user, 2026-11-24).

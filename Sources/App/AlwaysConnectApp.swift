@@ -136,6 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SettingsLink.shared.startAppSide()
         ApprovalPrompt.shared.anchor = { [weak self] in self?.statusItem?.button }
         ApprovalPrompt.shared.openPanel = { [weak self] in self?.togglePanel(nil) }
+        ApprovalPrompt.shared.isPanelOpen = { [weak self] in self?.panelController?.isShown ?? false }
         ApprovalPrompt.shared.start()
         HelperClient.shared.checkLastRelease()
         // Update check (DESIGN.md §三十三): no timer; at most once a day,

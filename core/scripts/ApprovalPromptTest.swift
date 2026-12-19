@@ -71,34 +71,53 @@ struct ApprovalPromptTest {
             check(c7.request == 1, "count reset by disconnect")
         } else { check(false, "show after disconnect") }
 
-        // 5 own connection: logging in, honest wording
+        // 5 own connection without phone approval: never shows the bubble (§120)
         var o = T()
-        guard case .show(let o1) = o.handle(.ownLogin, now: at(0)) else {
-            check(false, "own login shows"); exit(1)
-        }
-        check(o1.title == "正在登录 Cisco" && o1.subtitle(now: at(9)) == "正在连 VPN 网关 · 0:09",
-              "own wording: \(o1.subtitle(now: at(9)))")
-        if case .update(let o2) = o.handle(.establishing, now: at(12)) {
-            check(o2.title == "正在建立连接…", "own establishing: \(o2.title)")
-        } else { check(false, "own establishing updates") }
-        if case .finish = o.handle(.connected, now: at(14)) {} else { check(false, "own finishes") }
+        check(o.handle(.newAttempt, now: at(0)) == .none, "new attempt does not show the bubble")
+        check(o.handle(.ownLogin, now: at(3)) == .none, "authenticating before phone approval shows nothing")
+        check(o.handle(.gatewayReply, now: at(4)) == .none, "quick gateway reply without approval shows nothing")
+        check(o.handle(.configuring, now: at(5)) == .none, "configuring without approval shows nothing")
+        check(o.handle(.establishing, now: at(6)) == .none, "establishing without approval shows nothing")
+        check(o.handle(.connected, now: at(7)) == .none && !o.isVisible, "fast connect never flashes the bubble")
 
-        // 6 own connection: logging in, then the engine sees the approval wait
+        // 5b pre-tunnel failures and retry backoff never pop up the bubble and clear any stale card
+        for detail in [
+            "连接在隧道建立前中断",
+            "无法到达 VPN 网关",
+            "VPN 网关拒绝连接",
+            "连接 VPN 网关超时",
+            "openconnect exited",
+            "这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi",
+            "网关没有这个登录组（Group），请在账号设置里清空或修改 Group",
+            "VPN 网关需要客户端证书，请在设置里选择证书或改用经 Cisco 连接",
+            "网关要求额外验证输入（如动态口令或特定登录组），自建连接暂不支持，可改用经 Cisco 连接",
+            "登录未通过（可能是账号密码错误，或网关要求额外验证）",
+        ] {
+            check(T.ownLoginSignal(detail) == .other, "failure detail closes wait: \(detail)")
+        }
+        var failLoop = T()
+        for attempt in 1...4 {
+            check(failLoop.handle(T.ownLoginSignal("spawning openconnect (attempt \(attempt), credential password)"), now: at(Double(attempt * 10))) == .none,
+                  "retry attempt \(attempt) never shows")
+            check(failLoop.handle(T.ownLoginSignal("连接在隧道建立前中断"), now: at(Double(attempt * 10 + 1))) == .none,
+                  "pre-tunnel failure \(attempt) never shows")
+            check(!failLoop.isVisible, "card stays invisible during backoff \(attempt)")
+        }
+
+        // 6 own connection: authenticating, then the engine confirms a real phone approval wait
         var w = T()
-        _ = w.handle(.ownLogin, now: at(0))
+        check(w.handle(.ownLogin, now: at(0)) == .none, "pre-approval authenticating stays silent")
         if case .show(let w1) = w.handle(.approval, now: at(4)) {
-            check(w1.kind == .approval && w1.request == 1, "login -> approval is still request 1 (got \(w1.request))")
-        } else { check(false, "login -> approval shows the approval card") }
+            check(w1.kind == .approval && w1.request == 1, "first real approval is request 1 (got \(w1.request))")
+        } else { check(false, "real approval shows the approval card") }
         _ = w.handle(.other, now: at(130))
         if case .show(let w2) = w.handle(.approval, now: at(190)) {
             check(w2.request == 2, "re-asked approval is request 2")
         } else { check(false, "re-ask shows") }
-        var h = T()
-        _ = h.handle(.ownLogin, now: at(0))
-        h.hide()
-        check(h.handle(.approval, now: at(4)) == .none, "hidden during login stays hidden for its approval")
+        // Dropping back to authenticating without a reply/exit still hides a stale waiting card.
+        check(w.handle(.ownLogin, now: at(195)) == .hide && !w.isVisible, "leaving awaitingApproval without reply hides card")
 
-        // The own engine reports an HTTP result before the tunnel or its protection is ready.
+        // The own engine reports an HTTP result after a real phone wait before the tunnel is ready.
         var response = T()
         _ = response.handle(.approval, now: at(23))
         if case .update(let reply) = response.handle(.gatewayReply, now: at(51)) {
@@ -114,20 +133,24 @@ struct ApprovalPromptTest {
         check(T.ownLoginSignal("tunnel negotiation accepted") == .configuring, "only complete negotiation selects configuring")
         check(response.handle(.ownLogin, now: at(56)) == .none, "an unrelated status cannot repeat the phone instruction")
         if case .finish = response.handle(.connected, now: at(67)) {} else { check(false, "actual readiness closes response stage") }
-        _ = response.handle(.ownLogin, now: at(80))
+        _ = response.handle(.approval, now: at(80))
         response.hide()
         check(response.handle(.gatewayReply, now: at(84)) == .none && !response.isVisible,
               "a hidden wait remains hidden on gateway reply")
         check(response.handle(.ended, now: at(85)) == .hide, "a rejected login ends without success")
         if case .show = response.handle(.approval, now: at(90)) {} else { check(false, "a fresh attempt can prompt again") }
-        check(T.ownLoginSignal("approval answered") == .gatewayReply && T.ownLoginSignal("openconnect exited") == .ownLogin,
-              "only the credential HTTP response selects the response stage")
+        check(T.ownLoginSignal("approval answered") == .gatewayReply && T.ownLoginSignal("openconnect exited") == .other,
+              "only the credential HTTP response selects the response stage; exit closes it")
 
         _ = response.handle(.gatewayReply, now: at(92))
-        check(response.handle(.newAttempt, now: at(95)) == .hide, "new attempt retires the old reply")
-        if case .show(let retry) = response.handle(.ownLogin, now: at(98)) {
-            check(retry.stage == .waiting && retry.since == at(98), "retry gets its own waiting clock")
-        } else { check(false, "fresh login may prompt again") }
+        check(response.handle(T.ownLoginSignal("连接在隧道建立前中断"), now: at(93)) == .hide && !response.isVisible,
+              "pre-tunnel failure closes a post-reply card instead of stranding it")
+        _ = response.handle(.approval, now: at(94))
+        _ = response.handle(.gatewayReply, now: at(95))
+        check(response.handle(.newAttempt, now: at(96)) == .hide, "new attempt retires the old reply")
+        if case .show(let retry) = response.handle(.approval, now: at(98)) {
+            check(retry.stage == .waiting && retry.since == at(98), "fresh approval gets its own waiting clock")
+        } else { check(false, "fresh approval may prompt again") }
 
         check(T.Card.clock(-3) == "0:00" && T.Card.clock(3600) == "60:00", "clock")
 

@@ -1,8 +1,10 @@
 import Foundation
 
 extension HelperClient {
-    /// Panel / Settings server switch (DESIGN.md §21.13): select it, and
-    /// when a session is up or being set up, move it to the new server.
+    /// Panel / Settings server switch (DESIGN.md §21.13, §120): select it,
+    /// and when a session is up or being set up, finish disconnecting first
+    /// then start a manual connection so an uncached server prepares its
+    /// trusted gateway address while direct.
     func switchServer(to target: String) {
         var profile = ProfileStore.loadProfile()
         guard profile.server != target else { return }
@@ -19,14 +21,23 @@ extension HelperClient {
             return
         }
         guard state != .disconnected || networkHeld else { return }
-        if let cisco {
-            cisco.disconnect { [weak self] in
-                _ = self?.connectWithStoredCredentials()
-            }
-        } else {
-            disconnect()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                _ = self?.connectWithStoredCredentials()
+        let reconnect = { [weak self] in
+            guard let self, !self.endingApp, !self.resettingNetwork,
+                  self.onDemand.permitsConnection(),
+                  ProfileStore.loadProfile().server == target else { return }
+            _ = self.connectWithStoredCredentials(manual: true)
+        }
+        disconnect { [weak self] in
+            guard let self, !self.endingApp, !self.resettingNetwork,
+                  self.onDemand.permitsConnection(),
+                  ProfileStore.loadProfile().server == target else { return }
+            if self.usesCisco || (self.state == .disconnected && !self.networkHeld) {
+                reconnect()
+            } else {
+                self.whenOwnEngineStopped(timeout: 6) { [weak self] in
+                    self?.refreshStatus()
+                    reconnect()
+                }
             }
         }
     }

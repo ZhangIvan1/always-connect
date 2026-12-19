@@ -38,9 +38,17 @@ import os
 final class CiscoEngine {
     /// Settable only so the engine harness (scripts/cisco-engine-test.sh)
     /// can point it at a fake CLI; the App never changes it.
-    static let realCliPath = "/opt/cisco/secureclient/bin/vpn"
-    static var cliPath = realCliPath
+    static let realCliPaths = [
+        "/opt/cisco/secureclient/bin/vpn",
+        "/opt/cisco/anyconnect/bin/vpn",
+    ]
+    static let realCliPath = realCliPaths[0]
+    static var cliPath = detectedCliPath()
     static let guiBundleID = "com.cisco.anyconnect.gui"
+
+    static func detectedCliPath() -> String {
+        realCliPaths.first { FileManager.default.isExecutableFile(atPath: $0) } ?? realCliPath
+    }
 
     static var isAvailable: Bool {
         FileManager.default.isExecutableFile(atPath: cliPath)
@@ -48,6 +56,7 @@ final class CiscoEngine {
 
     struct Credentials {
         var entry: String
+        var group: String = ""
         var username: String
         var password: String
     }
@@ -182,9 +191,10 @@ final class CiscoEngine {
                     }
                 }
             },
-            credentials: { ctx, entry, user, pass in
+            credentials: { ctx, entry, group, user, pass in
                 guard let engine = WeakBox.engine(ctx), let c = engine.credentialsProvider?() else { return false }
                 entry?.pointee = strdup(c.entry)
+                group?.pointee = strdup(c.group)
                 user?.pointee = strdup(c.username)
                 pass?.pointee = strdup(c.password)
                 return true
@@ -224,7 +234,7 @@ final class CiscoEngine {
     private static func quitCiscoGUI() {
         // The harness drives a fake CLI: never touch the real Cisco
         // window app of whoever runs the checks.
-        guard cliPath == realCliPath else { return }
+        guard realCliPaths.contains(cliPath) else { return }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: guiBundleID)
         guard !apps.isEmpty else { return }
         apps.forEach { $0.terminate() }
@@ -272,6 +282,7 @@ struct AcCiscoHooks {
     var terminal: @convention(c) (UnsafeMutableRawPointer?, Int32) -> Void
     var killSwitch: @convention(c) (UnsafeMutableRawPointer?, Int32, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UInt64) -> Void
     var credentials: @convention(c) (UnsafeMutableRawPointer?, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+                                     UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
                                      UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
                                      UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Bool
     var networkAvailable: @convention(c) (UnsafeMutableRawPointer?) -> Bool

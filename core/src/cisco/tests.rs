@@ -33,6 +33,7 @@ fn disconnect_during_login_preparation_never_starts_cli_or_retries() {
             credentials: Box::new(|| {
                 Some(Credentials {
                     entry: "VPN-A".into(),
+                    group: String::new(),
                     username: "u".into(),
                     password: "p".into(),
                 })

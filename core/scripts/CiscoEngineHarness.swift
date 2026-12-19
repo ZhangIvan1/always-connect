@@ -22,13 +22,17 @@ struct Harness {
         // The fake CLI changes no routes: the fallback check finds drops.
         CiscoEngine.monitorInterval = 4
         var password = "good"
+        var group = ""
         let engine = CiscoEngine()
         let start = Date()
         func log(_ s: String) {
             print(String(format: "%5.1f ", Date().timeIntervalSince(start)) + s)
             fflush(stdout)
         }
-        engine.credentialsProvider = { .init(entry: "VPN-A", username: "u", password: password) }
+        engine.credentialsProvider = { .init(entry: "VPN-A", group: group, username: "u", password: password) }
+        func setMode(_ m: String) {
+            try? m.write(toFile: dir + "/mode", atomically: true, encoding: .utf8)
+        }
         engine.onStatus = { state, detail, rejected in
             log("EVENT state=\(state) \(detail) certificateRejected=\(rejected)")
         }
@@ -77,7 +81,7 @@ struct Harness {
             engine.connect()
             until { connected }
             log("STEP feedback-reconnect")
-            password = "certfail-conflicting"
+            setMode("certfail-conflicting")
             setState("Disconnected")
             engine.networkChanged()
             until { reportedRetries > 0 }
@@ -93,10 +97,11 @@ struct Harness {
             log("STEP feedback-still-stale")
             let beforeStaleLogin = loginCount()
             let beforeStaleReport = reportedRetries
-            password = "stale-after-rejection"
+            setMode("stale-after-rejection")
             setState("Disconnected")
             until { loginCount() > beforeStaleLogin && reportedRetries > beforeStaleReport }
             log("STEP feedback-recovery")
+            setMode("")
             password = "good"
             setState("Disconnected")
             until { connected }
@@ -108,7 +113,7 @@ struct Harness {
         }
         if CommandLine.arguments.last == "3" {
             log("STEP certificate-failure")
-            password = "certfail"
+            setMode("certfail")
             var replies: [(Bool) -> Void] = []
             engine.onProtectionRequest = { mode, _, gws, done in
                 log("EVENT killswitch=\(mode) gw=\(gws.joined(separator: ","))")
@@ -145,7 +150,7 @@ struct Harness {
                 log("EVENT state=\(state) \(detail) certificateRejected=\(rejected)")
                 if detail == "Cisco 会话尚未确认" { sawUnconfirmedSession = true }
             }
-            password = "stale-success"
+            setMode("stale-success")
             engine.connect()
             until { sawUnconfirmedSession }
             disconnected = false
@@ -168,9 +173,21 @@ struct Harness {
             password = "bad"
             engine.connect(); wait(5)
             log("STEP transient-then-good")
-            password = "flaky"
+            setMode("flaky")
             engine.connect(); wait(2)
+            setMode("")
             password = "good"; wait(5)
+            engine.disconnect {}; wait(1)
+            log("STEP fast-no-approval")
+            setMode("group-banner")
+            group = "Normal"
+            password = "fast"
+            engine.connect(); wait(2)
+            let chosenGroup = (try? String(contentsOfFile: dir + "/group", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let bannerAns = (try? String(contentsOfFile: dir + "/banner", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            log("group-selected=\(chosenGroup) banner-accepted=\(bannerAns)")
+            setMode("")
+            group = ""
             engine.disconnect {}; wait(1)
             log("STEP approval-expired")
             password = "noapprove"

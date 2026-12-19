@@ -6828,3 +6828,41 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
 
 - 脚本级与 UI harness（`scripts/connections-ui-test.sh`，对应 `WIZ-01`）：覆盖 `WizardLogic` 展示判定、账号自动保存校验、推荐模式与摘要、`ActionDispatcher` 负例与 `local.wizard_completed` 权限边界，以及真实 `WizardView` 三步在 `640 × 540` 窗口下的按钮可见性、无多余「保存」按钮、2 台服务器无需滚动条等布局断言，并离屏渲染各步深色画面目检。已在去掉修复的旧向导代码上对照确认回归用例会失败。
 - 需实测（`I47`、`WIZ-02`）：真机首次安装（含装后台服务、拖放/导入 `.toml`、只输密码点下一步自动保存、按网站分流或经 Cisco 完成并连接，以及 macOS 14 回落经 Cisco）。
+
+## 一百二十、不需要手机确认的 VPN 不再弹确认窗，补齐旧版 AnyConnect、多登录组与切服准备（2026-12-19）
+
+### 120.1 起因与排查
+
+有用户反馈「他的 VPN 连接时其实不需要手机确认，但依然弹出确认窗口、一直自动消不掉，而且 VPN 连不上」，附带面板与向导截图（以下均脱敏，示例名用 `VPN-A`、`VPN-B`、`Normal`）。对照 `origin/main` 代码逐条查清：
+
+- **确认窗误弹且一直消不掉、还压在打开的面板上**：
+  1. 自建连接侧（`ApprovalPromptTracker.ownLoginSignal` / `ApprovalPrompt`）：`ownLoginSignal` 把所有不在白名单里的 `detail`（含 `连接在隧道建立前中断`、`无法到达 VPN 网关`、`这台 Mac 找不到路由器…`、`openconnect exited` 等失败与退出信息）都 `default` 归成 `.ownLogin`。只要处于 `authenticating` 超过 3 秒（哪怕 `openconnect` 早已退出，引擎只是停在 5/10/30 秒退避里），就会弹出带着橙色响铃手机图标（`ApprovalBubble`）的气泡；每轮重试发 `spawning openconnect` 又清空 `hidden`，下一秒失败退避 3 秒后气泡再次弹回，而且不检查菜单栏面板是否开着，直接盖在打开的面板上方。
+  2. Cisco 引擎侧（`core/src/cisco.rs`）：看到 `Username:` 立刻 0 毫秒上报 `AWAITING_APPROVAL`（「已提交密码，等你在手机上确认登录」），不等网关是否很快通过；不需要手机确认的 VPN 也会立刻触发手机确认气泡和通知。
+- **VPN 连不上**：
+  1. **旧版 AnyConnect CLI 未识别**：`CiscoProfiles` 已同时读取 `/opt/cisco/secureclient/vpn/profile` 与 `/opt/cisco/anyconnect/profile`（能导入标着 `Cisco` 徽章的服务器与默认 `Group`），但 `CiscoEngine` 只检查 `/opt/cisco/secureclient/bin/vpn`，漏了 `/opt/cisco/anyconnect/bin/vpn`，导致只装了旧版 AnyConnect 的 Mac 被静默退回 OpenConnect（用户并未开启按网站分流）。
+  2. **Cisco CLI 缺交互式 `Group:` 与横幅 `accept? [y/n]:` 应答**：`cisco.rs` 原来没传 `group`，启动 `vpn -s` 时把 `connect <entry>\n<username>\n<password>\n` 一次写完并立即关闭 stdin；遇到提供多个登录组（先弹 `Group: […] ` 提示）的网关时，用户名被当成组名提交导致登录失败；遇到登录须知横幅 `accept? [y/n]: ` 时读到 EOF 中止连接。
+  3. **OpenConnect 隧道前认证/配置失败被吞成「连接在隧道建立前中断」并无限重试**：实测本机 `openconnect 9.21`，填错登录组输出 `Auth choice "..." not available`、网关要求额外输入（如动态口令/二次密码）输出 `fgets (stdin):`、无中转时网关要求客户端证书输出 TLS fatal alert，均不含 `"Login failed."`，旧引擎全部报「连接在隧道建立前中断」并反复退避重试。
+  4. **连接中切换未缓存服务器触发「暂无可信网关地址」死锁**：`HelperClient.switchServer(to:)` 在断开旧连接后未传 `manual: true`（`allowLookup = false`），自建连接分支也只固定 `asyncAfter(2s)` 未等旧引擎停稳；切到从未连过的 `VPN-B` 时，`requestProtectedLogin` 不允许直连准备而直接封网并停在「网络已拦截。暂无可信网关地址」。
+
+### 120.2 做法
+
+- **只在真正等手机批准时弹气泡**（`ApprovalPromptTracker.swift`、`ApprovalPrompt.swift`、`AlwaysConnectApp.swift`）：
+  - 移除 `ApprovalPrompt` 的 3 秒 `.ownLogin` 定时器；引擎进入 `awaitingApproval`（或已进入后的批准超时）之前，不再主动弹出提醒气泡。
+  - `gatewayReply`（「网关已回应」）、`configuring`（「正在配置 Cisco 网络」）、`establishing` 与 `connected` 仅更新或收尾已有的批准卡片，没有等过批准时不新弹气泡。
+  - `ownLoginSignal` 将所有登录前失败与退出文案映射为 `.other`，立即收起任何旧卡片；`ApprovalPrompt.isPanelOpen` 接入 `PanelController.isShown`，面板打开期间气泡不压到面板上方。
+- **Cisco 引擎安静等待窗口、旧版 CLI 与交互式提示**（`core/src/cisco/cli.rs`、`core/src/cisco.rs`、`core/src/ffi/cisco.rs`、`Sources/App/CiscoEngine.swift`、`Sources/App/HelperClient.swift`）：
+  - `CiscoEngine` 依次查找 `/opt/cisco/secureclient/bin/vpn` 与 `/opt/cisco/anyconnect/bin/vpn`。
+  - 看到 `Username:` 后按 `min(3 秒, approval_timeout_minimum)` 安静等待（复用 `cli.rs` 现有 200 ms `poll` 循环，不新增线程或计时器）；窗口内收到 `Establishing VPN` / `Connected` / 失败即不再报 `AWAITING_APPROVAL`，不需要手机确认的 VPN 全程零确认弹窗。
+  - `vpn -s` 保持 stdin 打开按实际提示逐项应答：`Group:` 提示写配置的 `group`（空则回车用网关默认），`Username:` 写用户名与密码，`accept? [y/n]:` 写 `y` 并关闭 stdin；遇到错误、重弹 `Username:`、开始建隧道或返回 `VPN> ` 立即关闭 stdin，并清零内存中的临时口令缓冲。
+- **OpenConnect 隧道前明确报错停重试**（`core/src/oc_engine.rs`、`core/src/oc_engine/lifecycle.rs`、`core/src/oc_engine/lifecycle/process.rs`）：
+  - 识别 `Auth choice "..." not available`（报错「网关没有这个登录组（Group）…」并停重试）、无中转时的 TLS fatal alert / `certificate required`（报错「VPN 网关需要客户端证书…」）、`fgets (stdin):`（密码未发出前报「网关要求额外验证输入…」，密码发出后立刻重问报「登录未通过…」并停重试防锁号），全部加入 `login_failure_detail` 白名单供面板与诊断展示。
+- **切换服务器等停稳后允许准备新网关**（`Sources/App/HelperClient+Connection.swift`）：
+  - `switchServer(to:)` 先等 `disconnect` 完成（自建连接再等 `whenOwnEngineStopped`），确认期间未切到其他服务器也未手动停止后，以 `connectWithStoredCredentials(manual: true)` 连接目标服务器，让未缓存的服务器在直连状态下完成可信网关准备。
+
+### 120.3 验证级别
+
+- 脚本级断言：`scripts/approval-prompt-test.sh`（不需手机确认的快速登录、反复「连接在隧道建立前中断」退避、以及回应后退出均不弹或立即收起气泡）；`cd core && cargo test`（OpenConnect 错组、缺客户端证书、额外输入停重试与白名单）。
+- 整环模拟（`OWN-08`）：
+  - `scripts/cisco-engine-test.sh`（新增 `fast-no-approval` 场景：模拟多组 `Group:` 提示 + 横幅 `accept? [y/n]:` + 立即通过的网关，断言选中 `Normal`、接受横幅、成功连上且全程无 `awaitingApproval`；原需手机批准的 `good` 与超时场景照常通过）。
+  - `scripts/approval-wait-test.sh`（真实 `openconnect 9.21` + `AlwaysConnectHelper` + `mock-anyconnect.py` 新增 `badgroup` 与 `otp` 场景：断言立即以 `auth-failure` 停下、报出准确原因、无 `awaiting-approval`、无二次重试）。
+- 需实测（I48）：在真实无需手机确认的企业 VPN（含旧版 AnyConnect CLI、多登录组或登录横幅）及连接中切到新服务器时核对全程无确认弹窗且能直接连上。

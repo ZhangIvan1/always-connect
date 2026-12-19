@@ -161,6 +161,9 @@ impl Shared {
         c.tunnel_retrying = false;
         c.script_tun = false;
         c.saw_login_failed = false;
+        c.saw_stdin_eof = false;
+        c.auth_error = None;
+        c.credential_sent_in_attempt = false;
         c.transport_error = None;
         c.tunnel_dns.clear();
         c.cstp_dns = Default::default();
@@ -387,6 +390,15 @@ impl Shared {
                 if matches!(kind, Detail::HostUnreachable | Detail::NetworkUnreachable) {
                     request(Reason::GatewayUnreachable);
                 }
+            }
+            if line.starts_with("Auth choice \"") && line.ends_with("\" not available") {
+                c.auth_error = Some(LOGIN_BAD_GROUP);
+            } else if c.config.relay.is_none()
+                && (line.contains("A TLS fatal alert has been received") || line.contains("certificate required"))
+            {
+                c.transport_error = Some(LOGIN_CLIENT_CERT_REQUIRED);
+            } else if line.contains("fgets (stdin):") {
+                c.saw_stdin_eof = true;
             }
         }
         // The CLI emits this final verification error before aborting the TLS
