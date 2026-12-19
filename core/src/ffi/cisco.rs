@@ -14,8 +14,8 @@ pub struct AcCiscoHooks {
     pub state: extern "C" fn(*mut c_void, c_int, *const c_char),
     pub terminal: extern "C" fn(*mut c_void, c_int),
     pub kill_switch: extern "C" fn(*mut c_void, c_int, *const c_char, *const c_char, u64),
-    /// Fills three malloc'd strings (entry, username, password); false = none.
-    pub credentials: extern "C" fn(*mut c_void, *mut *mut c_char, *mut *mut c_char, *mut *mut c_char) -> bool,
+    /// Fills four malloc'd strings (entry, group, username, password); false = none.
+    pub credentials: extern "C" fn(*mut c_void, *mut *mut c_char, *mut *mut c_char, *mut *mut c_char, *mut *mut c_char) -> bool,
     pub network_available: extern "C" fn(*mut c_void) -> bool,
     pub before_login: extern "C" fn(*mut c_void),
     pub owned: extern "C" fn(*mut c_void, bool),
@@ -42,11 +42,18 @@ pub extern "C" fn ac_cisco_new(cli: *const c_char, approval_minimum_ms: u32, mon
         credentials: {
             let x = c();
             Box::new(move || {
-                let (mut e, mut u, mut p) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-                let ok = credentials(x.0, &mut e, &mut u, &mut p);
-                let (e, u, p) = (take_malloced(e), take_malloced(u), take_malloced(p));
+                let (mut e, mut g, mut u, mut p) = (
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                let ok = credentials(x.0, &mut e, &mut g, &mut u, &mut p);
+                let (e, g, u, p) = (take_malloced(e), take_malloced(g), take_malloced(u), take_malloced(p));
                 match (ok, e, u, p) {
-                    (true, Some(entry), Some(username), Some(password)) => Some(cisco::Credentials { entry, username, password }),
+                    (true, Some(entry), Some(username), Some(password)) => {
+                        Some(cisco::Credentials { entry, group: g.unwrap_or_default(), username, password })
+                    }
                     _ => None,
                 }
             })

@@ -88,6 +88,7 @@ esac
                     if credentials_calls.fetch_add(1, Ordering::SeqCst) == 0 {
                         Some(Credentials {
                             entry: "VPN-A".into(),
+                            group: String::new(),
                             username: "u".into(),
                             password: "p".into(),
                         })

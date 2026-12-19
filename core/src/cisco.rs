@@ -50,7 +50,9 @@ const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
 
 mod cli;
 pub use cli::{default_route_tunnel, last_error, parse_server_address, parse_state, run, RunResult};
-use cli::run_observed;
+use cli::{run_observed, CliEvent, StdinAction};
+
+const APPROVAL_QUIET_MAX: Duration = Duration::from_secs(3);
 
 mod timeline;
 use timeline::{is_certificate_rejection, Operation, Outcome, Phase, Recorder};
@@ -89,6 +91,7 @@ fn approval_expired_at_response(
 
 pub struct Credentials {
     pub entry: String,
+    pub group: String,
     pub username: String,
     pub password: String,
 }
@@ -552,6 +555,30 @@ impl Shared {
         timeout: Duration,
         on_line: &mut dyn FnMut(&str),
     ) -> RunResult {
+        self.cli_interactive(
+            intent,
+            args,
+            input,
+            false,
+            timeout,
+            &mut |event| {
+                if let CliEvent::Line(line, _) = event {
+                    on_line(line);
+                }
+                StdinAction::Continue
+            },
+        )
+    }
+
+    fn cli_interactive(
+        &self,
+        intent: u32,
+        args: &[&str],
+        input: Option<&str>,
+        keep_stdin_open: bool,
+        timeout: Duration,
+        on_event: &mut dyn FnMut(CliEvent<'_>) -> StdinAction,
+    ) -> RunResult {
         let operation = match args {
             ["state"] => Operation::State,
             ["stats"] => Operation::Stats,
@@ -583,10 +610,14 @@ impl Shared {
                 trace.note(Phase::Cancel, Outcome::Term);
             }
         };
-        let mut current_line = |line: &str| {
-            trace.cli_line(line);
-            if !cancelled() {
-                on_line(line);
+        let mut current_event = |event: CliEvent<'_>| {
+            if let CliEvent::Line(line, _) = event {
+                trace.cli_line(line);
+            }
+            if cancelled() {
+                StdinAction::Close
+            } else {
+                on_event(event)
             }
         };
         let termination = std::cell::Cell::new(Outcome::Completed);
@@ -612,9 +643,10 @@ impl Shared {
             &self.config.cli,
             args,
             input,
+            keep_stdin_open,
             timeout,
             &mut on_start,
-            &mut current_line,
+            &mut current_event,
             &cancelled,
             &mut signal,
             &mut |tail| trace.cli_line(tail),
@@ -932,54 +964,117 @@ impl Shared {
             st.login_state(),
             &format!("正在登录 {}", credentials.entry),
         );
-        let mut input = format!(
-            "connect {}\n{}\n{}\n",
-            credentials.entry, credentials.username, credentials.password
-        );
+        let connect_cmd = format!("connect {}\n", credentials.entry);
+        let approval_quiet = APPROVAL_QUIET_MAX.min(self.config.approval_timeout_minimum);
         let mut pushed: Option<Instant> = None;
         let mut failed_at: Option<Instant> = None;
         let mut rejected_this_login = false;
-        let result = self.cli(
+        let mut group_answered = false;
+        let mut banner_answered = false;
+        let mut saw_connect_echo = false;
+        let mut auth_answered = false;
+        let mut approval_posted = false;
+        let mut group_value = credentials.group.clone();
+        let mut user_value = credentials.username.clone();
+        let mut pass_value = credentials.password.clone();
+        let result = self.cli_interactive(
             intent,
             &["-s"],
-            Some(&input),
+            Some(&connect_cmd),
+            true,
             Duration::from_secs(180),
-            &mut |line: &str| {
+            &mut |event: CliEvent<'_>| {
                 if !self.permits_attempt(intent) {
-                    return;
+                    return StdinAction::Close;
+                }
+                let (line, is_prompt) = match event {
+                    CliEvent::Tick => {
+                        if !approval_posted
+                            && !auth_answered
+                            && !rejected_this_login
+                            && pushed.is_some_and(|at| at.elapsed() >= approval_quiet)
+                        {
+                            approval_posted = true;
+                            self.post(AWAITING_APPROVAL, "已提交密码，等你在手机上确认登录", st.certificate_rejected);
+                        }
+                        return StdinAction::Continue;
+                    }
+                    CliEvent::Line(line, is_prompt) => (line, is_prompt),
+                };
+                if line.contains("connect ") || line.contains("contacting host") {
+                    saw_connect_echo = true;
                 }
                 if is_certificate_rejection(line) {
+                    auth_answered = true;
                     if !rejected_this_login {
                         rejected_this_login = true;
                         st.certificate_rejected = true;
                         self.report(st, st.login_state(), CERTIFICATE_FAILURE_DETAIL);
                     }
-                    return;
+                    return StdinAction::Close;
                 }
                 if rejected_this_login {
-                    return;
+                    return StdinAction::Close;
                 }
                 if line.contains("Login failed") || line.contains("Login error") {
+                    auth_answered = true;
                     failed_at.get_or_insert_with(Instant::now);
+                    return StdinAction::Close;
+                }
+                if line.contains(">> error:") {
+                    auth_answered = true;
+                    (self.hooks.log)(&format!("cisco: {}", line.trim()));
+                    return StdinAction::Close;
                 }
                 if line.contains(">> ") && !line.contains("Username") {
                     (self.hooks.log)(&format!("cisco: {}", line.trim()));
                 }
-                if line.contains("Username:") {
-                    // The password goes in right after; the gateway then
-                    // pushes an approval and waits for it silently.
-                    if pushed.is_none() {
-                        pushed = Some(Instant::now());
-                    }
-                    self.post(AWAITING_APPROVAL, "已提交密码，等你在手机上确认登录", st.certificate_rejected);
-                } else if line.contains(">> notice: Establishing VPN") {
-                    self.post(CONNECTING, &line.replace("  >> notice: ", ""), st.certificate_rejected);
+                if is_prompt && pushed.is_none() && !group_answered && line.contains("Group:") {
+                    group_answered = true;
+                    return StdinAction::Write(format!("{}\n", group_value.trim()));
                 }
+                if line.contains("Username:") {
+                    if pushed.is_some() {
+                        // A second Username prompt after submitting credentials:
+                        // close stdin so we never loop or lock the account.
+                        auth_answered = true;
+                        return StdinAction::Close;
+                    }
+                    // The password goes in right after; wait out the quiet
+                    // window before reporting AWAITING_APPROVAL so gateways
+                    // that need no phone confirmation never pop up the card (§118).
+                    pushed = Some(Instant::now());
+                    return StdinAction::Write(format!("{}\n{}\n", user_value, pass_value));
+                }
+                if is_prompt
+                    && pushed.is_some()
+                    && !banner_answered
+                    && line.to_ascii_lowercase().contains("accept? [y/n]")
+                {
+                    banner_answered = true;
+                    auth_answered = true;
+                    return StdinAction::WriteAndClose("y\n".into());
+                }
+                if line.contains(">> notice: Establishing VPN") {
+                    auth_answered = true;
+                    self.post(CONNECTING, &line.replace("  >> notice: ", ""), st.certificate_rejected);
+                    return StdinAction::Close;
+                }
+                if line.contains(">> state: Connected") && saw_connect_echo {
+                    auth_answered = true;
+                    return StdinAction::Close;
+                }
+                if is_prompt && saw_connect_echo && line.trim() == "VPN>" {
+                    return StdinAction::Close;
+                }
+                StdinAction::Continue
             },
         );
-        unsafe {
-            for b in input.as_bytes_mut() {
-                std::ptr::write_volatile(b, 0);
+        for secret in [&mut group_value, &mut user_value, &mut pass_value] {
+            unsafe {
+                for b in secret.as_bytes_mut() {
+                    std::ptr::write_volatile(b, 0);
+                }
             }
         }
         drop(credentials);

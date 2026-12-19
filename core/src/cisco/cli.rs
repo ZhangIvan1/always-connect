@@ -12,6 +12,34 @@ pub struct RunResult {
     pub output: String,
 }
 
+pub(super) enum CliEvent<'a> {
+    Line(&'a str, bool),
+    Tick,
+}
+
+pub(super) enum StdinAction {
+    Continue,
+    Write(String),
+    WriteAndClose(String),
+    Close,
+}
+
+fn write_stdin(stdin: &mut Option<std::process::ChildStdin>, text: &mut String, close: bool) {
+    if let Some(pipe) = stdin.as_mut() {
+        let _ = pipe.write_all(text.as_bytes());
+        let _ = pipe.flush();
+    }
+    unsafe {
+        for b in text.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    text.clear();
+    if close {
+        *stdin = None;
+    }
+}
+
 /// Runs the Cisco CLI to completion (stdout and stderr together),
 /// streaming lines to `on_line` — prompts, which end without a newline
 /// (": " or "] "), too. `on_start` gets the child's pid.
@@ -39,22 +67,30 @@ fn run_interruptible(
         cli,
         args,
         input,
+        false,
         timeout,
         on_start,
-        on_line,
+        &mut |event| {
+            if let CliEvent::Line(line, _) = event {
+                on_line(line);
+            }
+            StdinAction::Continue
+        },
         cancelled,
         &mut |_| {},
         &mut |_| {},
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_observed(
     cli: &str,
     args: &[&str],
     input: Option<&str>,
+    keep_stdin_open: bool,
     timeout: Duration,
     on_start: &mut dyn FnMut(u32),
-    on_line: &mut dyn FnMut(&str),
+    on_event: &mut dyn FnMut(CliEvent<'_>) -> StdinAction,
     cancelled: &dyn Fn() -> bool,
     signal: &mut dyn FnMut(Outcome),
     on_tail: &mut dyn FnMut(&str),
@@ -85,11 +121,16 @@ pub(super) fn run_observed(
         };
     };
     on_start(child.id());
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Some(input) = input {
-            let _ = stdin.write_all(input.as_bytes());
-        }
-        // Dropped: closed, so a second prompt reads EOF.
+    let mut stdin = child.stdin.take();
+    if let Some(pipe) = stdin.as_ref() {
+        #[cfg(target_os = "macos")]
+        unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
+    }
+    if let Some(input) = input {
+        let mut initial = input.to_string();
+        write_stdin(&mut stdin, &mut initial, !keep_stdin_open);
+    } else if !keep_stdin_open {
+        stdin = None;
     }
     let mut file = std::fs::File::from(read_end);
     let deadline = Instant::now() + timeout;
@@ -102,11 +143,20 @@ pub(super) fn run_observed(
     let mut exited = false;
     let mut output_closed = false;
     loop {
+        if !exited && !killed {
+            match on_event(CliEvent::Tick) {
+                StdinAction::Continue => {}
+                StdinAction::Write(mut text) => write_stdin(&mut stdin, &mut text, false),
+                StdinAction::WriteAndClose(mut text) => write_stdin(&mut stdin, &mut text, true),
+                StdinAction::Close => stdin = None,
+            }
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if (left.is_zero() || cancelled()) && !killed {
             if left.is_zero() {
                 signal(Outcome::Timeout);
             }
+            stdin = None;
             let _ = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
             signal(Outcome::Term);
             killed = true;
@@ -125,6 +175,7 @@ pub(super) fn run_observed(
         // started still holds the pipe: check it at least every 200 ms.
         if !exited && matches!(child.try_wait(), Ok(Some(_))) {
             exited = true;
+            stdin = None;
             unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
         }
         if exited && output_closed {
@@ -172,12 +223,24 @@ pub(super) fn run_observed(
         };
         output.extend_from_slice(&buffer[..n]);
         pending.extend_from_slice(&buffer[..n]);
+        let mut apply_action = |action: StdinAction| match action {
+            StdinAction::Continue => {}
+            StdinAction::Write(mut text) => write_stdin(&mut stdin, &mut text, false),
+            StdinAction::WriteAndClose(mut text) => write_stdin(&mut stdin, &mut text, true),
+            StdinAction::Close => stdin = None,
+        };
         while let Some(i) = pending.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = pending.drain(..=i).collect();
-            on_line(&String::from_utf8_lossy(&line[..line.len() - 1]));
+            let text = String::from_utf8_lossy(&line[..line.len() - 1]);
+            apply_action(on_event(CliEvent::Line(&text, false)));
         }
-        if pending.ends_with(b": ") || pending.ends_with(b"] ") {
-            on_line(&String::from_utf8_lossy(&pending));
+        if pending.ends_with(b": ")
+            || pending.ends_with(b"] ")
+            || pending.ends_with(b"[y/n]:")
+            || pending.ends_with(b"VPN> ")
+        {
+            let text = String::from_utf8_lossy(&pending);
+            apply_action(on_event(CliEvent::Line(&text, true)));
             pending.clear();
         }
     }

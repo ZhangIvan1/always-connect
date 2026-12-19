@@ -53,9 +53,13 @@ S=$(section rejected transient-then-good)
 need rejected "$S" "terminal=2"
 need rejected "$S" "账号或密码被拒绝"
 none rejected "$S" "秒后重试"
-S=$(section transient-then-good approval-expired)
+S=$(section transient-then-good fast-no-approval)
 need transient "$S" "秒后重试"
 need transient "$S" "state=connected"
+S=$(section fast-no-approval approval-expired)
+need fast-no-approval "$S" "state=connected"
+need fast-no-approval "$S" "group-selected=Normal banner-accepted=y"
+none fast-no-approval "$S" "state=awaitingApproval"
 S=$(section approval-expired quick-login-failed)
 need approval-expired "$S" "手机上的批准已超时，"
 need approval-expired "$S" "后重新发起批准"
