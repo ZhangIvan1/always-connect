@@ -55,6 +55,9 @@ struct ProxyCheck: Equatable, Codable {
         if route.unsupportedKind != nil {
             return ProxyCheck(level: .fail, text: "不支持的代理类型，请更新 App", at: Date())
         }
+        if route.kind == .vmess, route.wsPathStamp != nil, (wsPath ?? "").isEmpty {
+            return ProxyCheck(level: .fail, text: "读不到已保存的 WebSocket 路径凭据，请重新粘贴完整链接", at: Date())
+        }
         let line = route.serverLine(password: password, obfsPassword: obfsPassword, uuid: uuid, wsPath: wsPath)
         let rules = route.probeRules
         guard let raw = ac_proxy_probe(line, rules) else {
@@ -72,6 +75,12 @@ struct ProxyCheck: Equatable, Codable {
         if route.unsupportedKind != nil {
             DispatchQueue.main.async {
                 completion(ProxyCheck(level: .fail, text: "不支持的代理类型，请更新 App", at: Date()))
+            }
+            return
+        }
+        if route.kind == .vmess, route.wsPathStamp != nil, (wsPath ?? "").isEmpty {
+            DispatchQueue.main.async {
+                completion(ProxyCheck(level: .fail, text: "读不到已保存的 WebSocket 路径凭据，请重新粘贴完整链接", at: Date()))
             }
             return
         }

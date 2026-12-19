@@ -74,6 +74,10 @@ pub struct LocalProxy {
     pub ws_host: Option<String>,
     /// Only present when full_links is true or path contains no `?` token.
     pub ws_path: Option<String>,
+    /// True when this VMess node has a secret (tokenized) WebSocket path stored
+    /// in Keychain (`wsPathStamp != nil`). If `ws_path` is absent when exporting
+    /// full links, export must fail closed to `{ws_path}` rather than `/`.
+    pub ws_path_secret: bool,
     pub vmess_tls: Option<bool>,
     /// The id of the proxy that takes this one's sites when it cannot be reached.
     pub fallback_id: Option<String>,

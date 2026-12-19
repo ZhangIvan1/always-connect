@@ -246,6 +246,7 @@ struct ProxyEditor: View {
     @State private var exceptions: String
     @State private var dns: RouteDNSDraft
     @State private var dnsNotice: String?
+    @State private var commitError: String?
     /// The check made on 完成, for the address and rules it was made with.
     @State private var result: (key: String, check: ProxyCheck)?
     @State private var checkingNow = false
@@ -429,6 +430,15 @@ struct ProxyEditor: View {
             }
             .frame(height: 430)
 
+            if let commitError {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(commitError).fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.caption)
+                .foregroundStyle(.red)
+            }
+
             HStack {
                 Spacer()
                 Button("取消", action: cancel).keyboardShortcut(.cancelAction)
@@ -478,15 +488,19 @@ struct ProxyEditor: View {
                 .font(.caption)
                 .foregroundStyle(warn ? Color.orange : Color.green)
                 if !warn && l.kind == .vmess && l.tls != true {
-                    Text("提示：该链接为明文 WebSocket（无外层 TLS），仅依靠 VMess 内层加密，如服务端支持建议优先用 WSS。")
+                    let scy = (l.security ?? "auto").lowercased()
+                    let noInnerCipher = (scy == "none" || scy == "zero")
+                    Text(noInnerCipher
+                         ? "提示：该链接为明文 WebSocket（无外层 TLS 且 scy=\(scy)），流量全程无加密，建议改用 WSS 或开启内层加密。"
+                         : "提示：该链接为明文 WebSocket（无外层 TLS），仅依靠 VMess 内层加密（\(scy)），如服务端支持建议优先用 WSS。")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(noInnerCipher ? Color.orange : Color.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
         case .problem(let problem):
             if link.trimmingCharacters(in: .whitespaces).isEmpty {
-                Text("支持 socks5://、http://、hysteria2://（hy2://）、trojan://、主机:端口，也可粘贴逗号写法")
+                Text("支持 socks5://、http://、hy2://（hysteria2://）、trojan://、vless://、anytls://、ss://、tuic://、vmess://、主机:端口，也可粘贴逗号写法")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
@@ -591,6 +605,7 @@ struct ProxyEditor: View {
             dnsNotice = RouteDNSDraft.updateMessage
             return
         }
+        commitError = nil
         if matchesSaved { commit(l); return }
         if overriding || savesBeforeChecking { commit(l); return }
         let route = candidate(l)
@@ -609,51 +624,18 @@ struct ProxyEditor: View {
 
     private func commit(_ l: ProxyLink) {
         var saved = candidate(l)
-        ProxyPasswords.pruneUnused(for: saved)
-        if l.kind.usesPassword {
-            if !l.kind.isManaged && l.username == nil {
-                ProxyPasswords.deletePassword(for: saved)
-                saved.passwordStamp = nil
-            } else if let password = l.password {
-                saved.passwordStamp = ProxyPasswords.save(password, for: saved) ? UUID().uuidString : nil
-            } else if !keepsPassword {
-                ProxyPasswords.deletePassword(for: saved)
-                saved.passwordStamp = nil
-            }
-        } else {
-            saved.passwordStamp = nil
+        guard ProxyPasswords.commitSecrets(
+            for: &saved,
+            link: l,
+            keepsPassword: keepsPassword,
+            keepsObfsPassword: keepsObfsPassword,
+            keepsUUID: keepsUUID,
+            keepsWsPath: keepsWsPath
+        ) else {
+            commitError = "保存凭据到钥匙串失败，已保留原有设置。请重试或检查钥匙串权限。"
+            return
         }
-        if l.kind == .hysteria2 {
-            if l.obfs == nil {
-                ProxyPasswords.deleteObfs(for: saved)
-                saved.obfsPasswordStamp = nil
-            } else if let obfsPassword = l.obfsPassword {
-                saved.obfsPasswordStamp = ProxyPasswords.saveObfs(obfsPassword, for: saved) ? UUID().uuidString : nil
-            }
-        } else {
-            saved.obfsPasswordStamp = nil
-        }
-        if l.kind.usesUUID {
-            if let uuid = l.uuid {
-                saved.uuidStamp = ProxyPasswords.saveUUID(uuid, for: saved) ? UUID().uuidString : nil
-            } else if !keepsUUID {
-                ProxyPasswords.deleteUUID(for: saved)
-                saved.uuidStamp = nil
-            }
-        } else {
-            saved.uuidStamp = nil
-        }
-        if l.kind == .vmess {
-            if let path = l.wsPath, path.contains("?") {
-                saved.wsPath = nil
-                saved.wsPathStamp = ProxyPasswords.saveWsPath(path, for: saved) ? UUID().uuidString : nil
-            } else if l.wsPath != nil {
-                ProxyPasswords.deleteWsPath(for: saved)
-                saved.wsPathStamp = nil
-            }
-        } else {
-            saved.wsPathStamp = nil
-        }
+        commitError = nil
         if !matchesSaved || original.dns != saved.dns { saved.healthRevision = UUID() }
         done(saved)
     }

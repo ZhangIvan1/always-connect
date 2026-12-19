@@ -632,3 +632,36 @@ rules = ["f.example"]
     assert_eq!(parsed.proxies[0].name, "valid-vmess");
     assert_eq!(parsed.skipped.len(), 5, "all 5 invalid/unsupported links must be skipped: {:?}", parsed.skipped);
 }
+
+#[test]
+fn vmess_missing_secret_ws_path_fails_closed_on_full_export() {
+    let mut local = Local::default();
+    local.proxies = vec![LocalProxy {
+        id: "vm-sec".into(),
+        name: "VMess 密路径".into(),
+        kind: "vmess".into(),
+        host: "vmess.example.net".into(),
+        port: 2053,
+        uuid: Some("11111111-2222-3333-4444-555555555555".into()),
+        vmess_security: Some("auto".into()),
+        ws_host: Some("ws.example.net".into()),
+        ws_path: None,
+        ws_path_secret: true,
+        vmess_tls: Some(true),
+        sni: Some("ws.example.net".into()),
+        sites: vec!["vmess.example".into()],
+        ..Default::default()
+    }];
+    let full = export(&ExportRequest {
+        local,
+        proxies: vec!["vm-sec".into()],
+        full_links: true,
+        app_version: "0.7.22".into(),
+        date: "2026-12-19".into(),
+        ..Default::default()
+    });
+    assert_eq!(full.to_fill, 1);
+    assert!(!full.contains_secrets);
+    assert!(full.text.contains("path={ws_path}"), "{}", full.text);
+    assert!(!full.text.contains("11111111-2222"), "must not leak uuid when falling back to redacted template");
+}

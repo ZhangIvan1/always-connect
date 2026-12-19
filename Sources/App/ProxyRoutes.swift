@@ -146,7 +146,15 @@ struct ProxyRoute: Codable, Equatable, Identifiable {
         case .tuic:
             return "TUIC · \(address)"
         case .vmess:
-            let proto = vmessTLS == true ? "VMess-WSS" : "VMess-WS（无外层 TLS）"
+            let scy = (vmessSecurity ?? "auto").lowercased()
+            let proto: String
+            if vmessTLS == true {
+                proto = "VMess-WSS"
+            } else if scy == "none" || scy == "zero" {
+                proto = "VMess-WS（明文无加密）"
+            } else {
+                proto = "VMess-WS（无外层 TLS）"
+            }
             return "\(proto) · \(address)"
         case .socks5, .http:
             return ProxyLink.display(self).replacingOccurrences(of: "://", with: " · ")
@@ -388,13 +396,20 @@ enum ProxyPasswords {
         return value
     }
 
+    static func clearCache() {
+        lock.lock(); defer { lock.unlock() }
+        cache.removeAll()
+    }
+
     static func wsPath(for route: ProxyRoute) -> String? {
         guard route.unsupportedKind == nil, route.kind == .vmess else { return nil }
         if let stamp = route.wsPathStamp {
             let key = "\(route.id.uuidString)|wspath|\(stamp)"
             lock.lock(); defer { lock.unlock() }
             if let known = cache[key] { return known }
-            guard let value = readWsPath(route), !value.isEmpty else { return route.wsPath }
+            // A secret WS path (wsPathStamp != nil) must fail closed when
+            // Keychain cannot supply it — never fall back to route.wsPath or "/".
+            guard let value = readWsPath(route), !value.isEmpty else { return nil }
             cache[key] = value
             return value
         }
@@ -434,19 +449,145 @@ enum ProxyPasswords {
     }
 
     static func delete(for route: ProxyRoute) {
-        deletePassword(for: route)
-        deleteObfs(for: route)
-        deleteUUID(for: route)
-        deleteWsPath(for: route)
+        delete(for: [route])
     }
 
-    /// Removes any keychain items that do not belong to `route.kind` so
-    /// switching a node's protocol leaves no stale credentials behind.
-    static func pruneUnused(for route: ProxyRoute) {
-        if !route.kind.usesPassword { deletePassword(for: route) }
-        if route.kind != .hysteria2 { deleteObfs(for: route) }
-        if !route.kind.usesUUID { deleteUUID(for: route) }
-        if route.kind != .vmess { deleteWsPath(for: route) }
+    static func delete(for routes: [ProxyRoute]) {
+        guard !routes.isEmpty else { return }
+        var changes: [String: String?] = [:]
+        for route in routes {
+            for role in ["proxy", "proxy-obfs", "proxy-uuid", "proxy-wspath"] {
+                changes[KeychainStore.name(server: route.keychainServer, username: role)] = .some(nil)
+            }
+        }
+        _ = SecretVault.commit(changes)
+        for route in routes {
+            for role in ["proxy", "proxy-obfs", "proxy-uuid", "proxy-wspath"] {
+                KeychainStore.deleteLegacy(server: route.keychainServer, username: role)
+            }
+        }
+    }
+
+    /// Commits all credential writes and unused-slot pruning for one edited route
+    /// in a single atomic SecretVault write (spec/sing-box-proxy.md §4).
+    /// Returns false without mutating `saved` or the vault if the write fails.
+    static func commitSecrets(for saved: inout ProxyRoute, link l: ProxyLink,
+                              keepsPassword: Bool, keepsObfsPassword: Bool,
+                              keepsUUID: Bool, keepsWsPath: Bool) -> Bool {
+        var next = saved
+        var changes: [String: String?] = [:]
+        var removedRoles: [String] = []
+        let server = next.keychainServer
+
+        func put(_ role: String, _ value: String) {
+            changes[KeychainStore.name(server: server, username: role)] = .some(value)
+        }
+        func remove(_ role: String) {
+            changes[KeychainStore.name(server: server, username: role)] = .some(nil)
+            removedRoles.append(role)
+        }
+
+        if l.kind.usesPassword {
+            if !l.kind.isManaged && l.username == nil {
+                remove("proxy")
+                next.passwordStamp = nil
+            } else if let password = l.password {
+                put("proxy", password)
+                next.passwordStamp = UUID().uuidString
+            } else if !keepsPassword {
+                remove("proxy")
+                next.passwordStamp = nil
+            }
+        } else {
+            remove("proxy")
+            next.passwordStamp = nil
+        }
+
+        if l.kind == .hysteria2 {
+            if l.obfs == nil {
+                remove("proxy-obfs")
+                next.obfsPasswordStamp = nil
+            } else if let obfsPassword = l.obfsPassword {
+                put("proxy-obfs", obfsPassword)
+                next.obfsPasswordStamp = UUID().uuidString
+            } else if !keepsObfsPassword {
+                remove("proxy-obfs")
+                next.obfsPasswordStamp = nil
+            }
+        } else {
+            remove("proxy-obfs")
+            next.obfsPasswordStamp = nil
+        }
+
+        if l.kind.usesUUID {
+            if let uuid = l.uuid {
+                put("proxy-uuid", uuid)
+                next.uuidStamp = UUID().uuidString
+            } else if !keepsUUID {
+                remove("proxy-uuid")
+                next.uuidStamp = nil
+            }
+        } else {
+            remove("proxy-uuid")
+            next.uuidStamp = nil
+        }
+
+        if l.kind == .vmess {
+            if let path = l.wsPath, path.contains("?") {
+                next.wsPath = nil
+                put("proxy-wspath", path)
+                next.wsPathStamp = UUID().uuidString
+            } else if l.wsPath != nil {
+                remove("proxy-wspath")
+                next.wsPathStamp = nil
+            } else if !keepsWsPath {
+                remove("proxy-wspath")
+                next.wsPathStamp = nil
+            }
+        } else {
+            remove("proxy-wspath")
+            next.wsPathStamp = nil
+        }
+
+        guard SecretVault.commit(changes) else { return false }
+        for role in removedRoles {
+            KeychainStore.deleteLegacy(server: server, username: role)
+        }
+        saved = next
+        return true
+    }
+
+    /// Commits all credentials for a batch of newly imported proxy routes in ONE
+    /// atomic SecretVault write. On failure, no secrets or route stamps change.
+    static func commitImportBatch(_ items: inout [(route: ProxyRoute, link: ProxyLink?)]) -> Bool {
+        var nextItems = items
+        var changes: [String: String?] = [:]
+        for i in nextItems.indices {
+            guard let l = nextItems[i].link else { continue }
+            var route = nextItems[i].route
+            let server = route.keychainServer
+            if let obfsPassword = l.obfsPassword, l.kind == .hysteria2, l.obfs != nil {
+                changes[KeychainStore.name(server: server, username: "proxy-obfs")] = .some(obfsPassword)
+                route.obfsPasswordStamp = UUID().uuidString
+            }
+            if let password = l.password, l.kind.usesPassword, (l.kind.isManaged || l.username != nil) {
+                changes[KeychainStore.name(server: server, username: "proxy")] = .some(password)
+                route.passwordStamp = UUID().uuidString
+            }
+            if let uuid = l.uuid, l.kind.usesUUID {
+                changes[KeychainStore.name(server: server, username: "proxy-uuid")] = .some(uuid)
+                route.uuidStamp = UUID().uuidString
+            }
+            if l.kind == .vmess, let path = l.wsPath, path.contains("?") {
+                route.wsPath = nil
+                changes[KeychainStore.name(server: server, username: "proxy-wspath")] = .some(path)
+                route.wsPathStamp = UUID().uuidString
+            }
+            nextItems[i].route = route
+        }
+        guard SecretVault.commit(changes) else { return false }
+        items = nextItems
+        return true
     }
 }
 
@@ -570,14 +711,21 @@ extension ProxyRoute {
             if let sni, !sni.isEmpty { parts.append("sni=\(proxyFieldEncode(sni))") }
             if let cc = congestionControl, !cc.isEmpty { parts.append("cc=\(proxyFieldEncode(cc))") }
             if let alpn, !alpn.isEmpty { parts.append("alpn=\(proxyFieldEncode(alpn.joined(separator: ",")))") }
-            if let mode = udpRelayMode, !mode.isEmpty { parts.append("udp=\(proxyFieldEncode(mode))") }
+            if let mode = udpRelayMode, !mode.isEmpty { parts.append("udpmode=\(proxyFieldEncode(mode))") }
             if let pinSHA256, !pinSHA256.isEmpty { parts.append("pin=\(proxyFieldEncode(pinSHA256))") }
             return parts.joined(separator: " ")
         case .vmess:
             let uid = (uuid ?? "").isEmpty ? "%00" : proxyFieldEncode(uuid!)
             let scy = (vmessSecurity ?? "auto").isEmpty ? "auto" : proxyFieldEncode(vmessSecurity ?? "auto")
-            let path = resolvedWsPath ?? wsPath ?? "/"
-            var parts = ["vmess", safeHost, "\(safePort)", "uuid=\(uid)", "scy=\(scy)", "wspath=\(proxyFieldEncode(path))"]
+            // A secret WS path (wsPathStamp != nil) must fail closed when unreadable;
+            // never substitute "/" which would silently send traffic to the wrong path.
+            let encodedPath: String
+            if wsPathStamp != nil {
+                encodedPath = (resolvedWsPath ?? "").isEmpty ? "%00" : proxyFieldEncode(resolvedWsPath!)
+            } else {
+                encodedPath = proxyFieldEncode(resolvedWsPath ?? wsPath ?? "/")
+            }
+            var parts = ["vmess", safeHost, "\(safePort)", "uuid=\(uid)", "scy=\(scy)", "wspath=\(encodedPath)"]
             if let wsHost, !wsHost.isEmpty { parts.append("wshost=\(proxyFieldEncode(wsHost))") }
             if vmessTLS == true {
                 parts.append("tls=1")

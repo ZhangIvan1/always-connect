@@ -40,10 +40,13 @@ pub fn export(req: &ExportRequest) -> ExportResult {
     let includes_dns = tunnel.is_some() || proxies.iter().any(|p| p.dns.is_some()) || egress.iter().any(|g| g.dns.is_some());
     let to_fill = links.iter().filter(|l| l.contains('{')).count();
     let contains_secrets = req.full_links
-        && proxies.iter().any(|p| p.password.as_deref().is_some_and(|s| !s.is_empty())
-            || p.obfs_password.as_deref().is_some_and(|s| !s.is_empty())
-            || p.uuid.as_deref().is_some_and(|s| !s.is_empty())
-            || p.ws_path.as_deref().is_some_and(|s| s.contains('?')));
+        && proxies.iter().zip(&links).any(|(p, link)| {
+            !link.contains('{')
+                && (p.password.as_deref().is_some_and(|s| !s.is_empty())
+                    || p.obfs_password.as_deref().is_some_and(|s| !s.is_empty())
+                    || p.uuid.as_deref().is_some_and(|s| !s.is_empty())
+                    || p.ws_path.as_deref().is_some_and(|s| s.contains('?')))
+        });
 
     let mut t = String::new();
     t.push_str("# AlwaysConnect 分享配置。导入：设置 → 通用 → 导入…（先列出会加什么，确认后才写入）。\n");
@@ -336,10 +339,12 @@ pub fn proxy_link(p: &LocalProxy, full: bool) -> String {
         let tls = p.vmess_tls.unwrap_or(false);
         let scy = some(&p.vmess_security).unwrap_or_else(|| "auto".into());
         let ws_host = some(&p.ws_host);
-        let ws_path = some(&p.ws_path).unwrap_or_else(|| "/".into());
+        let raw_ws_path = some(&p.ws_path);
+        let missing_secret_path = p.ws_path_secret && raw_ws_path.is_none();
+        let ws_path = raw_ws_path.unwrap_or_else(|| "/".into());
         let sni = some(&p.sni);
         let pin = some(&p.pin_sha256);
-        if full {
+        if full && !missing_secret_path {
             if let Some(uuid) = some(&p.uuid) {
                 return crate::split_proxy::uri::vmess::encode_full_uri(
                     &p.name,
@@ -359,7 +364,7 @@ pub fn proxy_link(p: &LocalProxy, full: bool) -> String {
         if ws_host.is_some() {
             params.push("host={ws_host}".into());
         }
-        if ws_path.contains('?') {
+        if p.ws_path_secret || ws_path.contains('?') {
             params.push("path={ws_path}".into());
         } else if ws_path != "/" {
             params.push(format!("path={}", enc(&ws_path)));

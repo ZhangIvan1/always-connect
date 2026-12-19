@@ -44,6 +44,7 @@ enum ConfigShare {
         var vmess_security: String?
         var ws_host: String?
         var ws_path: String?
+        var ws_path_secret: Bool
         var vmess_tls: Bool?
         var fallback_id: String?
         var via_cisco: Bool?
@@ -90,7 +91,7 @@ enum ConfigShare {
         let settings = ProfileStore.loadAppSettings()
         let profile = ProfileStore.loadProfile()
         let proxies = (settings.proxyRoutes ?? []).filter { $0.unsupportedKind == nil }.map { r -> WireProxy in
-            let resolvedPath = secrets ? ProxyPasswords.wsPath(for: r) : (r.wsPathStamp != nil ? "/?secret" : r.wsPath)
+            let resolvedPath = secrets ? ProxyPasswords.wsPath(for: r) : (r.wsPathStamp != nil ? nil : r.wsPath)
             return WireProxy(
                 id: r.id.uuidString, name: r.name, kind: r.kind.rawValue, host: r.host, port: r.port,
                 username: r.username, password: secrets ? ProxyPasswords.password(for: r) : nil,
@@ -102,6 +103,7 @@ enum ConfigShare {
                 method: r.method, alpn: r.alpn?.joined(separator: ","),
                 congestion_control: r.congestionControl, udp_relay_mode: r.udpRelayMode,
                 vmess_security: r.vmessSecurity, ws_host: r.wsHost, ws_path: resolvedPath,
+                ws_path_secret: r.wsPathStamp != nil,
                 vmess_tls: r.vmessTLS,
                 fallback_id: r.fallbackID?.uuidString, via_cisco: r.viaCisco,
                 sites: r.sites, exceptions: r.exceptions ?? [], dns: r.dns)
@@ -359,8 +361,9 @@ enum ConfigShare {
         let oldSettings = settings
         let oldEgress = settings.egressProtection ?? EgressProtection()
 
-        // Proxies: a pasted link makes a working proxy, as the editor saves one.
-        var newRoutes: [ProxyRoute] = []
+        // Proxies: build all routes and commit every proxy credential in ONE
+        // atomic vault write before mutating settings (spec/sing-box-proxy.md §4).
+        var importItems: [(route: ProxyRoute, link: ProxyLink?)] = []
         var linked = 0
         for np in applied.proxies {
             var route = ProxyRoute(name: np.name, kind: ProxyRoute.Kind(rawValue: np.kind) ?? .socks5,
@@ -368,27 +371,21 @@ enum ConfigShare {
             route.exceptions = np.exceptions.isEmpty ? nil : np.exceptions
             route.dns = np.dns
             route.viaCisco = np.via_cisco == true && route.kind == .trojan ? true : nil
+            var parsedLink: ProxyLink? = nil
             if let parsed = choices.links[np.index].flatMap(parseLink), let l = parsed.link {
                 route.applyProtocolFields(from: l)
                 route.viaCisco = np.via_cisco == true && route.kind == .trojan ? true : nil
-                if let obfsPassword = l.obfsPassword, l.kind == .hysteria2, l.obfs != nil {
-                    route.obfsPasswordStamp = ProxyPasswords.saveObfs(obfsPassword, for: route) ? UUID().uuidString : nil
-                }
-                if let password = l.password, l.kind.usesPassword, (l.kind.isManaged || l.username != nil) {
-                    route.passwordStamp = ProxyPasswords.save(password, for: route) ? UUID().uuidString : nil
-                }
-                if let uuid = l.uuid, l.kind.usesUUID {
-                    route.uuidStamp = ProxyPasswords.saveUUID(uuid, for: route) ? UUID().uuidString : nil
-                }
-                if l.kind == .vmess, let path = l.wsPath, path.contains("?") {
-                    route.wsPath = nil
-                    route.wsPathStamp = ProxyPasswords.saveWsPath(path, for: route) ? UUID().uuidString : nil
-                }
                 route.enabled = true
+                parsedLink = l
                 linked += 1
             }
-            newRoutes.append(route)
+            importItems.append((route: route, link: parsedLink))
         }
+        guard ProxyPasswords.commitImportBatch(&importItems) else {
+            completion(Outcome(line: "没有导入：保存代理凭据到钥匙串失败，原有设置未改动。", undo: nil))
+            return
+        }
+        var newRoutes = importItems.map(\.route)
         // Backups name proxies of the same file, by file index.
         let idByIndex = Dictionary(uniqueKeysWithValues: zip(applied.proxies.map(\.index), newRoutes.map(\.id)))
         for (i, np) in applied.proxies.enumerated() {
@@ -490,7 +487,7 @@ enum ConfigShare {
         let needsRuleReply = client.state != .disconnected || client.proxyOnlyRunning
         ProfileStore.saveAppSettings(undo.settings)
         ProfileStore.saveProfile(undo.profile)
-        for route in undo.newProxies { ProxyPasswords.delete(for: route) }
+        ProxyPasswords.delete(for: undo.newProxies)
 
         // Keep the imported protection in force until the service has taken
         // the restored split rules. Never report a live rollback on a timeout.

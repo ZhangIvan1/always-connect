@@ -419,6 +419,115 @@ struct ListRulesTest {
               && decodedFuture.serverLine(password: nil) == "socks5 invalid 0")
         vlRoute.sites = []
 
+        // Strict URI rejections via Swift ProxyLink.parse + Rust FFI.
+        let dupTlsJson = #"{"v":"2","ps":"dup","add":"proxy.example.net","port":"2053","id":"33333333-4444-5555-6666-777777777777","aid":"0","net":"ws","path":"/ws","tls":"tls","tls":""}"#
+        check("vmess duplicate JSON key tls is rejected",
+              ProxyLink.parse("vmess://" + Data(dupTlsJson.utf8).base64EncodedString()).link == nil)
+        check("vmess edit format with malformed tls and sni is rejected",
+              ProxyLink.parse("vmess://proxy.example.net:2053?tls=malformed&sni=ws.example.net").link == nil)
+        check("unsupported non-empty alpn and fp are rejected",
+              ProxyLink.parse("trojan://pw@proxy.example.net:443?alpn=h2").link == nil
+              && ProxyLink.parse("trojan://pw@proxy.example.net:443?fp=madeUp").link == nil
+              && ProxyLink.parse("vmess://proxy.example.net:2053?tls=1&alpn=h2").link == nil
+              && ProxyLink.parse("vmess://proxy.example.net:2053?tls=1&fp=madeUp").link == nil)
+        let vmPlainNone = ProxyRoute(name: "VM无加密", kind: .vmess, host: "proxy.example.net", port: 2053,
+                                     sites: ["example.org"], vmessSecurity: "none", wsPath: "/ws", vmessTLS: false)
+        let vmPlainZero = ProxyRoute(name: "VM零加密", kind: .vmess, host: "proxy.example.net", port: 2053,
+                                     sites: ["example.org"], vmessSecurity: "zero", wsPath: "/ws", vmessTLS: false)
+        check("vmess plaintext with scy=none/zero reports 无加密 in subtitle",
+              vmPlainNone.rowSubtitle.contains("无加密") && vmPlainZero.rowSubtitle.contains("无加密"))
+
+        // TUIC serverLine uses udpmode= matching Rust TuicSpec::parse_rule_line.
+        let tuRoute = ProxyRoute(name: "TU", kind: .tuic, host: "proxy.example.net", port: 8443, sites: ["example.org"],
+                                 sni: "tuic.example.net", uuidStamp: "tu1", alpn: ["h3"],
+                                 congestionControl: "bbr", udpRelayMode: "native")
+        check("tuic serverLine encodes udpmode=native",
+              tuRoute.serverLine(password: "tuicpw", uuid: "22222222-3333-4444-5555-666666666666").contains("udpmode=native"))
+
+        // VMess wsPathStamp missing secret MUST fail closed (wspath=%00, never wspath=/).
+        let vmSecretRoute = ProxyRoute(name: "VM密路径", kind: .vmess, host: "proxy.example.net", port: 2053,
+                                       sites: ["example.org"], sni: "ws.example.net", uuidStamp: "u-vm",
+                                       vmessSecurity: "auto", wsPath: nil, wsPathStamp: "wp-missing", vmessTLS: true)
+        ProxyPasswords.clearCache()
+        check("vmess missing wsPathStamp secret returns nil from ProxyPasswords.wsPath",
+              ProxyPasswords.wsPath(for: vmSecretRoute) == nil)
+        let missingWsLine = vmSecretRoute.serverLine(password: nil, uuid: "33333333-4444-5555-6666-777777777777",
+                                                     wsPath: ProxyPasswords.wsPath(for: vmSecretRoute))
+        check("vmess missing wsPathStamp secret fails closed in serverLine instead of sending wspath=/",
+              missingWsLine.contains("wspath=%00") && !missingWsLine.contains("wspath=%2F"))
+
+        // Atomic Keychain commit with in-memory vault write-failure tests (spec/sing-box-proxy.md §4):
+        // TUIC, VMess, and cross-protocol edit must leave old credentials & route stamps untouched on failure.
+        var failVaultWrites = false
+        var vaultWriteCalls = 0
+        SecretVault.save = { all, _ in
+            vaultWriteCalls += 1
+            if failVaultWrites { return false }
+            memVault = all
+            return true
+        }
+
+        // 1. TUIC commit write failure (UUID + password).
+        var tuicCommit = ProxyRoute(name: "TU", kind: .tuic, host: "proxy.example.net", port: 8443, sites: ["example.org"])
+        tuicCommit.applyProtocolFields(from: tu!)
+        let vaultBeforeTuic = memVault
+        failVaultWrites = true
+        vaultWriteCalls = 0
+        let tuicFailed = ProxyPasswords.commitSecrets(for: &tuicCommit, link: tu!,
+                                                      keepsPassword: false, keepsObfsPassword: false,
+                                                      keepsUUID: false, keepsWsPath: false)
+        check("TUIC vault write failure aborts atomically with zero partial secrets",
+              !tuicFailed && vaultWriteCalls == 1 && memVault == vaultBeforeTuic
+              && tuicCommit.uuidStamp == nil && tuicCommit.passwordStamp == nil)
+
+        // 2. VMess commit write failure (UUID + tokenized wsPath).
+        var vmessCommit = ProxyRoute(name: "VM", kind: .vmess, host: "proxy.example.net", port: 2053, sites: ["example.org"])
+        vmessCommit.applyProtocolFields(from: vm!)
+        let vaultBeforeVmess = memVault
+        vaultWriteCalls = 0
+        let vmessFailed = ProxyPasswords.commitSecrets(for: &vmessCommit, link: vm!,
+                                                       keepsPassword: false, keepsObfsPassword: false,
+                                                       keepsUUID: false, keepsWsPath: false)
+        check("VMess vault write failure aborts atomically with zero partial secrets",
+              !vmessFailed && vaultWriteCalls == 1 && memVault == vaultBeforeVmess
+              && vmessCommit.uuidStamp == nil && vmessCommit.wsPathStamp == nil)
+
+        // 3. Cross-protocol edit (Hysteria2 with auth + obfs-password -> TUIC):
+        //    write failure MUST NOT prune old Hysteria2 secrets; success prunes old & writes new in ONE write.
+        failVaultWrites = false
+        let crossID = UUID()
+        let crossRoute = ProxyRoute(id: crossID, name: "跨协议", kind: .hysteria2, host: "203.0.113.10", port: 443,
+                                    sites: ["example.org"], passwordStamp: "old-p", hysteriaPorts: "443",
+                                    sni: "edge.example.com", obfs: "salamander", obfsPasswordStamp: "old-o")
+        _ = ProxyPasswords.save("old-hy-auth", for: crossRoute)
+        _ = ProxyPasswords.saveObfs("old-hy-obfs", for: crossRoute)
+        let vaultWithOldHy = memVault
+        var crossDraft = crossRoute
+        crossDraft.applyProtocolFields(from: tu!)
+        failVaultWrites = true
+        vaultWriteCalls = 0
+        let crossFailed = ProxyPasswords.commitSecrets(for: &crossDraft, link: tu!,
+                                                       keepsPassword: false, keepsObfsPassword: false,
+                                                       keepsUUID: false, keepsWsPath: false)
+        check("cross-protocol edit vault write failure preserves old Hysteria2 secrets intact",
+              !crossFailed && vaultWriteCalls == 1 && memVault == vaultWithOldHy
+              && memVault["proxy@proxy-\(crossID.uuidString)"] == "old-hy-auth"
+              && memVault["proxy-obfs@proxy-\(crossID.uuidString)"] == "old-hy-obfs"
+              && crossDraft.uuidStamp == nil)
+
+        failVaultWrites = false
+        vaultWriteCalls = 0
+        let crossOk = ProxyPasswords.commitSecrets(for: &crossDraft, link: tu!,
+                                                   keepsPassword: false, keepsObfsPassword: false,
+                                                   keepsUUID: false, keepsWsPath: false)
+        check("cross-protocol edit succeeds in ONE atomic vault write and prunes old obfs-password",
+              crossOk && vaultWriteCalls == 1
+              && memVault["proxy@proxy-\(crossID.uuidString)"] == "tuicpw"
+              && memVault["proxy-uuid@proxy-\(crossID.uuidString)"] == "22222222-3333-4444-5555-666666666666"
+              && memVault["proxy-obfs@proxy-\(crossID.uuidString)"] == nil
+              && crossDraft.obfsPasswordStamp == nil && crossDraft.uuidStamp != nil && crossDraft.passwordStamp != nil)
+        ProxyPasswords.delete(for: crossDraft)
+
         print("list-rules FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }
