@@ -107,5 +107,120 @@ check "the swap stops the old service, loads the new and starts it" '[ "$LOADED"
 check "the swap leaves an owner-only marker for the old and new service" \
     '[ "$(stat -f %Lp "$WORK/service-update.pending")" = 600 ]'
 
+# Atomic install-components checks: missing proxy-engine must fail BEFORE touching
+# existing files or legacy directories; mid-install failure must restore the old
+# working service and keep legacy directories; only success removes legacy dirs.
+INSTALL_FUNCS=$(sed -n '/^# >>> install-components/,/^# <<< install-components/p' "$ROOT/scripts/dev-helper.sh")
+[ -n "$INSTALL_FUNCS" ] || { echo "FAIL install-components block not found"; exit 1; }
+
+IWORK="$WORK/install-test"
+mkdir -p "$IWORK/app/Contents/Library/LaunchDaemons" \
+         "$IWORK/app/Contents/Resources/openconnect/bin" \
+         "$IWORK/app/Contents/Resources/proxy-engine/bin" \
+         "$IWORK/installed/PrivilegedHelperTools" \
+         "$IWORK/installed/LaunchDaemons" \
+         "$IWORK/installed/ApplicationSupport/AlwaysConnect" \
+         "$IWORK/installed/ApplicationSupport/AlwaysConnect-proxy-engine/bin" \
+         "$IWORK/installed/ApplicationSupport/AlwaysConnect-hysteria-client/bin" \
+         "$IWORK/installed/PrivilegedHelperTools/AlwaysConnect-hysteria/bin" \
+         "$IWORK/installed/ApplicationSupport/AlwaysConnect-hysteria/run1" \
+         "$IWORK/installed/PrivilegedHelperTools/AlwaysConnect-openconnect/bin" \
+         "$IWORK/installed/Logs"
+
+printf 'new-helper' > "$IWORK/app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
+chmod 755 "$IWORK/app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
+printf 'new-oc' > "$IWORK/app/Contents/Resources/openconnect/bin/openconnect"
+printf 'new-gate' > "$IWORK/app/Contents/Resources/openconnect/bin/alwaysconnect-gate"
+printf 'new-proxy' > "$IWORK/app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy"
+chmod 755 "$IWORK/app/Contents/Resources/openconnect/bin/openconnect" \
+          "$IWORK/app/Contents/Resources/openconnect/bin/alwaysconnect-gate" \
+          "$IWORK/app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy"
+
+printf 'old-helper' > "$IWORK/installed/PrivilegedHelperTools/$LABEL"
+printf 'old-oc' > "$IWORK/installed/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect"
+printf 'old-proxy' > "$IWORK/installed/ApplicationSupport/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy"
+printf 'old-hy' > "$IWORK/installed/ApplicationSupport/AlwaysConnect-hysteria-client/bin/hysteria"
+printf 'old-plist' > "$IWORK/installed/LaunchDaemons/$LABEL.plist"
+
+BIN="$IWORK/installed/PrivilegedHelperTools/$LABEL"
+PLIST="$IWORK/installed/LaunchDaemons/$LABEL.plist"
+OCDIR="$IWORK/installed/PrivilegedHelperTools/AlwaysConnect-openconnect"
+ENGDIR="$IWORK/installed/ApplicationSupport/AlwaysConnect-proxy-engine"
+HYDIR="$IWORK/installed/ApplicationSupport/AlwaysConnect-hysteria-client"
+HYOLD="$IWORK/installed/PrivilegedHelperTools/AlwaysConnect-hysteria"
+HYRUN="$IWORK/installed/ApplicationSupport/AlwaysConnect-hysteria"
+LOGDIR="$IWORK/installed/Logs"
+SUPPORT="$IWORK/installed/ApplicationSupport/AlwaysConnect"
+src="$IWORK/app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
+
+install() {
+    local -a args=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -o|-g) shift 2 ;;
+            *) args+=("$1"); shift ;;
+        esac
+    done
+    /usr/bin/install "${args[@]}"
+}
+chown() { :; }
+codesign() { echo "CDHash=0123456789abcdef0123456789abcdef01234567"; }
+eval "$INSTALL_FUNCS"
+
+# 1. Missing alwaysconnect-proxy fails pre-validation without touching installed or legacy files.
+rm -f "$IWORK/app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy"
+check "missing alwaysconnect-proxy fails verify_install_sources" '! verify_install_sources 2>/dev/null'
+check "old install and legacy hysteria dirs untouched when proxy-engine is missing" \
+    '[ "$(cat "$BIN")" = old-helper ] && [ -f "$HYDIR/bin/hysteria" ] && [ -d "$HYOLD" ] && [ -d "$HYRUN" ]'
+
+# Restore proxy-engine, test missing alwaysconnect-gate.
+printf 'new-proxy' > "$IWORK/app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy"
+chmod 755 "$IWORK/app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy"
+rm -f "$IWORK/app/Contents/Resources/openconnect/bin/alwaysconnect-gate"
+check "missing alwaysconnect-gate fails verify_install_sources" '! verify_install_sources 2>/dev/null'
+printf 'new-gate' > "$IWORK/app/Contents/Resources/openconnect/bin/alwaysconnect-gate"
+chmod 755 "$IWORK/app/Contents/Resources/openconnect/bin/alwaysconnect-gate"
+
+# 2. Failure to start new service rolls back all files and keeps legacy dirs intact.
+from_service=0
+BOOT_FAILS=1
+LOADED_PLIST=""
+launchctl() {
+    case "$1" in
+        bootout) return 0 ;;
+        print) [ -n "$LOADED_PLIST" ] ;;
+        bootstrap)
+            if [ "$BOOT_FAILS" -gt 0 ]; then
+                BOOT_FAILS=$((BOOT_FAILS - 1))
+                return 1
+            fi
+            LOADED_PLIST=$(cat "$3")
+            return 0
+            ;;
+        kickstart) return 0 ;;
+    esac
+}
+start_service() {
+    launchctl bootstrap system "$PLIST"
+}
+LOADED_PLIST="old-plist"
+check "verify and stage succeed when all components exist" 'verify_install_sources && stage_install_components'
+check "commit fails when new service fails to start" '! commit_install_components 2>/dev/null'
+check "failed commit restores old helper, openconnect, proxy-engine, plist and reloads old service" \
+    '[ "$(cat "$BIN")" = old-helper ] && [ "$(cat "$OCDIR/bin/openconnect")" = old-oc ] && [ "$(cat "$ENGDIR/bin/alwaysconnect-proxy")" = old-proxy ] && [ "$(cat "$PLIST")" = old-plist ] && [ "$LOADED_PLIST" = old-plist ]'
+check "failed commit preserves legacy hysteria dirs (no premature delete)" \
+    '[ -f "$HYDIR/bin/hysteria" ] && [ -d "$HYOLD" ] && [ -d "$HYRUN" ]'
+
+# 3. Successful install swaps everything in, loads new service, cleans backups and legacy hysteria dirs.
+BOOT_FAILS=0
+check "successful install swaps components and starts new service" \
+    'verify_install_sources && stage_install_components && commit_install_components'
+check "new helper, openconnect, proxy-engine and plist are installed" \
+    '[ "$(cat "$BIN")" = new-helper ] && [ "$(cat "$OCDIR/bin/openconnect")" = new-oc ] && [ "$(cat "$ENGDIR/bin/alwaysconnect-proxy")" = new-proxy ] && grep -q 0123456789abcdef0123456789abcdef01234567 "$PLIST"'
+check "legacy hysteria dirs removed only after install succeeds" \
+    '[ ! -e "$HYDIR" ] && [ ! -e "$HYOLD" ] && [ ! -e "$HYRUN" ]'
+check "README-GPL.txt in bundle-proxy-engine.sh never instructs sudo on user-writable app bundle" \
+    '! grep -q "sudo /bin/bash.*dev-helper.sh" "$ROOT/scripts/bundle-proxy-engine.sh"'
+
 echo "FAILS=$FAILS"
 [ "$FAILS" -eq 0 ]

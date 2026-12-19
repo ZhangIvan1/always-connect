@@ -240,9 +240,14 @@ To rebuild from the corresponding source archive (works completely offline):
        -tags "${GO_BUILD_TAGS}" \\
        -ldflags="-s -w -buildid= -X github.com/sagernet/sing-box/constant.Version=${UPSTREAM_VERSION}" \\
        -o alwaysconnect-proxy ./cmd/alwaysconnect-proxy
-  4. Re-sign the App bundle, background service, and alwaysconnect-proxy with
-     your own signing identity, then install via:
-     sudo /bin/bash "\$APP/Contents/Resources/dev-helper.sh" install
+  4. Replace Contents/Resources/proxy-engine/bin/alwaysconnect-proxy inside the
+     App bundle, re-sign alwaysconnect-proxy, the background service, and the
+     App bundle with your own signing identity (scripts/dev-signing-identity.sh
+     or scripts/build-local.sh), then launch the App and install or update the
+     background service through the App's own administrator authorization
+     prompt (PrivilegedBundle copies and verifies a root-private snapshot
+     before installing; never run sudo directly on scripts inside a
+     user-writable .app bundle).
 EOF
 
 echo "bundled proxy-engine ${UPSTREAM_TAG} (${TARGET_OS}/${GOARCH}) into $OUT ($(du -sh "$OUT" | cut -f1))"

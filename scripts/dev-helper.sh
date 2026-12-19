@@ -145,6 +145,10 @@ swap_service() {
     # daemon left is adopted and, with no App attached, released after
     # the grace period instead of waiting for the next App launch.
     launchctl kickstart "system/$LABEL" 2>/dev/null || true
+    # Clean legacy Hysteria2 directories only after the replacement service is live.
+    [ -n "${HYDIR:-}" ] && rm -rf "$HYDIR" || true
+    [ -n "${HYOLD:-}" ] && rm -rf "$HYOLD" || true
+    [ -n "${HYRUN:-}" ] && rm -rf "$HYRUN" || true
 }
 # <<< service-swap
 
@@ -204,81 +208,95 @@ EOF
 }
 # <<< network-fallback
 
-recover() {
-    # Both recovery entry points stop the writer before replaying cleanup.
-    local reset
-    reset="$(cd "$(dirname "$0")" && pwd)/reset-network.sh"
-    /bin/bash "$reset" --from-app
+# >>> install-components (scripts/service-swap-test.sh runs these with stubs)
+verify_install_sources() {
+    local contents resources
+    [ -f "$src" ] && [ -x "$src" ] || { echo "missing helper binary: $src" >&2; return 1; }
+    contents="$(cd "$(dirname "$src")/../.." && pwd -P)"
+    resources="$contents/Resources"
+    install_oc_src="$resources/openconnect"
+    install_eng_src="$resources/proxy-engine"
+    install_info_plist="$contents/Info.plist"
+    [ -x "$install_oc_src/bin/openconnect" ] || { echo "missing bundled openconnect: $install_oc_src/bin/openconnect" >&2; return 1; }
+    [ -x "$install_oc_src/bin/alwaysconnect-gate" ] || { echo "missing bundled alwaysconnect-gate: $install_oc_src/bin/alwaysconnect-gate" >&2; return 1; }
+    [ -x "$install_eng_src/bin/alwaysconnect-proxy" ] || { echo "missing bundled alwaysconnect-proxy: $install_eng_src/bin/alwaysconnect-proxy" >&2; return 1; }
+    install_helper_cdhash=$(codesign -d --verbose=4 "$src" 2>&1 | sed -n 's/^CDHash=\([0-9a-f]\{40\}\)$/\1/p')
+    [ "${#install_helper_cdhash}" -eq 40 ] || { echo 'cannot read helper CDHash' >&2; return 1; }
 }
 
-case "${1:-}" in
-install)
-    need_root
-    src=${2:-"$ROOT/.local-build/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"}
-    [ -x "$src" ] || { echo "build first: scripts/build-local.sh" >&2; exit 1; }
-    prepare_network_fallback "${3:-}"
-    install_network_fallback
-    # Started by the service itself: install the files now and leave the
-    # swap to a job of its own, which outlives the old service.
-    from_service=0
-    inside_service && from_service=1
-    if [ $from_service = 0 ]; then
-        if launchctl print "system/$LABEL" >/dev/null 2>&1; then mark_service_update; fi
-        stop_service
-        pkill -HUP -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" 2>/dev/null || true
+cleanup_install_stage() {
+    rm -rf "${stage_bin:-}" "${stage_oc:-}" "${stage_eng:-}" "${stage_plist:-}" "${stage_ver:-}"
+}
+
+cleanup_install_backups() {
+    rm -rf "${bak_bin:-}" "${bak_oc:-}" "${bak_eng:-}" "${bak_plist:-}" "${bak_ver:-}"
+}
+
+rollback_install_components() {
+    local target bak
+    for pair in \
+        "$BIN:${bak_bin:-}" \
+        "$OCDIR:${bak_oc:-}" \
+        "$ENGDIR:${bak_eng:-}" \
+        "$PLIST:${bak_plist:-}" \
+        "$SUPPORT/installed-version:${bak_ver:-}"; do
+        target="${pair%%:*}"
+        bak="${pair#*:}"
+        if [ -n "$bak" ] && [ -e "$bak" ]; then
+            rm -rf "$target"
+            mv "$bak" "$target" || true
+        elif [ -n "${swapped_targets:-}" ] && [[ " $swapped_targets " == *" $target "* ]]; then
+            rm -rf "$target"
+        fi
+    done
+    cleanup_install_stage
+    if [ "${from_service:-0}" = 0 ] && [ "${stopped_old_service:-0}" = 1 ] && [ -f "$PLIST" ]; then
+        start_service >/dev/null 2>&1 || true
+        launchctl kickstart "system/$LABEL" 2>/dev/null || true
     fi
-    mkdir -p /Library/PrivilegedHelperTools "$LOGDIR"
-    chmod 700 "$LOGDIR"
-    install -o root -g wheel -m 755 "$src" "$BIN"
-    # The App's own openconnect (DESIGN.md §27.3), next to the daemon in a
-    # root-only place. App-driven installation uses a verified root-owned
-    # snapshot (PrivilegedBundle); manual sudo is a deliberate developer action.
-    oc="$(cd "$(dirname "$src")/../.." && pwd)/Resources/openconnect"
-    if [ -x "$oc/bin/openconnect" ]; then
-        rm -rf "$OCDIR"
-        cp -R "$oc" "$OCDIR"
-        chown -R root:wheel "$OCDIR"
-        chmod -R go-w "$OCDIR"
-        echo "openconnect: $(head -2 "$OCDIR/VERSIONS" | tail -1)"
+}
+
+stage_install_components() {
+    local suffix="$$"
+    mkdir -p "$(dirname "$BIN")" "$(dirname "$PLIST")" "$(dirname "$OCDIR")" "$(dirname "$ENGDIR")" "$LOGDIR" "$SUPPORT"
+    chmod 700 "$LOGDIR" "$SUPPORT"
+
+    stage_bin="$BIN.new.$suffix"
+    stage_oc="$OCDIR.new.$suffix"
+    stage_eng="$ENGDIR.new.$suffix"
+    stage_plist="$PLIST.new.$suffix"
+    stage_ver=""
+    cleanup_install_stage
+
+    install -o root -g wheel -m 755 "$src" "$stage_bin"
+
+    cp -R "$install_oc_src" "$stage_oc"
+    chown -R root:wheel "$stage_oc"
+    chmod -R go-w "$stage_oc"
+
+    cp -R "$install_eng_src" "$stage_eng"
+    chown -R root:wheel "$stage_eng"
+    chmod -R go-w "$stage_eng"
+    chmod 755 "$stage_eng" "$stage_eng/bin" "$stage_eng/bin/alwaysconnect-proxy"
+
+    local version=""
+    if [ -f "$install_info_plist" ]; then
+        version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$install_info_plist" 2>/dev/null || true)
     fi
-    # The App's own pinned minimal sing-box proxy engine (spec/sing-box-proxy.md §6),
-    # root-owned and readable/executable by nobody. Also clean up legacy Hysteria2
-    # client binaries/runtime dirs from older installs (§7).
-    eng="$(cd "$(dirname "$src")/../.." && pwd)/Resources/proxy-engine"
-    if [ -x "$eng/bin/alwaysconnect-proxy" ]; then
-        rm -rf "$ENGDIR"
-        cp -R "$eng" "$ENGDIR"
-        chown -R root:wheel "$ENGDIR"
-        chmod -R go-w "$ENGDIR"
-        chmod 755 "$ENGDIR" "$ENGDIR/bin" "$ENGDIR/bin/alwaysconnect-proxy"
-        echo "proxy-engine: $(head -1 "$ENGDIR/VERSIONS" 2>/dev/null || echo installed)"
+    if [ -n "$version" ]; then
+        stage_ver="$SUPPORT/installed-version.new.$suffix"
+        printf '%s\n' "$version" > "$stage_ver"
+        chown root:wheel "$stage_ver"
+        chmod 600 "$stage_ver"
     fi
-    rm -rf "$HYDIR" "$HYOLD" "$HYRUN"
-    # The engine's redacted openconnect output in helper.log is opt-in
-    # (DESIGN.md §36.3): it still names the server and the user. Run
-    # `sudo ALWAYSCONNECT_DEBUG_CHILD_OUTPUT=1 scripts/dev-helper.sh install`
-    # to record a gateway's output shapes; the App's own install leaves it off.
-    DEBUG_ENV=""
+
+    local debug_env=""
     if [ "${ALWAYSCONNECT_DEBUG_CHILD_OUTPUT:-}" = 1 ]; then
-        DEBUG_ENV='    <key>ALWAYSCONNECT_DEBUG_CHILD_OUTPUT</key>
+        debug_env='    <key>ALWAYSCONNECT_DEBUG_CHILD_OUTPUT</key>
     <string>1</string>
 '
     fi
-    # The installed App version (root-private): the service's own update
-    # refuses anything older (DESIGN.md §69.11).
-    info="$(cd "$(dirname "$src")/../.." && pwd)/Info.plist"
-    version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info" 2>/dev/null || true)
-    mkdir -p "$SUPPORT"
-    chmod 700 "$SUPPORT"
-    if [ -n "$version" ]; then
-        printf '%s\n' "$version" > "$SUPPORT/installed-version"
-        chmod 600 "$SUPPORT/installed-version"
-    fi
-    # The same root-owned plist is readable even when PrivilegedHelperTools
-    # was created by a private install and cannot be traversed by the App.
-    helper_cdhash=$(/usr/bin/codesign -d --verbose=4 "$BIN" 2>&1 | sed -n 's/^CDHash=\([0-9a-f]\{40\}\)$/\1/p')
-    [ "${#helper_cdhash}" -eq 40 ] || { echo 'cannot read installed helper CDHash' >&2; return 1; }
-    cat > "$PLIST" <<EOF
+    cat > "$stage_plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -286,7 +304,7 @@ install)
   <key>Label</key>
   <string>$LABEL</string>
   <key>AlwaysConnectHelperCDHash</key>
-  <string>$helper_cdhash</string>
+  <string>$install_helper_cdhash</string>
   <key>ProgramArguments</key>
   <array>
     <string>$BIN</string>
@@ -303,7 +321,7 @@ install)
          the App reads this world-readable plist to know it may ask. -->
     <key>ALWAYSCONNECT_SERVICE_UPDATE</key>
     <string>1</string>
-$DEBUG_ENV  </dict>
+${debug_env}  </dict>
   <key>StandardErrorPath</key>
   <string>$LOGDIR/helper.log</string>
   <key>KeepAlive</key>
@@ -314,15 +332,107 @@ $DEBUG_ENV  </dict>
 </dict>
 </plist>
 EOF
-    chown root:wheel "$PLIST"
-    chmod 644 "$PLIST"
-    plutil -lint -s "$PLIST"
-    if [ $from_service = 1 ]; then
-        start_swap_job
+    chown root:wheel "$stage_plist"
+    chmod 644 "$stage_plist"
+    plutil -lint -s "$stage_plist"
+}
+
+swap_one_path() {
+    local src_path="$1" dst_path="$2" bak_var="$3"
+    local bak_path="$dst_path.bak.$$"
+    rm -rf "$bak_path"
+    if [ -e "$dst_path" ]; then
+        mv "$dst_path" "$bak_path" || return 1
+        eval "$bak_var=\$bak_path"
+    else
+        eval "$bak_var=''"
+    fi
+    swapped_targets="${swapped_targets:-} $dst_path"
+    mv "$src_path" "$dst_path" || return 1
+}
+
+commit_install_components() {
+    bak_bin="" bak_oc="" bak_eng="" bak_plist="" bak_ver=""
+    swapped_targets=""
+    stopped_old_service=0
+    install_rollback_armed=1
+
+    # Stop the old daemon only after all new components are verified and staged.
+    if [ "${from_service:-0}" = 0 ]; then
+        if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+            mark_service_update
+            stopped_old_service=1
+        fi
+        stop_service
+        pkill -HUP -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" 2>/dev/null || true
+    fi
+
+    swap_one_path "$stage_bin" "$BIN" bak_bin || { rollback_install_components; install_rollback_armed=0; return 1; }
+    swap_one_path "$stage_oc" "$OCDIR" bak_oc || { rollback_install_components; install_rollback_armed=0; return 1; }
+    swap_one_path "$stage_eng" "$ENGDIR" bak_eng || { rollback_install_components; install_rollback_armed=0; return 1; }
+    swap_one_path "$stage_plist" "$PLIST" bak_plist || { rollback_install_components; install_rollback_armed=0; return 1; }
+    if [ -n "${stage_ver:-}" ]; then
+        swap_one_path "$stage_ver" "$SUPPORT/installed-version" bak_ver || { rollback_install_components; install_rollback_armed=0; return 1; }
+    fi
+
+    if [ "${from_service:-0}" = 1 ]; then
+        start_swap_job || { rollback_install_components; install_rollback_armed=0; return 1; }
+    else
+        start_service || { rollback_install_components; install_rollback_armed=0; return 1; }
+        launchctl kickstart "system/$LABEL" 2>/dev/null || true
+    fi
+
+    install_rollback_armed=0
+    cleanup_install_backups
+    cleanup_install_stage
+    # Clean legacy Hysteria2 directories only after the new service is loaded (or
+    # deferred into swap_service when upgrading from inside the old service).
+    if [ "${from_service:-0}" = 0 ]; then
+        [ -n "${HYDIR:-}" ] && rm -rf "$HYDIR" || true
+        [ -n "${HYOLD:-}" ] && rm -rf "$HYOLD" || true
+        [ -n "${HYRUN:-}" ] && rm -rf "$HYRUN" || true
+    fi
+}
+# <<< install-components
+
+recover() {
+    # Both recovery entry points stop the writer before replaying cleanup.
+    local reset
+    reset="$(cd "$(dirname "$0")" && pwd)/reset-network.sh"
+    /bin/bash "$reset" --from-app
+}
+
+case "${1:-}" in
+install)
+    need_root
+    src=${2:-"$ROOT/.local-build/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"}
+    [ -x "$src" ] || { echo "build first: scripts/build-local.sh" >&2; exit 1; }
+    install_rollback_armed=0
+    fallback_stage=""
+    prepare_network_fallback "${3:-}"
+    trap '
+        if [ "${install_rollback_armed:-0}" = 1 ]; then
+            rollback_install_components || true
+        else
+            cleanup_install_stage || true
+        fi
+        [ -n "${fallback_stage:-}" ] && rm -rf "$fallback_stage" || true
+    ' EXIT
+    # Pre-validate all required components (Helper, openconnect, alwaysconnect-gate,
+    # alwaysconnect-proxy, and Helper CDHash) BEFORE touching any installed files.
+    verify_install_sources
+    # Started by the service itself: stage and swap files, leaving daemon restart
+    # to an independent launchd job that outlives the old service.
+    from_service=0
+    inside_service && from_service=1
+    stage_install_components
+    install_network_fallback
+    commit_install_components
+    echo "openconnect: $(head -2 "$OCDIR/VERSIONS" 2>/dev/null | tail -1 || echo installed)"
+    echo "proxy-engine: $(head -1 "$ENGDIR/VERSIONS" 2>/dev/null || echo installed)"
+    if [ "$from_service" = 1 ]; then
         echo "installed; a separate job swaps the service in a moment"
     else
-        start_service
-        launchctl kickstart "system/$LABEL" 2>/dev/null || true
         echo "installed; log: sudo tail -f $LOGDIR/helper.log"
     fi
     ;;
