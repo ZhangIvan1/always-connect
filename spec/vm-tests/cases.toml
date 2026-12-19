@@ -2479,7 +2479,7 @@ notes = "实测带参数的链接把问号编码进路径，服务端报 bad pat
 [[case]]
 id = "SGP-04"
 feature = "split-proxy"
-type = "fault"
+type = "regression"
 priority = "P0"
 method = "mock"
 group = "host-mock"
@@ -2488,13 +2488,35 @@ cuts_network = false
 requires = []
 entry = "mock:scripts/service-swap-test.sh"
 timeout_sec = 300
-title = "新引擎安装受阻时保留旧版，成功后清理旧客户端（脚本替身）"
+title = "直装与后台自更新延迟移交失败时完整回滚旧版，成功后清理旧客户端（脚本替身）"
 run = ["scripts/service-swap-test.sh", "scripts/uninstall-test.sh"]
 expect = [
-  "组件缺失时拒绝切换，启动失败时恢复旧后台服务、旧引擎和启动配置",
-  "仅在切换成功后删除旧客户端目录，卸载覆盖新旧两套路径",
+  "组件缺失时拒绝切换；from_service=0 与独立进程 from_service=1 延迟移交在 bootstrap 或 kickstart 失败时均经 root 私有固定槽位恢复旧后台服务、旧引擎、版本与启动配置并重拉旧服务",
+  "仅在 bootstrap 与 kickstart 均成功后删除回滚目录与旧客户端目录；重复 swap 安全不误删，symlink 或篡改标记被拒绝，卸载覆盖新旧路径与回滚目录",
+]
+refs = ["DESIGN §118.2", "DESIGN §118.6", "L91"]
+notes = "初版 from_service=1 提交独立 swap job 后立刻清理备份，异步 swap_service 失败已无回滚材料，且 kickstart 失败被 || true 忽略。"
+
+[[case]]
+id = "SGP-05"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:python3 scripts/vm-tests/test_proxy_server_staging.py"
+timeout_sec = 300
+title = "虚拟机测试服务端按固定源码构建暂存、复用、禁止入包并完成 HY2 实测回环"
+run = ["python3 scripts/vm-tests/test_proxy_server_staging.py"]
+expect = [
+  "host.py stage_inputs 从固定 sing-box 版本暂存 inputs/sing-box-test-server（0755）、支持缓存复用与损坏重暂存，且 verify_staged_app 拒绝包内携带测试服务端",
+  "同一份暂存产物可直接启动并由 alwaysconnect-proxy 经 Hysteria2 完成真实回环往返，来宾日志解析命中连接记录",
 ]
 refs = ["DESIGN §118.6", "L91"]
+notes = "切换统一引擎后 cases_proxy.rb 依赖 inputs/sing-box-test-server，但 host.py stage_inputs 未生成或投放该文件，且旧日志断言与惰性建连顺序失配。"
 
 [[case]]
 id = "TRJ-03"
