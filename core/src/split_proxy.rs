@@ -283,6 +283,23 @@ impl Table {
         self.managed.clone()
     }
 
+    /// Managed proxies actually referenced by at least one rule group or by an
+    /// active proxy's one-hop fallback (unreferenced declarations never spawn).
+    pub fn active_managed_specs(&self) -> BTreeMap<usize, ManagedSpec> {
+        let mut active = std::collections::HashSet::new();
+        for (idx, _) in &self.groups {
+            active.insert(*idx);
+            if let Some(backup) = self.fallback(*idx) {
+                active.insert(backup);
+            }
+        }
+        self.managed
+            .iter()
+            .filter(|(idx, _)| active.contains(idx))
+            .map(|(&idx, spec)| (idx, spec.clone()))
+            .collect()
+    }
+
     pub(crate) fn index_for_health_key(&self, hex_lower: &str) -> Option<usize> {
         let key = u128::from_str_radix(hex_lower, 16).ok()?;
         self.health_keys.iter().find_map(|(&idx, &v)| (v == key).then_some(idx))
@@ -473,6 +490,9 @@ const LOCAL_PIDS_FOR: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 enum ManagedProxy {
+    /// Configured and ready to start on demand when the first matching flow or
+    /// probe arrives (zero child processes while unused or idle).
+    Standby,
     Ready {
         server: Server,
         tunnel_server: Option<Server>,
@@ -487,8 +507,28 @@ enum ManagedProxy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RouteVia {
     Proxy { server: Server, index: usize, health_key: Option<(u128, u64)> },
+    /// Managed proxy currently parked in zero-child Standby; started on demand
+    /// by worker threads so the TUN packet loop never blocks.
+    ManagedStandby { index: usize, health_key: Option<(u128, u64)> },
     /// Proxy-only mode: a protected site not matched by any proxy (§71 D2).
     Local,
+}
+
+impl RouteVia {
+    pub(crate) fn same_route(&self, other: &Self) -> bool {
+        match (self, other) {
+            (RouteVia::Local, RouteVia::Local) => true,
+            (
+                RouteVia::Proxy { server: s1, index: i1, .. },
+                RouteVia::Proxy { server: s2, index: i2, .. },
+            ) => i1 == i2 && s1 == s2,
+            (
+                RouteVia::Proxy { index: i1, .. } | RouteVia::ManagedStandby { index: i1, .. },
+                RouteVia::Proxy { index: i2, .. } | RouteVia::ManagedStandby { index: i2, .. },
+            ) => i1 == i2,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -657,6 +697,12 @@ impl Routing {
         }
     }
 
+    /// Marks managed proxy `n` as configured and parked in on-demand Standby
+    /// (zero child process until the first matching stream or probe arrives).
+    pub fn set_managed_standby(&self, n: usize) {
+        self.managed.lock().unwrap().insert(n, ManagedProxy::Standby);
+    }
+
     /// Marks managed Hysteria2 proxy `n` unavailable with a plain-Chinese reason (fail closed).
     pub fn set_managed_unavailable(&self, n: usize, reason: String) {
         self.managed.lock().unwrap().insert(n, ManagedProxy::Unavailable(reason));
@@ -698,7 +744,7 @@ impl Routing {
         use crate::egress_control::EgressPath;
         match path {
             EgressPath::Proxy(n) => {
-                let server = self.resolve_server(*n)?;
+                let (server, _, _guard) = self.acquire_stream_endpoint(*n)?;
                 let target = if let Some(std::net::IpAddr::V4(ip)) = peer_ip {
                     Target::Ip(ip)
                 } else if !host.is_empty() {
@@ -726,19 +772,62 @@ impl Routing {
         }
     }
 
-    fn resolve_server(&self, n: usize) -> Result<Server, String> {
+    /// Acquires the ready SOCKS5/HTTP endpoint for proxy `n`, starting the shared
+    /// managed engine on demand if `n` is parked in `Standby`, and returning an
+    /// `ActiveStreamGuard` that prevents idle retirement while this stream lives.
+    pub fn acquire_stream_endpoint(
+        &self,
+        n: usize,
+    ) -> Result<(Server, Option<Server>, Option<managed::ActiveStreamGuard>), String> {
+        let state = self.managed.lock().unwrap().get(&n).cloned();
+        match state {
+            Some(ManagedProxy::Ready { server, tunnel_server, lease: Some(lease), .. })
+                if lease.is_alive() =>
+            {
+                let guard = lease.acquire_stream();
+                Ok((server, tunnel_server, Some(guard)))
+            }
+            Some(ManagedProxy::Ready { server, tunnel_server, lease: None, .. }) => {
+                Ok((server, tunnel_server, None))
+            }
+            Some(ManagedProxy::Standby)
+            | Some(ManagedProxy::Ready { lease: Some(_), .. }) => {
+                let (ent, guard) = managed::shared().ensure_ready_for(n, Duration::from_secs(5))?;
+                Ok((ent.local, ent.tunnel, Some(guard)))
+            }
+            Some(ManagedProxy::Unavailable(reason)) => Err(reason),
+            None => self
+                .table()
+                .server(n)
+                .cloned()
+                .map(|s| (s, None, None))
+                .ok_or_else(|| "规则指向的代理不存在或地址无效".to_owned()),
+        }
+    }
+
+    fn resolve_via_slot(&self, table: &Table, n: usize) -> Result<RouteVia, String> {
+        let health_key = self.health_tag(table, n);
         if let Some(entry) = self.managed.lock().unwrap().get(&n).cloned() {
             return match entry {
-                ManagedProxy::Ready { server, .. } => Ok(server),
+                ManagedProxy::Ready { lease: Some(lease), .. } if !lease.is_alive() => {
+                    Ok(RouteVia::ManagedStandby { index: n, health_key })
+                }
+                ManagedProxy::Ready { server, .. } => {
+                    Ok(RouteVia::Proxy { server, index: n, health_key })
+                }
+                ManagedProxy::Standby => Ok(RouteVia::ManagedStandby { index: n, health_key }),
                 ManagedProxy::Unavailable(reason) => Err(reason),
             };
         }
-        self.table().server(n).cloned()
+        table
+            .server(n)
+            .cloned()
+            .map(|server| RouteVia::Proxy { server, index: n, health_key })
             .ok_or_else(|| "规则指向的代理不存在或地址无效".to_owned())
     }
 
     /// Proxy n takes new connections now: not marked down after a failed
-    /// connection (§4.2), and a managed backend (Hysteria2, Trojan) is ready.
+    /// connection (§4.2), and a managed backend is ready or parked in Standby.
     fn usable(&self, n: usize) -> bool {
         if self.down.lock().unwrap().get(&n).is_some_and(|until| Instant::now() < *until) { return false; }
         !matches!(self.managed.lock().unwrap().get(&n), Some(ManagedProxy::Unavailable(_)))
@@ -746,15 +835,15 @@ impl Routing {
 
     /// The proxy that takes proxy n's sites now: n, or its backup while n
     /// cannot be reached (spec/trojan-proxy.md §4.2). Never direct, never
-    /// the VPN: with neither available the connection is refused.
-    fn resolve_route(&self, table: &Table, n: usize) -> Result<(usize, Server), String> {
-        let Some(m) = table.fallback(n) else { return self.resolve_server(n).map(|server| (n, server)) };
+    /// the VPN: with neither available the connection is refused. Non-blocking.
+    fn resolve_route_via(&self, table: &Table, n: usize) -> Result<RouteVia, String> {
+        let Some(m) = table.fallback(n) else { return self.resolve_via_slot(table, n) };
         if !self.usable(n) && self.usable(m) {
-            if let Ok(server) = self.resolve_server(m) { return Ok((m, server)); }
+            if let Ok(via) = self.resolve_via_slot(table, m) { return Ok(via); }
         }
-        match self.resolve_server(n) {
-            Ok(server) => Ok((n, server)),
-            Err(reason) => self.resolve_server(m).map(|server| (m, server)).map_err(|_| reason),
+        match self.resolve_via_slot(table, n) {
+            Ok(via) => Ok(via),
+            Err(reason) => self.resolve_via_slot(table, m).map_err(|_| reason),
         }
     }
 
@@ -762,28 +851,20 @@ impl Routing {
     /// connection through its backup, and the backup first for the next
     /// minute (§4.2). None without a backup.
     pub(crate) fn fail_over(&self, resolved: &ResolvedTarget) -> Option<ResolvedTarget> {
-        let RouteVia::Proxy { index, .. } = &resolved.via else { return None };
+        let index = match &resolved.via {
+            RouteVia::Proxy { index, .. } | RouteVia::ManagedStandby { index, .. } => *index,
+            RouteVia::Local => return None,
+        };
         let table = self.table();
-        let m = table.fallback(*index)?;
-        self.down.lock().unwrap().insert(*index, Instant::now() + FALLBACK_FOR);
-        let server = self.resolve_server(m).ok()?;
-        Some(ResolvedTarget {
-            via: RouteVia::Proxy { server, index: m, health_key: self.health_tag(&table, m) },
-            ..resolved.clone()
-        })
+        let m = table.fallback(index)?;
+        self.down.lock().unwrap().insert(index, Instant::now() + FALLBACK_FOR);
+        let via = self.resolve_via_slot(&table, m).ok()?;
+        Some(ResolvedTarget { via, ..resolved.clone() })
     }
 
     /// The backup now taking proxy n's sites, if any (panel, checkup).
     pub(crate) fn using_fallback(&self, table: &Table, n: usize) -> Option<usize> {
         table.fallback(n).filter(|_| !self.usable(n))
-    }
-
-    /// Returns the optional Trojan tunnel entrance and generation lease for managed proxy `n`.
-    pub(crate) fn managed_extras(&self, n: usize) -> (Option<Server>, Option<Arc<managed::GenerationLease>>) {
-        match self.managed.lock().unwrap().get(&n) {
-            Some(ManagedProxy::Ready { tunnel_server, lease, .. }) => (tunnel_server.clone(), lease.clone()),
-            _ => (None, None),
-        }
     }
 
     /// Assigns a local fake address for a protected name routed locally in
@@ -819,7 +900,7 @@ impl Routing {
             (Target::Name(_), None) => resolved.resolved_ips.iter().copied().map(std::net::IpAddr::V4).collect(),
         };
         match &resolved.via {
-            RouteVia::Proxy { index, .. } => {
+            RouteVia::Proxy { index, .. } | RouteVia::ManagedStandby { index, .. } => {
                 if let Some(gate) = gate {
                     let peer_ip = resolved.pin.map(std::net::IpAddr::V4).or_else(|| match &resolved.target {
                         Target::Name(_) => None,
@@ -944,7 +1025,12 @@ impl Routing {
         use crate::rule_dns::QueryError;
         let table = self.table();
         if !table.dns.get(&index).is_some_and(|current| Arc::ptr_eq(current, policy)) { return Err(QueryError::ServerFailure); }
-        let (_, server) = self.resolve_route(&table, index).map_err(|_| QueryError::ServerFailure)?;
+        let via = self.resolve_route_via(&table, index).map_err(|_| QueryError::ServerFailure)?;
+        let target_idx = match via {
+            RouteVia::Proxy { index, .. } | RouteVia::ManagedStandby { index, .. } => index,
+            RouteVia::Local => return Err(QueryError::ServerFailure),
+        };
+        let (server, _, _guard) = self.acquire_stream_endpoint(target_idx).map_err(|_| QueryError::ServerFailure)?;
         Self::query_dns_server(server, endpoint, query, deadline, resolve)
     }
 
@@ -953,7 +1039,7 @@ impl Routing {
         let key = parse_health_key(key)?;
         let table = self.table();
         let index = table.health_keys.iter().find_map(|(index, value)| (*value == key).then_some(*index))?;
-        let server = self.resolve_server(index).ok()?;
+        let (server, _, _guard) = self.acquire_stream_endpoint(index).ok()?;
         Arc::ptr_eq(&table, &self.table()).then_some(server)
     }
 
@@ -1077,10 +1163,10 @@ impl Routing {
                 _ => return Err((name, "代理的 DNS 设置刚改过，请重新打开网页".into())),
             };
             if let Some(n) = table.route_target(&name, &addresses, true) {
-                let (n, server) = self.resolve_route(&table, n).map_err(|reason| (name.clone(), reason))?;
+                let via = self.resolve_route_via(&table, n).map_err(|reason| (name.clone(), reason))?;
                 return Ok(ResolvedTarget {
                     target: Target::Name(name),
-                    via: RouteVia::Proxy { server, index: n, health_key: self.health_tag(&table, n) },
+                    via,
                     resolved_ips: addresses,
                     pin,
                 });
@@ -1099,10 +1185,10 @@ impl Routing {
             return Err((name, "代理规则已改，这条连接不再走代理，请重新打开网页".to_owned()));
         }
         let n = table.route_ip(ip).ok_or_else(|| (ip.to_string(), "这个地址已不在代理规则里".to_owned()))?;
-        let (n, server) = self.resolve_route(&table, n).map_err(|reason| (ip.to_string(), reason))?;
+        let via = self.resolve_route_via(&table, n).map_err(|reason| (ip.to_string(), reason))?;
         Ok(ResolvedTarget {
             target: Target::Ip(ip),
-            via: RouteVia::Proxy { server, index: n, health_key: self.health_tag(&table, n) },
+            via,
             resolved_ips: vec![ip],
             pin: None,
         })

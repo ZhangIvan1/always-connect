@@ -15,32 +15,33 @@ use super::process::{
 use super::{resolve_host_ipv4, shared, HostResolver};
 
 /// Probes a saved managed proxy by its health key, reusing the already-running
-/// shared engine entrance (no second child process is started).
+/// shared engine entrance (or starting it on demand if parked in Standby; no
+/// second child process is ever started).
 pub fn probe_saved(key: &str, site: Option<&str>, dns: Option<&DnsConfig>) -> Probe {
     let key = key.trim();
-    if let Some((local, tunnel, prefer_tunnel)) = shared().running_entrances_for(key) {
-        let primary = if prefer_tunnel {
-            tunnel.as_ref().unwrap_or(&local)
-        } else {
-            &local
-        };
-        let mut result = probe_through_entrance(primary, site, dns);
-        if result.level != Level::Ok {
-            if let Some(alt) = tunnel.as_ref().filter(|_| !prefer_tunnel) {
-                if is_transport_failure(&result.text) {
-                    let retry = probe_through_entrance(alt, site, dns);
-                    if retry.level == Level::Ok {
-                        result = retry;
+    match shared().acquire_entrances_for_probe(key, Duration::from_secs(5)) {
+        Ok((local, tunnel, prefer_tunnel, _guard)) => {
+            let primary = if prefer_tunnel {
+                tunnel.as_ref().unwrap_or(&local)
+            } else {
+                &local
+            };
+            let mut result = probe_through_entrance(primary, site, dns);
+            if result.level != Level::Ok {
+                if let Some(alt) = tunnel.as_ref().filter(|_| !prefer_tunnel) {
+                    if is_transport_failure(&result.text) {
+                        let retry = probe_through_entrance(alt, site, dns);
+                        if retry.level == Level::Ok {
+                            result = retry;
+                        }
                     }
                 }
             }
+            result
         }
-        return result;
+        Err(Some(reason)) => Probe { level: Level::Fail, text: reason, millis: None },
+        Err(None) => Probe { level: Level::Pending, text: "等待连接…".into(), millis: None },
     }
-    if let Some(reason) = shared().unavailable_reason_for(key) {
-        return Probe { level: Level::Fail, text: reason, millis: None };
-    }
-    Probe { level: Level::Pending, text: "等待连接…".into(), millis: None }
 }
 
 /// Probes a candidate (unsaved) managed proxy inside a short-lived isolated

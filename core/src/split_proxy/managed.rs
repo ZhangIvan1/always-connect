@@ -16,7 +16,7 @@ mod tests;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::network_guard;
@@ -25,8 +25,8 @@ use crate::split_proxy::{Kind, Routing, Server};
 pub use config::{build_engine_config, BuiltEntrance, ManagedKind, ManagedSpec};
 pub use probe::{probe_saved, probe_spec};
 pub use process::{
-    clean_legacy_runtime_dir, configure_binary, GenerationLease, Verifier, BUNDLED_BIN,
-    LEGACY_HYSTERIA_RUNTIME_DIR,
+    clean_legacy_runtime_dir, configure_binary, ActiveStreamGuard, GenerationLease, Verifier,
+    BUNDLED_BIN, LEGACY_HYSTERIA_RUNTIME_DIR,
 };
 
 const BACKOFF_SECS: &[u64] = &[1, 2, 5, 10, 20, 30];
@@ -34,6 +34,10 @@ const HANDOVER_GRACE: Duration = Duration::from_secs(15);
 /// After a Trojan connection succeeds via the own-connection tunnel, prefer
 /// the tunnel road for this long (§117 / spec §5).
 const TUNNEL_PREFER_FOR: Duration = Duration::from_secs(60);
+/// Retire the shared engine process back to zero-child Standby after this long
+/// with zero active TCP streams, UDP flows, or probes (just past Trojan's 30s
+/// spare TLS lifetime so active browsing keeps warm pre-connections).
+const DEFAULT_IDLE_RELEASE_AFTER: Duration = Duration::from_secs(35);
 
 pub type HostResolver = Arc<dyn Fn(&str) -> Vec<Ipv4Addr> + Send + Sync>;
 
@@ -65,13 +69,14 @@ struct LiveGeneration {
     stop_monitor: Arc<AtomicBool>,
 }
 
-#[derive(Default)]
 struct ManagerInner {
     routing: Option<Arc<Routing>>,
     resolver: Option<HostResolver>,
     specs: BTreeMap<usize, ManagedSpec>,
     /// Monotonic revision incremented on every desired change or stop.
     desired_rev: u64,
+    /// Revision currently being reconciled (single-flight guard for on-demand start).
+    reconciling_rev: Option<u64>,
     handover_token: u64,
     last_path: Option<(String, String)>,
     path_ready: bool,
@@ -86,13 +91,42 @@ struct ManagerInner {
     /// Whether the active session allows Trojan via-own-tunnel retry.
     allow_vpn_tunnel: bool,
     backoff_step: usize,
+    idle_watcher_active: bool,
+    idle_release_after: Duration,
     /// Optional override for tests (replaces live VPN utun lookup).
     #[cfg(test)]
     test_tunnel_if: Option<String>,
 }
 
+impl Default for ManagerInner {
+    fn default() -> Self {
+        Self {
+            routing: None,
+            resolver: None,
+            specs: BTreeMap::new(),
+            desired_rev: 0,
+            reconciling_rev: None,
+            handover_token: 0,
+            last_path: None,
+            path_ready: false,
+            current: None,
+            draining: Vec::new(),
+            unavailable: HashMap::new(),
+            tunnel_until: HashMap::new(),
+            allow_vpn_tunnel: false,
+            backoff_step: 0,
+            idle_watcher_active: false,
+            idle_release_after: DEFAULT_IDLE_RELEASE_AFTER,
+            #[cfg(test)]
+            test_tunnel_if: None,
+        }
+    }
+}
+
 pub struct ManagedManager {
     inner: Arc<Mutex<ManagerInner>>,
+    ready_cv: Arc<Condvar>,
+    idle_cv: Arc<Condvar>,
     next_gen: AtomicU64,
 }
 
@@ -101,6 +135,8 @@ static MANAGER: OnceLock<ManagedManager> = OnceLock::new();
 pub fn shared() -> &'static ManagedManager {
     MANAGER.get_or_init(|| ManagedManager {
         inner: Arc::new(Mutex::new(ManagerInner::default())),
+        ready_cv: Arc::new(Condvar::new()),
+        idle_cv: Arc::new(Condvar::new()),
         next_gen: AtomicU64::new(1),
     })
 }
@@ -184,15 +220,20 @@ impl ManagedManager {
         if specs.is_empty() {
             state.specs.clear();
             state.desired_rev = state.desired_rev.wrapping_add(1);
+            state.reconciling_rev = None;
             state.unavailable.clear();
             state.tunnel_until.clear();
             state.backoff_step = 0;
-            if let Some(old) = state.current.take() {
+            let old_lease = state.current.take().and_then(|old| {
                 old.stop_monitor.store(true, Ordering::Release);
-                if let Some(lease) = old.lease {
-                    // Stop immediately when all managed proxies are disabled.
-                    lease.terminate_now();
-                }
+                old.lease
+            });
+            drop(state);
+            self.ready_cv.notify_all();
+            self.idle_cv.notify_all();
+            if let Some(lease) = old_lease {
+                // Stop immediately when all managed proxies are disabled.
+                lease.terminate_now();
             }
             return;
         }
@@ -200,6 +241,7 @@ impl ManagedManager {
         if !state.path_ready {
             state.specs = specs.clone();
             state.desired_rev = state.desired_rev.wrapping_add(1);
+            state.reconciling_rev = None;
             state.tunnel_until.clear();
             for &idx in specs.keys() {
                 let msg = "本地网络暂不可用，等待恢复…".to_owned();
@@ -212,6 +254,7 @@ impl ManagedManager {
             let token = state.handover_token;
             if state.current.is_some() {
                 let inner = self.inner.clone();
+                let idle_cv = self.idle_cv.clone();
                 std::thread::Builder::new()
                     .name("ac-proxy-handover".into())
                     .spawn(move || {
@@ -222,18 +265,26 @@ impl ManagedManager {
                             }
                             std::thread::sleep(Duration::from_millis(100));
                         }
-                        let mut st = inner.lock().unwrap();
-                        if st.handover_token == token && !st.path_ready {
-                            if let Some(old) = st.current.take() {
-                                old.stop_monitor.store(true, Ordering::Release);
-                                if let Some(lease) = old.lease {
-                                    lease.terminate_now();
-                                }
+                        let old_lease = {
+                            let mut st = inner.lock().unwrap();
+                            if st.handover_token == token && !st.path_ready {
+                                st.current.take().and_then(|old| {
+                                    old.stop_monitor.store(true, Ordering::Release);
+                                    old.lease
+                                })
+                            } else {
+                                None
                             }
+                        };
+                        if let Some(lease) = old_lease {
+                            idle_cv.notify_all();
+                            lease.terminate_now();
                         }
                     })
                     .ok();
             }
+            drop(state);
+            self.ready_cv.notify_all();
             return;
         }
 
@@ -247,6 +298,12 @@ impl ManagedManager {
         // running process without restarting. Any removed/changed node is
         // revoked immediately so a failed restart can never serve old credentials.
         let tunnel_if = allow_vpn_tunnel.then(|| active_vpn_tunnel_if(&state)).flatten();
+        let has_live_process = state
+            .current
+            .as_ref()
+            .and_then(|c| c.lease.as_ref())
+            .is_some_and(|l| l.is_alive());
+
         if let Some(cur) = &mut state.current {
             if !path_changed && cur.lease.as_ref().is_some_and(|l| l.is_alive()) {
                 let mut pool: Vec<(NodeFingerprint, NodeEntrance)> = cur
@@ -282,10 +339,12 @@ impl ManagedManager {
                     for (idx, ent) in entries {
                         routing.set_managed_ready_entrance(idx, ent);
                     }
+                    drop(state);
+                    self.ready_cv.notify_all();
                     return;
                 }
-                // Partial change: keep only unchanged indices live while reconciling;
-                // revoke changed/added indices immediately.
+                // Partial change while running: keep only unchanged indices live while
+                // reconciling; revoke changed/added indices immediately.
                 cur.fingerprints = remapped_fp;
                 cur.entrances = remapped_ent;
                 for &idx in specs.keys() {
@@ -301,36 +360,128 @@ impl ManagedManager {
             }
         }
 
+        // Lazy on-demand startup (DESIGN §121.7): when no engine process is
+        // currently running, park configured nodes in zero-child Standby until
+        // the first matching connection, exit probe, or connectivity test arrives.
+        if !has_live_process {
+            state.current = None;
+            state.specs = specs.clone();
+            state.desired_rev = state.desired_rev.wrapping_add(1);
+            state.reconciling_rev = None;
+            state.unavailable.clear();
+            state.backoff_step = 0;
+            for &idx in specs.keys() {
+                routing.set_managed_standby(idx);
+            }
+            drop(state);
+            self.ready_cv.notify_all();
+            self.idle_cv.notify_all();
+            return;
+        }
+
         state.specs = specs.clone();
         state.desired_rev = state.desired_rev.wrapping_add(1);
         let rev = state.desired_rev;
+        state.reconciling_rev = Some(rev);
         drop(state);
+        self.ready_cv.notify_all();
 
         self.spawn_reconcile(rev, specs, routing, resolver, tunnel_if);
     }
 
-    pub fn physical_network_lost(&self, routing: &Arc<Routing>) {
+    /// Ensures the shared engine is running and returns the entrance for `index`
+    /// along with an atomically acquired `ActiveStreamGuard` (preventing any
+    /// idle shutdown while this stream or probe is in progress).
+    /// Concurrent callers during a cold start or post-idle resume coalesce on
+    /// one single-flight `reconcile_worker` via `ready_cv` (0 polling).
+    pub fn ensure_ready_for(
+        &self,
+        index: usize,
+        timeout: Duration,
+    ) -> Result<(NodeEntrance, ActiveStreamGuard), String> {
+        let deadline = Instant::now() + timeout;
         let mut state = self.inner.lock().unwrap();
-        state.path_ready = false;
-        state.last_path = None;
-        state.desired_rev = state.desired_rev.wrapping_add(1);
-        state.tunnel_until.clear();
-        let keys: Vec<usize> = state.specs.keys().copied().collect();
-        for idx in keys {
-            let msg = "本地网络暂不可用，等待恢复…".to_owned();
-            state.unavailable.insert(idx, msg.clone());
-            routing.set_managed_unavailable(idx, msg);
-        }
-        if let Some(old) = state.current.take() {
-            old.stop_monitor.store(true, Ordering::Release);
-            if let Some(lease) = old.lease {
-                lease.terminate_now();
+        loop {
+            if !state.path_ready {
+                return Err("本地网络暂不可用，等待恢复…".to_owned());
             }
-        }
-        for weak in state.draining.drain(..) {
-            if let Some(lease) = weak.upgrade() {
-                lease.terminate_now();
+            if !state.specs.contains_key(&index) {
+                return Err("规则指向的代理不存在或已停用".to_owned());
             }
+            if let Some(cur) = &state.current {
+                if cur.lease.as_ref().is_some_and(|l| l.is_alive()) {
+                    if let Some(ent) = cur.entrances.get(&index) {
+                        let guard = ent.lease.acquire_stream();
+                        return Ok((ent.clone(), guard));
+                    }
+                }
+            }
+            let rev = state.desired_rev;
+            let reconciling = state.reconciling_rev == Some(rev);
+            if !reconciling {
+                if let Some(reason) = state.unavailable.get(&index) {
+                    return Err(reason.clone());
+                }
+                // Trigger single-flight on-demand engine startup.
+                let Some(routing) = state.routing.clone() else {
+                    return Err("代理转发尚未就绪".to_owned());
+                };
+                let specs = state.specs.clone();
+                let resolver = state.resolver.clone();
+                let tunnel_if = state
+                    .allow_vpn_tunnel
+                    .then(|| active_vpn_tunnel_if(&state))
+                    .flatten();
+                state.reconciling_rev = Some(rev);
+                drop(state);
+                self.spawn_reconcile(rev, specs, routing, resolver, tunnel_if);
+                state = self.inner.lock().unwrap();
+                continue;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                if let Some(reason) = state.unavailable.get(&index) {
+                    return Err(reason.clone());
+                }
+                return Err("代理组件启动超时".to_owned());
+            }
+            let (guard, _) = self.ready_cv.wait_timeout(state, left).unwrap();
+            state = guard;
+        }
+    }
+
+    pub fn physical_network_lost(&self, routing: &Arc<Routing>) {
+        let (old_lease, draining) = {
+            let mut state = self.inner.lock().unwrap();
+            state.path_ready = false;
+            state.last_path = None;
+            state.desired_rev = state.desired_rev.wrapping_add(1);
+            state.reconciling_rev = None;
+            state.tunnel_until.clear();
+            let keys: Vec<usize> = state.specs.keys().copied().collect();
+            for idx in keys {
+                let msg = "本地网络暂不可用，等待恢复…".to_owned();
+                state.unavailable.insert(idx, msg.clone());
+                routing.set_managed_unavailable(idx, msg);
+            }
+            let old_lease = state.current.take().and_then(|old| {
+                old.stop_monitor.store(true, Ordering::Release);
+                old.lease
+            });
+            let draining: Vec<Arc<GenerationLease>> = state
+                .draining
+                .drain(..)
+                .filter_map(|w| w.upgrade())
+                .collect();
+            (old_lease, draining)
+        };
+        self.ready_cv.notify_all();
+        self.idle_cv.notify_all();
+        if let Some(lease) = old_lease {
+            lease.terminate_now();
+        }
+        for lease in draining {
+            lease.terminate_now();
         }
     }
 
@@ -340,54 +491,69 @@ impl ManagedManager {
     }
 
     pub fn begin_handover(&self) {
-        let (token, inner) = {
+        let (token, inner, idle_cv) = {
             let mut state = self.inner.lock().unwrap();
             if state.current.is_none() {
                 return;
             }
             state.handover_token = state.handover_token.wrapping_add(1);
-            (state.handover_token, self.inner.clone())
+            (state.handover_token, self.inner.clone(), self.idle_cv.clone())
         };
         std::thread::Builder::new()
             .name("ac-proxy-handover".into())
             .spawn(move || {
                 std::thread::sleep(HANDOVER_GRACE);
-                let mut state = inner.lock().unwrap();
-                if state.handover_token != token {
-                    return;
-                }
-                state.desired_rev = state.desired_rev.wrapping_add(1);
-                state.specs.clear();
-                state.unavailable.clear();
-                state.tunnel_until.clear();
-                if let Some(old) = state.current.take() {
-                    old.stop_monitor.store(true, Ordering::Release);
-                    if let Some(lease) = old.lease {
-                        lease.terminate_now();
+                let old_lease = {
+                    let mut state = inner.lock().unwrap();
+                    if state.handover_token != token {
+                        return;
                     }
+                    state.desired_rev = state.desired_rev.wrapping_add(1);
+                    state.reconciling_rev = None;
+                    state.specs.clear();
+                    state.unavailable.clear();
+                    state.tunnel_until.clear();
+                    state.current.take().and_then(|old| {
+                        old.stop_monitor.store(true, Ordering::Release);
+                        old.lease
+                    })
+                };
+                if let Some(lease) = old_lease {
+                    idle_cv.notify_all();
+                    lease.terminate_now();
                 }
             })
             .ok();
     }
 
     pub fn stop_all(&self) {
-        let mut state = self.inner.lock().unwrap();
-        state.handover_token = state.handover_token.wrapping_add(1);
-        state.desired_rev = state.desired_rev.wrapping_add(1);
-        state.specs.clear();
-        state.unavailable.clear();
-        state.tunnel_until.clear();
-        state.backoff_step = 0;
-        if let Some(old) = state.current.take() {
-            old.stop_monitor.store(true, Ordering::Release);
-            if let Some(lease) = old.lease {
-                lease.terminate_now();
-            }
+        let (old_lease, draining) = {
+            let mut state = self.inner.lock().unwrap();
+            state.handover_token = state.handover_token.wrapping_add(1);
+            state.desired_rev = state.desired_rev.wrapping_add(1);
+            state.reconciling_rev = None;
+            state.specs.clear();
+            state.unavailable.clear();
+            state.tunnel_until.clear();
+            state.backoff_step = 0;
+            let old_lease = state.current.take().and_then(|old| {
+                old.stop_monitor.store(true, Ordering::Release);
+                old.lease
+            });
+            let draining: Vec<Arc<GenerationLease>> = state
+                .draining
+                .drain(..)
+                .filter_map(|w| w.upgrade())
+                .collect();
+            (old_lease, draining)
+        };
+        self.ready_cv.notify_all();
+        self.idle_cv.notify_all();
+        if let Some(lease) = old_lease {
+            lease.terminate_now();
         }
-        for weak in state.draining.drain(..) {
-            if let Some(lease) = weak.upgrade() {
-                lease.terminate_now();
-            }
+        for lease in draining {
+            lease.terminate_now();
         }
     }
 
@@ -416,27 +582,28 @@ impl ManagedManager {
         self.inner.lock().unwrap().resolver.clone()
     }
 
-    pub(super) fn running_entrances_for(&self, health_key: &str) -> Option<(Server, Option<Server>, bool)> {
+    pub(super) fn acquire_entrances_for_probe(
+        &self,
+        health_key: &str,
+        timeout: Duration,
+    ) -> Result<(Server, Option<Server>, bool, ActiveStreamGuard), Option<String>> {
         let wanted = health_key.replace('-', "").to_ascii_lowercase();
-        let state = self.inner.lock().unwrap();
-        let routing = state.routing.as_ref()?;
-        let table = routing.table();
-        let idx = table.index_for_health_key(&wanted)?;
-        let cur = state.current.as_ref()?;
-        let ent = cur.entrances.get(&idx)?;
-        let prefer_tunnel = state
-            .tunnel_until
-            .get(&idx)
-            .is_some_and(|until| Instant::now() < *until);
-        Some((ent.local.clone(), ent.tunnel.clone(), prefer_tunnel))
-    }
-
-    pub(super) fn unavailable_reason_for(&self, health_key: &str) -> Option<String> {
-        let wanted = health_key.replace('-', "").to_ascii_lowercase();
-        let state = self.inner.lock().unwrap();
-        let routing = state.routing.as_ref()?;
-        let idx = routing.table().index_for_health_key(&wanted)?;
-        state.unavailable.get(&idx).cloned()
+        let idx = {
+            let state = self.inner.lock().unwrap();
+            let Some(routing) = state.routing.as_ref() else {
+                return Err(None);
+            };
+            let Some(idx) = routing.table().index_for_health_key(&wanted) else {
+                return Err(None);
+            };
+            if !state.specs.contains_key(&idx) {
+                return Err(state.unavailable.get(&idx).cloned());
+            }
+            idx
+        };
+        let (ent, guard) = self.ensure_ready_for(idx, timeout).map_err(Some)?;
+        let prefer_tunnel = self.prefer_tunnel(idx);
+        Ok((ent.local, ent.tunnel, prefer_tunnel, guard))
     }
 
     fn spawn_reconcile(
@@ -448,11 +615,23 @@ impl ManagedManager {
         tunnel_if: Option<String>,
     ) {
         let inner = self.inner.clone();
+        let ready_cv = self.ready_cv.clone();
+        let idle_cv = self.idle_cv.clone();
         let gen_id = self.next_gen.fetch_add(1, Ordering::AcqRel);
         std::thread::Builder::new()
             .name("ac-proxy-reconcile".into())
             .spawn(move || {
-                reconcile_worker(inner, rev, gen_id, specs, routing, resolver, tunnel_if);
+                reconcile_worker(
+                    inner,
+                    ready_cv,
+                    idle_cv,
+                    rev,
+                    gen_id,
+                    specs,
+                    routing,
+                    resolver,
+                    tunnel_if,
+                );
             })
             .ok();
     }
@@ -463,6 +642,9 @@ impl ManagedManager {
             return None;
         }
         let cur = state.current.as_ref()?;
+        if !cur.lease.as_ref().is_some_and(|l| l.is_alive()) {
+            return None;
+        }
         let (&idx, _) = cur.fingerprints.iter().find(|(_, fp)| fp.spec == *spec)?;
         cur.entrances.get(&idx).map(|ent| ent.local.clone())
     }
@@ -490,7 +672,11 @@ impl ManagedManager {
             .as_ref()
             .and_then(|c| c.lease.as_ref())
             .is_some_and(|l| l.is_alive());
-        let nodes = state.current.as_ref().map_or(0, |c| c.entrances.len());
+        let nodes = if running {
+            state.current.as_ref().map_or(0, |c| c.entrances.len())
+        } else {
+            state.specs.len()
+        };
         (running, nodes)
     }
 
@@ -499,10 +685,105 @@ impl ManagedManager {
     pub(crate) fn set_test_tunnel_if(&self, iface: Option<String>) {
         self.inner.lock().unwrap().test_tunnel_if = iface;
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_idle_release_for_test(&self, delay: Duration) {
+        self.inner.lock().unwrap().idle_release_after = delay;
+        self.idle_cv.notify_all();
+    }
 }
 
+struct ReconcileGuard {
+    inner: Arc<Mutex<ManagerInner>>,
+    ready_cv: Arc<Condvar>,
+    rev: u64,
+}
+
+impl Drop for ReconcileGuard {
+    fn drop(&mut self) {
+        let mut st = self.inner.lock().unwrap();
+        if st.reconciling_rev == Some(self.rev) {
+            st.reconciling_rev = None;
+        }
+        drop(st);
+        self.ready_cv.notify_all();
+    }
+}
+
+fn ensure_idle_watcher_locked(
+    state: &mut ManagerInner,
+    inner: &Arc<Mutex<ManagerInner>>,
+    idle_cv: &Arc<Condvar>,
+) {
+    if state.idle_watcher_active {
+        return;
+    }
+    state.idle_watcher_active = true;
+    let inner = inner.clone();
+    let idle_cv = idle_cv.clone();
+    std::thread::Builder::new()
+        .name("ac-proxy-idle".into())
+        .spawn(move || {
+            loop {
+                let mut st = inner.lock().unwrap();
+                let Some(cur) = st.current.as_ref() else {
+                    st.idle_watcher_active = false;
+                    return;
+                };
+                let Some(lease) = cur.lease.clone() else {
+                    st.idle_watcher_active = false;
+                    return;
+                };
+                if !lease.is_alive() {
+                    st.idle_watcher_active = false;
+                    return;
+                }
+                if lease.active_streams() > 0 {
+                    // 0 Hz idle wait while any TCP stream, UDP flow, or probe is open.
+                    let _guard = idle_cv.wait(st).unwrap();
+                    continue;
+                }
+                let limit = st.idle_release_after;
+                let elapsed = lease.last_idle_at().elapsed();
+                if elapsed >= limit {
+                    // Double-check still zero active streams before retiring to Standby.
+                    if lease.active_streams() > 0 {
+                        continue;
+                    }
+                    let old = st.current.take();
+                    if let Some(old) = old {
+                        old.stop_monitor.store(true, Ordering::Release);
+                        if st.path_ready {
+                            if let Some(routing) = st.routing.clone() {
+                                for &idx in old.entrances.keys() {
+                                    if st.specs.contains_key(&idx) {
+                                        routing.set_managed_standby(idx);
+                                    }
+                                }
+                            }
+                        }
+                        st.idle_watcher_active = false;
+                        drop(st);
+                        if let Some(old_lease) = old.lease {
+                            old_lease.terminate_now();
+                        }
+                        return;
+                    }
+                    st.idle_watcher_active = false;
+                    return;
+                }
+                let wait_for = limit.saturating_sub(elapsed);
+                let (_guard, _) = idle_cv.wait_timeout(st, wait_for).unwrap();
+            }
+        })
+        .ok();
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reconcile_worker(
     inner: Arc<Mutex<ManagerInner>>,
+    ready_cv: Arc<Condvar>,
+    idle_cv: Arc<Condvar>,
     rev: u64,
     gen_id: u64,
     specs: BTreeMap<usize, ManagedSpec>,
@@ -510,6 +791,11 @@ fn reconcile_worker(
     resolver: Option<HostResolver>,
     tunnel_if: Option<String>,
 ) {
+    let _reconcile_guard = ReconcileGuard {
+        inner: inner.clone(),
+        ready_cv: ready_cv.clone(),
+        rev,
+    };
     let is_stale = || {
         let state = inner.lock().unwrap();
         state.desired_rev != rev || !state.path_ready
@@ -747,7 +1033,7 @@ fn reconcile_worker(
             state.backoff_step = (state.backoff_step + 1).min(BACKOFF_SECS.len() - 1);
             Duration::from_secs(secs)
         };
-        schedule_retry(inner, rev, retry_delay, specs, routing, resolver, tunnel_if);
+        schedule_retry(inner, ready_cv, idle_cv, rev, retry_delay, specs, routing, resolver, tunnel_if);
         return;
     };
 
@@ -756,9 +1042,16 @@ fn reconcile_worker(
     // old process terminates immediately; otherwise it retires when its last
     // unchanged stream finishes (spec §3).
     let stop_monitor = Arc::new(AtomicBool::new(false));
+    let idle_cv_hook = idle_cv.clone();
+    lease.set_on_idle(Arc::new(move || {
+        idle_cv_hook.notify_all();
+    }));
+    lease.touch_activity();
+    let terminate_old: Option<Arc<GenerationLease>>;
     {
         let mut state = inner.lock().unwrap();
         if state.desired_rev != rev || !state.path_ready {
+            drop(state);
             lease.terminate_now();
             return;
         }
@@ -770,33 +1063,44 @@ fn reconcile_worker(
             lease: Some(lease.clone()),
             stop_monitor: stop_monitor.clone(),
         });
-        if let Some(old) = old {
+        terminate_old = old.and_then(|old| {
             old.stop_monitor.store(true, Ordering::Release);
-            if let Some(old_lease) = old.lease {
-                old_lease.wake_monitor();
-                // Only keep old lease alive via in-flight stream Arc clones if at least
-                // one unchanged node existed; otherwise force immediate shutdown.
-                let any_unchanged = old.fingerprints.values().any(|old_fp| {
-                    fingerprints.values().any(|new_fp| new_fp == old_fp)
-                });
-                if any_unchanged {
-                    state.draining.retain(|w| w.strong_count() > 0);
-                    state.draining.push(Arc::downgrade(&old_lease));
-                } else {
-                    old_lease.terminate_now();
-                }
+            let old_lease = old.lease?;
+            old_lease.wake_monitor();
+            // Only keep old lease alive via in-flight stream Arc clones if at least
+            // one unchanged node existed; otherwise force immediate shutdown.
+            let any_unchanged = old.fingerprints.values().any(|old_fp| {
+                fingerprints.values().any(|new_fp| new_fp == old_fp)
+            });
+            if any_unchanged {
+                state.draining.retain(|w| w.strong_count() > 0);
+                state.draining.push(Arc::downgrade(&old_lease));
+                None
+            } else {
+                Some(old_lease)
             }
-        }
+        });
         for (&idx, ent) in &entrances {
             state.unavailable.remove(&idx);
             routing.set_managed_ready_entrance(idx, ent.clone());
         }
+        if state.reconciling_rev == Some(rev) {
+            state.reconciling_rev = None;
+        }
+        ensure_idle_watcher_locked(&mut state, &inner, &idle_cv);
+    }
+    ready_cv.notify_all();
+    idle_cv.notify_all();
+    if let Some(old_lease) = terminate_old {
+        old_lease.terminate_now();
     }
 
     // Monitor the shared process for unexpected exit with 0 Hz idle wakeups
     // (kqueue EVFILT_PROC on macOS). Dynamically reads current `routing` and
     // `desired_rev` so handover reuse and proxy reordering never break recovery.
     let mon_inner = inner.clone();
+    let mon_ready = ready_cv.clone();
+    let mon_idle = idle_cv.clone();
     std::thread::Builder::new()
         .name("ac-proxy-watch".into())
         .spawn(move || {
@@ -830,6 +1134,9 @@ fn reconcile_worker(
                 }
                 log_folded(0, reason);
                 if !state.path_ready || state.specs.is_empty() {
+                    drop(state);
+                    mon_ready.notify_all();
+                    mon_idle.notify_all();
                     return;
                 }
                 let secs = BACKOFF_SECS[state.backoff_step.min(BACKOFF_SECS.len() - 1)];
@@ -847,8 +1154,12 @@ fn reconcile_worker(
                     cur_tunnel_if,
                 )
             };
+            mon_ready.notify_all();
+            mon_idle.notify_all();
             schedule_retry(
                 mon_inner,
+                mon_ready,
+                mon_idle,
                 retry.0,
                 retry.1,
                 retry.2,
@@ -860,8 +1171,11 @@ fn reconcile_worker(
         .ok();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn schedule_retry(
     inner: Arc<Mutex<ManagerInner>>,
+    ready_cv: Arc<Condvar>,
+    idle_cv: Arc<Condvar>,
     rev: u64,
     delay: Duration,
     specs: BTreeMap<usize, ManagedSpec>,
@@ -879,8 +1193,17 @@ fn schedule_retry(
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            {
+                let mut st = inner.lock().unwrap();
+                if st.desired_rev != rev || !st.path_ready {
+                    return;
+                }
+                st.reconciling_rev = Some(rev);
+            }
             let gen_id = shared().next_gen.fetch_add(1, Ordering::AcqRel);
-            reconcile_worker(inner, rev, gen_id, specs, routing, resolver, tunnel_if);
+            reconcile_worker(
+                inner, ready_cv, idle_cv, rev, gen_id, specs, routing, resolver, tunnel_if,
+            );
         })
         .ok();
 }

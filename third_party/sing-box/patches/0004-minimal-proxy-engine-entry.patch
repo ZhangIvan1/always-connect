@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..0ba302b
 --- /dev/null
 +++ b/cmd/alwaysconnect-proxy/main.go
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,211 @@
 +package main
 +
 +import (
@@ -13,6 +13,7 @@ index 0000000..0ba302b
 +	"net/netip"
 +	"os"
 +	"os/signal"
++	"runtime"
 +	runtimeDebug "runtime/debug"
 +	"syscall"
 +	"time"
@@ -132,7 +133,16 @@ index 0000000..0ba302b
 +	return nil
 +}
 +
++func configureRuntime() {
++	// Keep scheduling single-P and tighten GC target for this loopback proxy
++	// helper: eliminates cross-core mutex/pool contention in quic-go and TLS
++	// while cutting resident heap and CPU time under mixed load.
++	runtime.GOMAXPROCS(1)
++	runtimeDebug.SetGCPercent(50)
++}
++
 +func runStdin() error {
++	configureRuntime()
 +	ctx := deprecated.ContextWithCollector(singService.ExtendContext(minimalContext(context.Background())))
 +	limited := io.LimitReader(os.Stdin, maxConfigBytes+1)
 +	raw, err := io.ReadAll(limited)
@@ -210,11 +220,13 @@ new file mode 100644
 index 0000000..e5df4a5
 --- /dev/null
 +++ b/cmd/alwaysconnect-proxy/main_test.go
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,121 @@
 +package main
 +
 +import (
 +	"context"
++	"runtime"
++	runtimeDebug "runtime/debug"
 +	"testing"
 +
 +	box "github.com/sagernet/sing-box"
@@ -312,5 +324,21 @@ index 0000000..e5df4a5
 +	}`
 +	if _, _, err := parseMinimal(t, directOut); err == nil {
 +		t.Fatal("expected direct outbound to be rejected by minimal registry")
++	}
++}
++
++func TestConfigureRuntime(t *testing.T) {
++	prevProcs := runtime.GOMAXPROCS(0)
++	prevGC := runtimeDebug.SetGCPercent(100)
++	defer func() {
++		runtime.GOMAXPROCS(prevProcs)
++		runtimeDebug.SetGCPercent(prevGC)
++	}()
++	configureRuntime()
++	if got := runtime.GOMAXPROCS(0); got != 1 {
++		t.Fatalf("expected GOMAXPROCS=1, got %d", got)
++	}
++	if got := runtimeDebug.SetGCPercent(prevGC); got != 50 {
++		t.Fatalf("expected GOGC=50, got %d", got)
 +	}
 +}

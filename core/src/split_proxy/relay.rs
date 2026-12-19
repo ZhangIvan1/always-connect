@@ -1,6 +1,6 @@
 //! Proxy receiver for the TUN packet path.
 
-use super::managed::GenerationLease;
+use super::managed::ActiveStreamGuard;
 use super::protocol::{close_when_delivered, no_sigpipe, open_through_classified, udp_associate, udp_unwrap, udp_wrap, RetryClass, DELIVERY_WAIT};
 use super::tun_packet::{self, Flow as PacketFlow, Packet, TcpRewrite};
 use super::{Kind, Leg, ResolvedTarget, RouteVia, Routing, Server, Target};
@@ -86,8 +86,9 @@ struct Flow {
     raw: bool,
     /// The road to the proxy's relay, for the panel's count (None: raw).
     leg: Option<Leg>,
-    /// Keeps an old shared engine generation alive while this flow is open.
-    _lease: Option<Arc<GenerationLease>>,
+    /// Keeps the shared engine generation alive and prevents idle retirement
+    /// while this UDP flow is open.
+    _guard: Option<ActiveStreamGuard>,
 }
 
 type Flows = Arc<Mutex<HashMap<(SocketAddrV4, SocketAddrV4), Flow>>>;
@@ -316,7 +317,7 @@ impl Listener {
         let changed: Vec<_> = open.streams.iter().filter_map(|(id, stream)| {
             let ip = *stream.destination.ip();
             let keep = super::tunnel::routes_address(ip) != Some(false) && routing.target(ip).is_ok_and(|target| {
-                target.dial_target() == stream.route.dial_target() && target.via == stream.route.via
+                target.dial_target() == stream.route.dial_target() && target.via.same_route(&stream.route.via)
                     && (!protection_changed || stream.local_proxy || (!stream.protected
                         && !routing.is_egress_protected(&target.target, &target.resolved_ips)))
             });
@@ -332,7 +333,7 @@ impl Listener {
         flows.retain(|(_, destination), flow| {
             let ip = *destination.ip();
             let keep = super::tunnel::routes_address(ip) != Some(false) && routing.target(ip).is_ok_and(|target| {
-                target.via == flow.via && target.dial_target().as_ref() == &flow.target
+                target.via.same_route(&flow.via) && target.dial_target().as_ref() == &flow.target
                     && (flow.raw || !routing.is_egress_protected(&target.target, &target.resolved_ips))
             });
             if !keep {
@@ -450,7 +451,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         None
     };
 
-    let mut lease_hold: Option<Arc<GenerationLease>> = None;
+    let mut stream_guard: Option<ActiveStreamGuard> = None;
     let (opened, proxy_index) = if local_proxy {
         let res = match resolved.pin.or_else(|| routing.passthrough(&resolved.target)) {
             Some(ip) => crate::child_io::tcp_connect(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
@@ -461,12 +462,17 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         (res, None)
     } else {
         match &resolved.via {
-            RouteVia::Proxy { server, index, health_key } => {
+            RouteVia::Proxy { index, health_key, .. }
+            | RouteVia::ManagedStandby { index, health_key } => {
                 let target = resolved.dial_target();
                 let port = destination.port();
-                let (tunnel_server, lease) = routing.managed_extras(*index);
-                lease_hold = lease;
-                let opened = open_managed_or_direct(*index, server, tunnel_server.as_ref(), &target, port);
+                let opened = match routing.acquire_stream_endpoint(*index) {
+                    Ok((local_server, tunnel_server, guard)) => {
+                        stream_guard = guard;
+                        open_managed_or_direct(*index, &local_server, tunnel_server.as_ref(), &target, port)
+                    }
+                    Err(reason) => Err(reason),
+                };
                 (opened, Some((*index, *health_key)))
             }
             RouteVia::Local => {
@@ -485,11 +491,13 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         Ok(opened) => opened,
         Err(reason) => {
             if let Some((n, key)) = proxy_index { routing.record_for(n, key, Some(&reason)); }
+            // Release primary stream guard before failing over to backup.
+            drop(stream_guard.take());
             // The proxy's backup, for this connection too (spec/trojan-proxy.md §4.2).
             match fail_over(routing, &resolved, destination.port()) {
-                Some((opened, retry, via, backup_lease)) => {
+                Some((opened, retry, via, backup_guard)) => {
                     proxy_index = Some(via);
-                    lease_hold = backup_lease;
+                    stream_guard = backup_guard;
                     if let Some(entry) = open.lock().unwrap().streams.get_mut(&id) { entry.route = retry; }
                     opened
                 }
@@ -532,7 +540,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         if let Some((n, key)) = awaiting_reply.take() { routing.record_for(n, key, None); }
     }
     splice(&client, &upstream, routing, leg, awaiting_reply);
-    drop(lease_hold);
+    drop(stream_guard);
     forget();
 }
 
@@ -582,17 +590,27 @@ fn open_managed_or_direct(
 /// Opens `resolved` through its proxy's backup after the proxy failed:
 /// exit protection is checked again for the backup's road.
 fn fail_over(routing: &Arc<Routing>, resolved: &ResolvedTarget, port: u16)
-    -> Option<((TcpStream, Vec<u8>), ResolvedTarget, (usize, Option<(u128, u64)>), Option<Arc<GenerationLease>>)>
+    -> Option<((TcpStream, Vec<u8>), ResolvedTarget, (usize, Option<(u128, u64)>), Option<ActiveStreamGuard>)>
 {
     let retry = routing.fail_over(resolved)?;
     if routing.check_egress(&retry).is_err() { return None; }
-    let RouteVia::Proxy { server, index, health_key } = &retry.via else { return None };
+    let (index, health_key) = match &retry.via {
+        RouteVia::Proxy { index, health_key, .. }
+        | RouteVia::ManagedStandby { index, health_key } => (*index, *health_key),
+        RouteVia::Local => return None,
+    };
     let target = retry.dial_target();
-    let (tunnel_server, lease) = routing.managed_extras(*index);
-    match open_managed_or_direct(*index, server, tunnel_server.as_ref(), &target, port) {
-        Ok(opened) => Some((opened, retry.clone(), (*index, *health_key), lease)),
+    let (local_server, tunnel_server, guard) = match routing.acquire_stream_endpoint(index) {
+        Ok(acquired) => acquired,
         Err(reason) => {
-            routing.record_for(*index, *health_key, Some(&reason));
+            routing.record_for(index, health_key, Some(&reason));
+            return None;
+        }
+    };
+    match open_managed_or_direct(index, &local_server, tunnel_server.as_ref(), &target, port) {
+        Ok(opened) => Some((opened, retry.clone(), (index, health_key), guard)),
+        Err(reason) => {
+            routing.record_for(index, health_key, Some(&reason));
             None
         }
     }
@@ -767,23 +785,30 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
     }
     let pin = resolved.pin;
     let target = resolved.dial_target().into_owned();
-    let (server, n, health_key) = match &resolved.via {
-        RouteVia::Proxy { server, index, health_key } => (server.clone(), *index, *health_key),
+    let (n, health_key) = match &resolved.via {
+        RouteVia::Proxy { server, index, health_key } => {
+            if server.kind != Kind::Socks5 && !raw {
+                // HTTP CONNECT carries TCP only; the app falls back to TCP.
+                return false;
+            }
+            (*index, *health_key)
+        }
+        RouteVia::ManagedStandby { index, health_key } => {
+            if !raw && routing.table().managed_specs().get(index).is_some_and(|s| !s.kind().carries_udp()) {
+                return false;
+            }
+            (*index, *health_key)
+        }
         RouteVia::Local => return false,
     };
-    if server.kind != Kind::Socks5 && !raw {
-        // HTTP CONNECT carries TCP only; the app falls back to TCP.
-        return false;
-    }
     if table.len() >= MAX_FLOWS {
         table.retain(|_, flow| flow.last.elapsed() < UDP_IDLE);
         if table.len() >= MAX_FLOWS { routing.failed(&target.label(), "同时经代理的 UDP 太多"); return true; }
     }
     let generation = Arc::new(());
-    let (_, udp_lease) = if raw { (None, None) } else { routing.managed_extras(n) };
     table.insert(key, Flow {
         state: FlowState::Pending, target: target.clone(), port: destination.port(), last: now, control: None,
-        via: resolved.via, generation: generation.clone(), raw, leg: None, _lease: udp_lease,
+        via: resolved.via, generation: generation.clone(), raw, leg: None, _guard: None,
     });
     drop(table);
     let first = payload.to_vec();
@@ -791,6 +816,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
     let thread_flows = flows.clone();
     let started = std::thread::Builder::new().name("ac-proxy-udp".into()).stack_size(STACK).spawn(move || {
         let flows = thread_flows;
+        let mut udp_guard: Option<ActiveStreamGuard> = None;
         let opened = if raw {
             pin.or_else(|| routing.passthrough(&target)).ok_or_else(|| "本机代理自己的 UDP 没有可用的真实地址".to_owned())
                 .and_then(|ip| crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
@@ -798,7 +824,10 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
                     .map_err(|e| format!("本机代理自己的 UDP 没能接通（{e}）")))
                 .map(|socket| (None, socket))
         } else {
-            udp_associate(&server).map(|(control, socket)| (Some(control), socket))
+            routing.acquire_stream_endpoint(n).and_then(|(server, _, guard)| {
+                udp_guard = guard;
+                udp_associate(&server).map(|(control, socket)| (Some(control), socket))
+            })
         };
         let (control, relay) = match opened {
             Ok(opened) => opened,
@@ -824,6 +853,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
             flow.state = FlowState::Ready(relay.clone());
             flow.control = control.as_ref().and_then(|c| c.try_clone().ok());
             flow.leg = leg;
+            flow._guard = udp_guard;
             if raw { let _ = relay.send(&first); }
             else if let Some(packet) = udp_wrap(&target, destination.port(), &first) { let _ = relay.send(&packet); }
         }

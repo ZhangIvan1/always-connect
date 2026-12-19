@@ -71,7 +71,7 @@ pub fn sync_with_egress(
         endpoints.extend(direct_routes::assigned_ipv4().into_iter().flatten());
         Plan::new(&proxied, direct, &attached, &endpoints)
     };
-    let managed_specs = table.managed_specs();
+    let managed_specs = table.active_managed_specs();
     if let Some(current) = session.as_mut() {
         current.routing.set_table(table);
     } else {

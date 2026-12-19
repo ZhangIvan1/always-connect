@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -298,6 +299,22 @@ struct LeaseState {
     kq: Option<i32>,
 }
 
+/// RAII guard held by every active TCP stream, UDP association, and in-flight
+/// probe referencing a managed engine generation. Keeps both draining old
+/// generations alive and prevents the idle reaper from retiring an active child.
+pub struct ActiveStreamGuard {
+    lease: Arc<GenerationLease>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        if self.lease.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *self.lease.last_idle_at.lock().unwrap() = Instant::now();
+            self.lease.notify_idle_state();
+        }
+    }
+}
+
 /// Holds a running engine child process alive while active streams reference it;
 /// terminates and reaps the child as soon as the last reference is dropped.
 /// Exit status is cached so status queries (`is_alive`) never swallow an exit
@@ -306,6 +323,9 @@ pub struct GenerationLease {
     pub generation: u64,
     pid: i32,
     state: Mutex<LeaseState>,
+    active_streams: AtomicUsize,
+    last_idle_at: Mutex<Instant>,
+    on_idle: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl GenerationLease {
@@ -320,6 +340,9 @@ impl GenerationLease {
                 #[cfg(target_os = "macos")]
                 kq: None,
             }),
+            active_streams: AtomicUsize::new(0),
+            last_idle_at: Mutex::new(Instant::now()),
+            on_idle: Mutex::new(None),
         })
     }
 
@@ -334,11 +357,45 @@ impl GenerationLease {
                 #[cfg(target_os = "macos")]
                 kq: None,
             }),
+            active_streams: AtomicUsize::new(0),
+            last_idle_at: Mutex::new(Instant::now()),
+            on_idle: Mutex::new(None),
         })
     }
 
     pub fn pid(&self) -> i32 {
         self.pid
+    }
+
+    pub(crate) fn active_streams(&self) -> usize {
+        self.active_streams.load(Ordering::Acquire)
+    }
+
+    pub(super) fn last_idle_at(&self) -> Instant {
+        *self.last_idle_at.lock().unwrap()
+    }
+
+    pub(super) fn touch_activity(&self) {
+        *self.last_idle_at.lock().unwrap() = Instant::now();
+    }
+
+    pub(super) fn set_on_idle(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_idle.lock().unwrap() = Some(cb);
+    }
+
+    fn notify_idle_state(&self) {
+        let cb = self.on_idle.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    pub fn acquire_stream(self: &Arc<Self>) -> ActiveStreamGuard {
+        let prev = self.active_streams.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            self.notify_idle_state();
+        }
+        ActiveStreamGuard { lease: self.clone() }
     }
 
     fn poll_locked(st: &mut LeaseState) {
@@ -353,10 +410,10 @@ impl GenerationLease {
         }
     }
 
-    pub(super) fn is_alive(&self) -> bool {
+    pub(crate) fn is_alive(&self) -> bool {
         let mut st = self.state.lock().unwrap();
         Self::poll_locked(&mut st);
-        st.child.is_some() && st.exited.is_none()
+        (st.child.is_some() || self.pid == 0) && st.exited.is_none()
     }
 
     pub(super) fn try_exited(&self) -> Option<std::process::ExitStatus> {
@@ -566,6 +623,7 @@ pub(super) fn verify_entrances_ready(
     let child_pid = lease.pid();
     let deadline = Instant::now() + timeout;
     let mut confirmed = vec![false; entrances.len()];
+    let mut poll_ms = 5u64;
     while Instant::now() < deadline {
         if lease.try_exited().is_some() {
             if let Some(err) = *last_error.lock().unwrap() {
@@ -602,7 +660,8 @@ pub(super) fn verify_entrances_ready(
         if all_ok {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms + 5).min(25);
     }
     if let Some(err) = *last_error.lock().unwrap() {
         return Err(err);
