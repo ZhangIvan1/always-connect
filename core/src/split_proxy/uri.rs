@@ -291,6 +291,70 @@ pub(crate) fn parse_query_unique(query: Option<&str>) -> Result<Vec<(String, Str
     Ok(out)
 }
 
+/// Parses key=value fields of an internal rule line, rejecting unknown keys,
+/// invalid percent-encoding, and duplicate keys/aliases.
+pub(crate) fn parse_rule_fields<'a>(
+    parts: impl Iterator<Item = &'a str>,
+    canonical: fn(&str) -> Option<&'static str>,
+) -> Option<Vec<(&'static str, String)>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for field in parts {
+        let (k, raw) = field.split_once('=')?;
+        let canon = canonical(k)?;
+        if !seen.insert(canon) {
+            return None;
+        }
+        let val = percent_decode(raw)?;
+        out.push((canon, val));
+    }
+    Some(out)
+}
+
+/// Deserializes a JSON object while rejecting duplicate keys (exact or alias
+/// collisions are caught by callers on top of exact-key rejection here).
+pub(crate) fn parse_strict_json_object(
+    input: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    struct StrictObjectVisitor;
+    impl<'de> serde::de::Visitor<'de> for StrictObjectVisitor {
+        type Value = serde_json::Map<String, serde_json::Value>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON object without duplicate keys")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if out.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!("参数 {key} 重复出现")));
+                }
+                let val: serde_json::Value = map.next_value()?;
+                out.insert(key, val);
+            }
+            Ok(out)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(input);
+    let obj = serde::Deserializer::deserialize_map(&mut de, StrictObjectVisitor)
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("重复出现") {
+                msg
+            } else {
+                "VMess 链接不是有效的 JSON v2 格式".to_string()
+            }
+        })?;
+    de.end()
+        .map_err(|_| "VMess 链接不是有效的 JSON v2 格式".to_string())?;
+    Ok(obj)
+}
+
 pub(crate) fn parse_host_port(host_port: &str, default_port: u16) -> Result<(String, u16), String> {
     if host_port.starts_with('[') {
         return Err("暂不支持 IPv6 服务器地址，请用域名或 IPv4".into());

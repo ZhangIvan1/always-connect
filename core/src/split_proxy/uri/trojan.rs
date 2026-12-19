@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 
 use super::{
     check_uri_bounds, is_valid_host, is_valid_secret, is_valid_sni, normalize_pin_sha256,
-    parse_host_port, parse_query_unique, percent_decode, percent_encode,
+    parse_host_port, parse_query_unique, parse_rule_fields, percent_decode, percent_encode,
 };
 
 const DEFAULT_PORT: u16 = 443;
@@ -90,28 +90,45 @@ pub fn parse_uri(input: &str) -> Result<ParsedTrojan, String> {
     };
     let (host, port) = parse_host_port(host_port, DEFAULT_PORT)?;
     let mut sni = None;
+    let mut seen_sni = false;
+    let mut seen_insecure = false;
     let mut pin = None;
     for (key, value) in parse_query_unique(query)? {
         let lower = value.to_ascii_lowercase();
         match key.to_ascii_lowercase().as_str() {
             "sni" | "peer" => {
+                if seen_sni {
+                    return Err("参数 sni / peer 重复出现".into());
+                }
+                seen_sni = true;
                 if value.is_empty() { continue; }
                 if !is_valid_sni(&value) { return Err("sni 必须是有效的域名".into()); }
                 sni = Some(value);
             }
             "pinsha256" => if !value.is_empty() { pin = Some(normalize_pin_sha256(&value)?); },
-            "allowinsecure" | "insecure" => match lower.as_str() {
-                "" | "0" | "false" | "no" => {}
-                "1" | "true" | "yes" => return Err("不支持跳过证书校验（allowInsecure=1），自签证书请改用 pinSHA256 指纹".into()),
-                _ => return Err(format!("{key} 参数值无效：{value}")),
-            },
+            "allowinsecure" | "insecure" => {
+                if seen_insecure {
+                    return Err("参数 allowInsecure / insecure 重复出现".into());
+                }
+                seen_insecure = true;
+                match lower.as_str() {
+                    "" | "0" | "false" | "no" => {}
+                    "1" | "true" | "yes" => return Err("不支持跳过证书校验（allowInsecure=1），自签证书请改用 pinSHA256 指纹".into()),
+                    _ => return Err(format!("{key} 参数值无效：{value}")),
+                }
+            }
             "type" => if !matches!(lower.as_str(), "" | "tcp" | "original") {
                 return Err(format!("不支持：type={value}（只支持直接走 TCP）"));
             },
             "security" => if !matches!(lower.as_str(), "" | "tls") {
                 return Err(format!("不支持：security={value}（只支持 TLS）"));
             },
-            "alpn" | "fp" | "headertype" => {}
+            "alpn" | "fp" => if !value.trim().is_empty() {
+                return Err(format!("不支持：{key}={value}"));
+            },
+            "headertype" => if !matches!(lower.as_str(), "" | "none") {
+                return Err(format!("不支持：headerType={value}"));
+            },
             _ => return Err(format!("不支持：{key}")),
         }
     }
@@ -137,9 +154,14 @@ impl TrojanSpec {
         if !is_valid_host(&host) { return None; }
         let port = parts.next()?.parse::<u16>().ok().filter(|p| *p > 0)?;
         let (mut password, mut sni, mut pin, mut via_cisco) = (None, None, None, false);
-        for field in parts {
-            let (key, raw) = field.split_once('=')?;
-            let value = percent_decode(raw)?;
+        let fields = parse_rule_fields(parts, |k| match k {
+            "auth" => Some("auth"),
+            "sni" => Some("sni"),
+            "pin" => Some("pin"),
+            "cisco" => Some("cisco"),
+            _ => None,
+        })?;
+        for (key, value) in fields {
             match key {
                 "auth" if is_valid_secret(&value) => password = Some(value),
                 "sni" if is_valid_sni(&value) => sni = Some(value),

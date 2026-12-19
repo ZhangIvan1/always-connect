@@ -4,7 +4,7 @@ use std::fmt;
 
 use super::{
     base64_decode, check_uri_bounds, is_valid_host, is_valid_sni, normalize_uuid, parse_host_port,
-    parse_query_unique, percent_decode, percent_encode,
+    parse_query_unique, parse_rule_fields, percent_decode, percent_encode,
 };
 
 const DEFAULT_PORT: u16 = 443;
@@ -232,9 +232,16 @@ impl VlessRealitySpec {
         let port = parts.next()?.parse::<u16>().ok().filter(|p| *p > 0)?;
         let (mut uuid, mut sni, mut pbk, mut sid, mut fp, mut flow) =
             (None, None, None, None, DEFAULT_FP.to_owned(), None);
-        for field in parts {
-            let (k, raw) = field.split_once('=')?;
-            let v = percent_decode(raw)?;
+        let fields = parse_rule_fields(parts, |k| match k {
+            "uuid" => Some("uuid"),
+            "sni" => Some("sni"),
+            "pbk" => Some("pbk"),
+            "sid" => Some("sid"),
+            "fp" => Some("fp"),
+            "flow" => Some("flow"),
+            _ => None,
+        })?;
+        for (k, v) in fields {
             match k {
                 "uuid" => uuid = Some(normalize_uuid(&v).ok()?),
                 "sni" if is_valid_sni(&v) => sni = Some(v),

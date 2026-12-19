@@ -5,7 +5,8 @@ use std::net::Ipv4Addr;
 
 use super::{
     check_uri_bounds, is_valid_host, is_valid_secret, is_valid_sni, normalize_pin_sha256,
-    normalize_uuid, parse_host_port, parse_query_unique, percent_decode, percent_encode,
+    normalize_uuid, parse_host_port, parse_query_unique, parse_rule_fields, percent_decode,
+    percent_encode,
 };
 
 const DEFAULT_PORT: u16 = 443;
@@ -145,6 +146,7 @@ pub fn parse_uri(input: &str) -> Result<ParsedTuic, String> {
     let mut alpn = Vec::new();
     let mut cc = None;
     let mut udp_mode = None;
+    let mut seen_insecure = false;
 
     for (key, value) in parse_query_unique(query)? {
         let lower = value.to_ascii_lowercase();
@@ -177,20 +179,26 @@ pub fn parse_uri(input: &str) -> Result<ParsedTuic, String> {
                     udp_mode = Some(valid_udp_mode(&value)?);
                 }
             }
-            "allow_insecure" | "allowinsecure" | "insecure" => match lower.as_str() {
-                "" | "0" | "false" | "no" => {}
-                "1" | "true" | "yes" => {
-                    return Err("不支持跳过证书校验（allow_insecure=1），自签证书请改用 pinSHA256 指纹".into());
+            "allow_insecure" | "allowinsecure" | "insecure" => {
+                if seen_insecure {
+                    return Err("参数 allow_insecure / insecure 重复出现".into());
                 }
-                _ => return Err(format!("{key} 参数值无效：{value}")),
-            },
+                seen_insecure = true;
+                match lower.as_str() {
+                    "" | "0" | "false" | "no" => {}
+                    "1" | "true" | "yes" => {
+                        return Err("不支持跳过证书校验（allow_insecure=1），自签证书请改用 pinSHA256 指纹".into());
+                    }
+                    _ => return Err(format!("{key} 参数值无效：{value}")),
+                }
+            }
             "disable_sni" => match lower.as_str() {
                 "" | "0" | "false" | "no" => {}
-                _ => return Err("不支持 disable_sni=1".into()),
+                _ => return Err(format!("不支持：disable_sni={value}")),
             },
             "reduce_rtt" => match lower.as_str() {
-                "" | "0" | "false" | "no" | "1" | "true" | "yes" => {}
-                _ => return Err(format!("reduce_rtt 参数值无效：{value}")),
+                "" | "0" | "false" | "no" => {}
+                _ => return Err(format!("不支持：reduce_rtt={value}")),
             },
             _ => return Err(format!("不支持：{key}")),
         }
@@ -222,9 +230,17 @@ impl TuicSpec {
         let port = parts.next()?.parse::<u16>().ok().filter(|p| *p > 0)?;
         let (mut uuid, mut password, mut sni, mut pin, mut alpn, mut cc, mut udp_mode) =
             (None, None, None, None, Vec::new(), None, None);
-        for field in parts {
-            let (k, raw) = field.split_once('=')?;
-            let v = percent_decode(raw)?;
+        let fields = parse_rule_fields(parts, |k| match k {
+            "uuid" => Some("uuid"),
+            "auth" => Some("auth"),
+            "sni" => Some("sni"),
+            "pin" => Some("pin"),
+            "alpn" => Some("alpn"),
+            "cc" => Some("cc"),
+            "udpmode" => Some("udpmode"),
+            _ => None,
+        })?;
+        for (k, v) in fields {
             match k {
                 "uuid" => uuid = Some(normalize_uuid(&v).ok()?),
                 "auth" if is_valid_secret(&v) => password = Some(v),

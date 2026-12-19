@@ -576,7 +576,37 @@ fn link_kind(link: &str) -> Result<&'static str, String> {
             return Err(format!("链接里有认不出的 {{{token}}}"));
         }
     }
+    let sample = substitute_placeholders_for_check(link, kind);
+    crate::split_proxy::link::parse(&sample)?;
     Ok(kind)
+}
+
+fn substitute_placeholders_for_check(link: &str, kind: &str) -> String {
+    let ss_pw = if kind == "ss2022" && link.to_ascii_lowercase().contains("aes-128-gcm") {
+        "AAAAAAAAAAAAAAAAAAAAAA=="
+    } else if kind == "ss2022" {
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    } else {
+        "secret"
+    };
+    let mut out = link.to_string();
+    for (token, sample) in [
+        ("{host}", "placeholder.example"),
+        ("{username}", "user"),
+        ("{password}", ss_pw),
+        ("{uuid}", "11111111-2222-3333-4444-555555555555"),
+        ("{obfs_password}", "obfs-secret"),
+        ("{sni}", "sni.example"),
+        ("{pin}", "0000000000000000000000000000000000000000000000000000000000000000"),
+        ("{ech}", "ech.example"),
+        ("{pbk}", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        ("{sid}", "01020304"),
+        ("{ws_host}", "ws.example"),
+        ("{ws_path}", "/ws"),
+    ] {
+        out = out.replace(token, sample);
+    }
+    out
 }
 
 fn placeholders(link: &str) -> Vec<String> {

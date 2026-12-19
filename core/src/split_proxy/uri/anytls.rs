@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 
 use super::{
     check_uri_bounds, is_valid_host, is_valid_secret, is_valid_sni, normalize_pin_sha256,
-    parse_host_port, parse_query_unique, percent_decode, percent_encode,
+    parse_host_port, parse_query_unique, parse_rule_fields, percent_decode, percent_encode,
 };
 
 const DEFAULT_PORT: u16 = 443;
@@ -86,6 +86,7 @@ pub fn parse_uri(input: &str) -> Result<ParsedAnyTls, String> {
     let (host, port) = parse_host_port(host_port, DEFAULT_PORT)?;
     let mut sni = None;
     let mut pin = None;
+    let mut seen_insecure = false;
     for (key, value) in parse_query_unique(query)? {
         let lower = value.to_ascii_lowercase();
         match key.to_ascii_lowercase().as_str() {
@@ -102,13 +103,19 @@ pub fn parse_uri(input: &str) -> Result<ParsedAnyTls, String> {
                     pin = Some(normalize_pin_sha256(&value)?);
                 }
             }
-            "insecure" | "allowinsecure" => match lower.as_str() {
-                "" | "0" | "false" | "no" => {}
-                "1" | "true" | "yes" => {
-                    return Err("不支持跳过证书校验（insecure=1），自签证书请改用 pinSHA256 指纹".into());
+            "insecure" | "allowinsecure" => {
+                if seen_insecure {
+                    return Err("参数 insecure / allowInsecure 重复出现".into());
                 }
-                _ => return Err(format!("{key} 参数值无效：{value}")),
-            },
+                seen_insecure = true;
+                match lower.as_str() {
+                    "" | "0" | "false" | "no" => {}
+                    "1" | "true" | "yes" => {
+                        return Err("不支持跳过证书校验（insecure=1），自签证书请改用 pinSHA256 指纹".into());
+                    }
+                    _ => return Err(format!("{key} 参数值无效：{value}")),
+                }
+            }
             _ => return Err(format!("不支持：{key}")),
         }
     }
@@ -134,9 +141,13 @@ impl AnyTlsSpec {
         if !is_valid_host(&host) { return None; }
         let port = parts.next()?.parse::<u16>().ok().filter(|p| *p > 0)?;
         let (mut password, mut sni, mut pin) = (None, None, None);
-        for field in parts {
-            let (k, raw) = field.split_once('=')?;
-            let v = percent_decode(raw)?;
+        let fields = parse_rule_fields(parts, |k| match k {
+            "auth" => Some("auth"),
+            "sni" => Some("sni"),
+            "pin" => Some("pin"),
+            _ => None,
+        })?;
+        for (k, v) in fields {
             match k {
                 "auth" if is_valid_secret(&v) => password = Some(v),
                 "sni" if is_valid_sni(&v) => sni = Some(v),

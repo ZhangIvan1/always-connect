@@ -270,6 +270,7 @@ fn build_outbound(e: &BuiltEntrance) -> Value {
             out.insert("type".into(), Value::String("vless".into()));
             out.insert("server_port".into(), json!(s.port));
             out.insert("uuid".into(), Value::String(s.uuid.clone()));
+            out.insert("packet_encoding".into(), Value::String("xudp".into()));
             out.insert("connect_timeout".into(), Value::String("5s".into()));
             if let Some(flow) = &s.flow {
                 out.insert("flow".into(), Value::String(flow.clone()));

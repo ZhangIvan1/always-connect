@@ -398,3 +398,90 @@ fn verify_entrances_rejects_hijacked_port_without_sending_credentials() {
         "must NEVER connect or send credentials to a port owned by another process"
     );
 }
+
+#[test]
+fn strict_uri_and_rule_rejections_cover_duplicates_aliases_and_unsupported_params() {
+    use crate::split_proxy::link;
+    use crate::split_proxy::uri::base64_encode_std;
+    use crate::split_proxy::uri::vmess;
+
+    let encode_vmess = |json: &str| format!("vmess://{}", base64_encode_std(json.as_bytes()));
+
+    // 1. VMess v2 JSON duplicate keys (exact & case-insensitive alias) must be rejected.
+    let dup_tls = encode_vmess(
+        r#"{"v":"2","ps":"dup","add":"vmess.example","port":"2053","id":"11111111-2222-3333-4444-555555555555","aid":"0","net":"ws","type":"none","path":"/ws","tls":"tls","tls":""}"#,
+    );
+    assert!(vmess::parse_uri(&dup_tls).is_err(), "duplicate JSON key tls must fail");
+    assert!(link::parse(&dup_tls).is_err(), "link::parse must reject duplicate JSON key tls");
+
+    let dup_pin_case = encode_vmess(&format!(
+        r#"{{"v":"2","add":"vmess.example","port":2053,"id":"11111111-2222-3333-4444-555555555555","net":"ws","tls":"tls","pinSHA256":"{}","pinsha256":"{}"}}"#,
+        "aa".repeat(32),
+        "bb".repeat(32)
+    ));
+    assert!(vmess::parse_uri(&dup_pin_case).is_err(), "pinSHA256 + pinsha256 alias duplicate must fail");
+
+    let dup_insecure_alias = encode_vmess(
+        r#"{"v":"2","add":"vmess.example","port":2053,"id":"11111111-2222-3333-4444-555555555555","net":"ws","allowInsecure":false,"skip-cert-verify":false}"#,
+    );
+    assert!(vmess::parse_uri(&dup_insecure_alias).is_err(), "allowInsecure + skip-cert-verify alias duplicate must fail");
+
+    // 2. VMess v2 JSON unsupported non-empty alpn / fp must fail (empty still allowed).
+    let vmess_alpn = encode_vmess(
+        r#"{"v":"2","add":"vmess.example","port":2053,"id":"11111111-2222-3333-4444-555555555555","net":"ws","tls":"tls","alpn":"h2"}"#,
+    );
+    assert!(vmess::parse_uri(&vmess_alpn).is_err(), "VMess non-empty alpn must fail");
+    let vmess_fp = encode_vmess(
+        r#"{"v":"2","add":"vmess.example","port":2053,"id":"11111111-2222-3333-4444-555555555555","net":"ws","tls":"tls","fp":"madeUp"}"#,
+    );
+    assert!(vmess::parse_uri(&vmess_fp).is_err(), "VMess non-empty fp must fail");
+    let vmess_empty_alpn_fp = encode_vmess(
+        r#"{"v":"2","add":"vmess.example","port":2053,"id":"11111111-2222-3333-4444-555555555555","net":"ws","tls":"tls","alpn":"","fp":""}"#,
+    );
+    assert!(vmess::parse_uri(&vmess_empty_alpn_fp).is_ok(), "VMess empty alpn/fp should still parse");
+
+    // 3. VMess edit/display URI: malformed tls, non-TLS + sni/pin, unsupported alpn/fp must fail.
+    assert!(link::parse("vmess://vmess.example:2053?tls=malformed&sni=ws.example.net").is_err());
+    assert!(link::parse("vmess://vmess.example:2053?tls=0&sni=ws.example.net").is_err());
+    assert!(link::parse("vmess://vmess.example:2053?sni=ws.example.net").is_err());
+    assert!(link::parse("vmess://vmess.example:2053?tls=1&alpn=h2").is_err());
+    assert!(link::parse("vmess://vmess.example:2053?tls=1&fp=madeUp").is_err());
+    assert!(link::parse("vmess://vmess.example:2053?type=none&headerType=none").is_err());
+    // Valid WSS display URI + valid UUID@ display URI still work.
+    let ok_wss = link::parse("vmess://11111111-2222-3333-4444-555555555555@vmess.example:2053?net=ws&scy=auto&tls=1&sni=ws.example.net").unwrap();
+    assert_eq!(ok_wss.tls, Some(true));
+    assert_eq!(ok_wss.uuid.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+
+    // 4. VMess plaintext summary must NOT imply encryption when scy=none/zero.
+    for scy in ["none", "zero"] {
+        let plain = encode_vmess(&format!(
+            r#"{{"v":"2","add":"vmess.example","port":2053,"id":"11111111-2222-3333-4444-555555555555","net":"ws","scy":"{scy}","tls":""}}"#
+        ));
+        let parsed = vmess::parse_uri(&plain).unwrap();
+        assert!(parsed.summary.contains("无加密"), "summary for scy={scy} should state 无加密: {}", parsed.summary);
+    }
+
+    // 5. Trojan / TUIC / AnyTLS / HY2 / VLESS unsupported non-empty params & alias duplicates.
+    assert!(link::parse("trojan://pw@t.example:443?alpn=h2").is_err());
+    assert!(link::parse("trojan://pw@t.example:443?fp=madeUp").is_err());
+    assert!(link::parse("trojan://pw@t.example:443?headerType=http").is_err());
+    assert!(link::parse("trojan://pw@t.example:443?sni=a.example&peer=b.example").is_err());
+    assert!(link::parse("trojan://pw@t.example:443?allowInsecure=0&insecure=0").is_err());
+    assert!(link::parse("trojan://pw@t.example:443?alpn=&fp=&headerType=none").is_ok());
+    assert!(link::parse("anytls://pw@a.example:9443?insecure=0&allowInsecure=0").is_err());
+    assert!(link::parse("hy2://pw@h.example:443?insecure=0&allowInsecure=0").is_err());
+    assert!(link::parse("tuic://11111111-2222-3333-4444-555555555555:pw@t.example:8443?allow_insecure=0&insecure=0").is_err());
+    assert!(link::parse("tuic://11111111-2222-3333-4444-555555555555:pw@t.example:8443?reduce_rtt=1").is_err());
+    assert!(link::parse("tuic://11111111-2222-3333-4444-555555555555:pw@t.example:8443?reduce_rtt=0").is_ok());
+
+    // 6. Rule-line parser must reject duplicate keys/aliases and invalid VMess tls values.
+    assert!(ManagedSpec::parse_rule_line("vmess vmess.example 2053 uuid=11111111-2222-3333-4444-555555555555 scy=auto wspath=%2F tls=1 tls=0").is_none());
+    assert!(ManagedSpec::parse_rule_line("vmess vmess.example 2053 uuid=11111111-2222-3333-4444-555555555555 scy=auto wspath=%2F tls=malformed").is_none());
+    assert!(ManagedSpec::parse_rule_line("trojan t.example 443 auth=pw sni=a.example sni=b.example").is_none());
+    assert!(ManagedSpec::parse_rule_line("hysteria2 h.example 443 auth=pw obfs=salamander obfs_password=a obfs-password=b").is_none());
+    assert!(ManagedSpec::parse_rule_line(&format!("hysteria2 h.example 443 auth=pw pin={} pinSHA256={}", "aa".repeat(32), "bb".repeat(32))).is_none());
+    assert!(ManagedSpec::parse_rule_line("anytls a.example 9443 auth=pw auth=pw2").is_none());
+    assert!(ManagedSpec::parse_rule_line("ss2022 s.example 8388 method=2022-blake3-aes-128-gcm auth=AAAAAAAAAAAAAAAAAAAAAA%3D%3D auth=BBBBBBBBBBBBBBBBBBBBBB%3D%3D").is_none());
+    assert!(ManagedSpec::parse_rule_line("tuic t.example 8443 uuid=11111111-2222-3333-4444-555555555555 auth=pw cc=bbr cc=cubic").is_none());
+    assert!(ManagedSpec::parse_rule_line("vless v.example 8443 uuid=11111111-2222-3333-4444-555555555555 sni=s.example pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fp=chrome fp=firefox").is_none());
+}

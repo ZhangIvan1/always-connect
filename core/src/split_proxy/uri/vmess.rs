@@ -5,8 +5,8 @@ use std::net::Ipv4Addr;
 
 use super::{
     base64_decode, base64_encode_std, check_uri_bounds, is_valid_host, is_valid_sni,
-    normalize_pin_sha256, normalize_uuid, parse_host_port, parse_query_unique, percent_decode,
-    percent_encode, MAX_FIELD_BYTES,
+    normalize_pin_sha256, normalize_uuid, parse_host_port, parse_query_unique, parse_rule_fields,
+    parse_strict_json_object, percent_decode, percent_encode, MAX_FIELD_BYTES,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -77,11 +77,22 @@ pub(crate) fn valid_ws_host(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-pub fn summary(host: &str, port: u16, tls: bool, sni: Option<&str>, pin: bool) -> String {
-    let mut parts = vec![
-        if tls { "VMess-WSS（TLS）" } else { "VMess-WS（无外层 TLS）" }.to_owned(),
-        format!("{host}:{port}"),
-    ];
+pub fn summary(
+    host: &str,
+    port: u16,
+    tls: bool,
+    security: &str,
+    sni: Option<&str>,
+    pin: bool,
+) -> String {
+    let proto = if tls {
+        "VMess-WSS（TLS）"
+    } else if matches!(security, "none" | "zero") {
+        "VMess-WS（明文，无加密）"
+    } else {
+        "VMess-WS（无外层 TLS）"
+    };
+    let mut parts = vec![proto.to_owned(), format!("{host}:{port}")];
     if tls {
         if let Some(sni) = sni.filter(|s| !s.eq_ignore_ascii_case(host)) {
             parts.push(format!("SNI {sni}"));
@@ -159,18 +170,31 @@ pub fn parse_uri(input: &str) -> Result<ParsedVmessWs, String> {
     if decoded.len() > 8192 {
         return Err("VMess 配置过长".into());
     }
-    let value: serde_json::Value = serde_json::from_str(&decoded)
-        .map_err(|_| "VMess 链接不是有效的 JSON v2 格式".to_string())?;
-    let obj = value.as_object().ok_or_else(|| "VMess 链接格式不对".to_string())?;
+    let obj = parse_strict_json_object(&decoded)?;
+    let obj = &obj;
 
-    // Reject unknown security-sensitive keys rather than silently dropping them.
+    // Reject unknown keys and case/alias collisions rather than silently dropping them.
     const ALLOWED: &[&str] = &[
         "v", "ps", "add", "port", "id", "aid", "scy", "net", "type", "host", "path",
         "tls", "sni", "alpn", "fp", "pinSHA256", "pinsha256", "allowInsecure", "skip-cert-verify",
     ];
+    let mut seen_lower = std::collections::HashSet::new();
     for key in obj.keys() {
         if !ALLOWED.contains(&key.as_str()) {
             return Err(format!("不支持：VMess 字段 {key}"));
+        }
+        if !seen_lower.insert(key.to_ascii_lowercase()) {
+            return Err(format!("参数 {key} 重复出现"));
+        }
+    }
+    if obj.contains_key("allowInsecure") && obj.contains_key("skip-cert-verify") {
+        return Err("参数 allowInsecure / skip-cert-verify 重复出现".into());
+    }
+    for unsupported in ["alpn", "fp"] {
+        if let Some(val) = json_string_field(obj, unsupported)? {
+            if !val.trim().is_empty() {
+                return Err(format!("不支持：VMess 字段 {unsupported}={val}"));
+            }
         }
     }
 
@@ -262,7 +286,7 @@ pub fn parse_uri(input: &str) -> Result<ParsedVmessWs, String> {
         .filter(|s| !s.is_empty());
 
     Ok(ParsedVmessWs {
-        summary: summary(&host, port, tls, sni.as_deref(), pin.is_some()),
+        summary: summary(&host, port, tls, &security, sni.as_deref(), pin.is_some()),
         host,
         port,
         uuid: Some(uuid),
@@ -285,9 +309,17 @@ fn parse_display_uri(rest: &str) -> Result<ParsedVmessWs, String> {
         }
         None => (rest, None),
     };
-    let (host_port, query) = match rest.split_once('?') {
+    let (authority, query) = match rest.split_once('?') {
         Some((hp, q)) => (hp.trim_end_matches('/'), Some(q)),
         None => (rest.trim_end_matches('/'), None),
+    };
+    let (uuid, host_port) = match authority.rsplit_once('@') {
+        Some(("", _)) => return Err("@ 前面的 UUID 是空的".into()),
+        Some((raw_u, hp)) => {
+            let decoded = percent_decode(raw_u).ok_or_else(|| "UUID 的百分号编码无效".to_string())?;
+            (Some(normalize_uuid(&decoded)?), hp)
+        }
+        None => (None, authority),
     };
     let (host, port) = parse_host_port(host_port, 0)?;
     if port == 0 {
@@ -299,28 +331,74 @@ fn parse_display_uri(rest: &str) -> Result<ParsedVmessWs, String> {
     let mut tls = false;
     let mut sni = None;
     let mut pin = None;
+    let mut seen_type = false;
     for (k, v) in parse_query_unique(query)? {
+        let lower = v.to_ascii_lowercase();
         match k.to_ascii_lowercase().as_str() {
-            "scy" => security = valid_security(&v)?,
-            "host" if !v.is_empty() => ws_host = Some(valid_ws_host(&v)?),
-            "path" if !v.is_empty() => ws_path = Some(valid_ws_path(&v)?),
-            "tls" => tls = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "tls"),
-            "sni" if !v.is_empty() => {
-                if !is_valid_sni(&v) { return Err("sni 必须是有效的域名".into()); }
-                sni = Some(v);
+            "net" => {
+                if !matches!(lower.as_str(), "" | "ws") {
+                    return Err(format!("不支持：net={v}（VMess 仅支持 WebSocket：net=ws）"));
+                }
             }
-            "pinsha256" if !v.is_empty() => pin = Some(normalize_pin_sha256(&v)?),
+            "type" | "headertype" => {
+                if seen_type {
+                    return Err("参数 type / headerType 重复出现".into());
+                }
+                seen_type = true;
+                if !matches!(lower.as_str(), "" | "none") {
+                    return Err(format!("不支持：{k}={v}"));
+                }
+            }
+            "alpn" | "fp" => {
+                if !v.trim().is_empty() {
+                    return Err(format!("不支持：{k}={v}"));
+                }
+            }
+            "scy" => security = valid_security(&v)?,
+            "host" => {
+                if !v.is_empty() {
+                    ws_host = Some(valid_ws_host(&v)?);
+                }
+            }
+            "path" => {
+                if !v.is_empty() {
+                    ws_path = Some(valid_ws_path(&v)?);
+                }
+            }
+            "tls" => {
+                tls = match lower.as_str() {
+                    "" | "0" | "false" | "none" => false,
+                    "1" | "true" | "tls" => true,
+                    _ => return Err(format!("不支持：tls={v}（仅支持 1/true/tls 或 0/false/none）")),
+                };
+            }
+            "sni" => {
+                if !v.is_empty() {
+                    if !is_valid_sni(&v) {
+                        return Err("sni 必须是有效的域名".into());
+                    }
+                    sni = Some(v);
+                }
+            }
+            "pinsha256" => {
+                if !v.is_empty() {
+                    pin = Some(normalize_pin_sha256(&v)?);
+                }
+            }
             _ => return Err(format!("不支持：{k}")),
         }
+    }
+    if !tls && (sni.is_some() || pin.is_some()) {
+        return Err("明文 WS（未开 TLS）不能同时设置 sni 或 pinSHA256".into());
     }
     if tls && host.parse::<Ipv4Addr>().is_ok() && sni.is_none() && pin.is_none() {
         return Err("WSS 服务器写成 IP 且没填 sni 时，必须带 pinSHA256 证书指纹".into());
     }
     Ok(ParsedVmessWs {
-        summary: summary(&host, port, tls, sni.as_deref(), pin.is_some()),
+        summary: summary(&host, port, tls, &security, sni.as_deref(), pin.is_some()),
         host,
         port,
-        uuid: None,
+        uuid,
         security,
         ws_host,
         ws_path,
@@ -378,15 +456,27 @@ impl VmessWsSpec {
         let port = parts.next()?.parse::<u16>().ok().filter(|p| *p > 0)?;
         let (mut uuid, mut security, mut ws_host, mut ws_path, mut tls, mut sni, mut pin) =
             (None, "auto".to_owned(), None, "/".to_owned(), false, None, None);
-        for field in parts {
-            let (k, raw) = field.split_once('=')?;
-            let v = percent_decode(raw)?;
+        let fields = parse_rule_fields(parts, |k| match k {
+            "uuid" => Some("uuid"),
+            "scy" => Some("scy"),
+            "wshost" => Some("wshost"),
+            "wspath" => Some("wspath"),
+            "tls" => Some("tls"),
+            "sni" => Some("sni"),
+            "pin" => Some("pin"),
+            _ => None,
+        })?;
+        for (k, v) in fields {
             match k {
                 "uuid" => uuid = Some(normalize_uuid(&v).ok()?),
                 "scy" => security = valid_security(&v).ok()?,
                 "wshost" => ws_host = Some(valid_ws_host(&v).ok()?),
                 "wspath" => ws_path = valid_ws_path(&v).ok()?,
-                "tls" if v == "1" => tls = true,
+                "tls" => match v.as_str() {
+                    "1" => tls = true,
+                    "0" => tls = false,
+                    _ => return None,
+                },
                 "sni" if is_valid_sni(&v) => sni = Some(v),
                 "pin" => pin = Some(normalize_pin_sha256(&v).ok()?),
                 _ => return None,

@@ -4,7 +4,7 @@ use std::fmt;
 
 use super::{
     base64_decode, check_uri_bounds, is_valid_host, parse_host_port, parse_query_unique,
-    percent_decode, percent_encode, MAX_FIELD_BYTES,
+    parse_rule_fields, percent_decode, percent_encode, MAX_FIELD_BYTES,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -171,9 +171,12 @@ impl Ss2022Spec {
         if !is_valid_host(&host) { return None; }
         let port = parts.next()?.parse::<u16>().ok().filter(|p| *p > 0)?;
         let (mut method, mut password) = (None, None);
-        for field in parts {
-            let (k, raw) = field.split_once('=')?;
-            let v = percent_decode(raw)?;
+        let fields = parse_rule_fields(parts, |k| match k {
+            "method" => Some("method"),
+            "auth" => Some("auth"),
+            _ => None,
+        })?;
+        for (k, v) in fields {
             match k {
                 "method" => {
                     let m = v.to_ascii_lowercase();

@@ -581,3 +581,54 @@ fn five_new_protocols_redact_by_default_and_round_trip_full() {
         assert_eq!(parsed.kind.as_str(), p.kind);
     }
 }
+
+#[test]
+fn share_parse_rejects_malformed_duplicate_and_unsupported_links() {
+    use crate::split_proxy::uri::base64_encode_std;
+    let dup_vmess = format!(
+        "vmess://{}",
+        base64_encode_std(
+            br#"{"v":"2","add":"vmess.example","port":"2053","id":"11111111-2222-3333-4444-555555555555","net":"ws","tls":"tls","tls":""}"#
+        )
+    );
+    let toml = format!(
+        r#"[file]
+kind = "alwaysconnect-share"
+format = 2
+
+[[proxy]]
+name = "dup-vmess"
+link = "{dup_vmess}"
+rules = ["a.example"]
+
+[[proxy]]
+name = "bad-vmess-tls"
+link = "vmess://{{uuid}}@{{host}}:2053?tls=malformed&sni=ws.example.net"
+rules = ["b.example"]
+
+[[proxy]]
+name = "trojan-alpn"
+link = "trojan://{{password}}@{{host}}:443?alpn=h2"
+rules = ["c.example"]
+
+[[proxy]]
+name = "trojan-fp"
+link = "trojan://{{password}}@{{host}}:443?fp=madeUp"
+rules = ["d.example"]
+
+[[proxy]]
+name = "trojan-alias"
+link = "trojan://{{password}}@{{host}}:443?sni=a.example&peer=b.example"
+rules = ["e.example"]
+
+[[proxy]]
+name = "valid-vmess"
+link = "vmess://{{uuid}}@{{host}}:2053?net=ws&scy=auto&tls=1&sni={{sni}}"
+rules = ["f.example"]
+"#
+    );
+    let parsed = parse(&toml).unwrap();
+    assert_eq!(parsed.proxies.len(), 1, "only valid-vmess should survive: {:?}", parsed.proxies);
+    assert_eq!(parsed.proxies[0].name, "valid-vmess");
+    assert_eq!(parsed.skipped.len(), 5, "all 5 invalid/unsupported links must be skipped: {:?}", parsed.skipped);
+}

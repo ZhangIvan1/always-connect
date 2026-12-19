@@ -5,7 +5,8 @@ use std::net::Ipv4Addr;
 
 use super::{
     check_uri_bounds, is_valid_host, is_valid_sni, normalize_pin_sha256, parse_ports,
-    parse_query_unique, percent_decode, percent_encode, MAX_ECH_BYTES, MAX_FIELD_BYTES,
+    parse_query_unique, parse_rule_fields, percent_decode, percent_encode, MAX_ECH_BYTES,
+    MAX_FIELD_BYTES,
 };
 
 const DEFAULT_PORT: &str = "443";
@@ -175,6 +176,7 @@ pub fn parse_uri(input: &str) -> Result<ParsedHysteria, String> {
     let mut up_mbps: Option<u32> = None;
     let mut down_mbps: Option<u32> = None;
     let mut hop_secs: Option<u32> = None;
+    let mut seen_insecure = false;
 
     for (key, val) in parse_query_unique(query_raw)? {
         match key.to_ascii_lowercase().as_str() {
@@ -191,13 +193,19 @@ pub fn parse_uri(input: &str) -> Result<ParsedHysteria, String> {
                     pin_sha256 = Some(normalize_pin_sha256(&val)?);
                 }
             }
-            "insecure" | "allowinsecure" => match val.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" => {
-                    return Err("不支持跳过证书校验（insecure=1），自签证书请改用 pinSHA256 指纹".into());
+            "insecure" | "allowinsecure" => {
+                if seen_insecure {
+                    return Err("参数 insecure / allowInsecure 重复出现".into());
                 }
-                "" | "0" | "false" | "no" => {}
-                _ => return Err(format!("{key} 参数值无效：{val}")),
-            },
+                seen_insecure = true;
+                match val.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" => {
+                        return Err("不支持跳过证书校验（insecure=1），自签证书请改用 pinSHA256 指纹".into());
+                    }
+                    "" | "0" | "false" | "no" => {}
+                    _ => return Err(format!("{key} 参数值无效：{val}")),
+                }
+            }
             "obfs" => {
                 if !val.is_empty() {
                     let lower = val.to_ascii_lowercase();
@@ -307,13 +315,23 @@ impl HysteriaSpec {
         let mut down_mbps = None;
         let mut hop_secs = None;
 
-        for kv in parts {
-            let (k, raw_v) = kv.split_once('=')?;
-            let v = percent_decode(raw_v)?;
+        let fields = parse_rule_fields(parts, |k| match k {
+            "auth" => Some("auth"),
+            "sni" => Some("sni"),
+            "pin" | "pinSHA256" => Some("pin"),
+            "obfs" => Some("obfs"),
+            "obfs_password" | "obfs-password" => Some("obfs_password"),
+            "ech" => Some("ech"),
+            "upmbps" => Some("upmbps"),
+            "downmbps" => Some("downmbps"),
+            "hop" => Some("hop"),
+            _ => None,
+        })?;
+        for (k, v) in fields {
             match k {
                 "auth" if !v.is_empty() && v.len() <= MAX_FIELD_BYTES => auth = Some(v),
                 "sni" if is_valid_sni(&v) => sni = Some(v),
-                "pin" | "pinSHA256" => pin_sha256 = Some(normalize_pin_sha256(&v).ok()?),
+                "pin" => pin_sha256 = Some(normalize_pin_sha256(&v).ok()?),
                 "obfs" => {
                     let lower = v.to_ascii_lowercase();
                     if lower != "salamander" && lower != "gecko" {
@@ -321,7 +339,7 @@ impl HysteriaSpec {
                     }
                     obfs = Some(lower);
                 }
-                "obfs_password" | "obfs-password" if !v.is_empty() && v.len() <= MAX_FIELD_BYTES => {
+                "obfs_password" if !v.is_empty() && v.len() <= MAX_FIELD_BYTES => {
                     obfs_password = Some(v);
                 }
                 "ech" if !v.is_empty() && v.len() <= MAX_ECH_BYTES && v.bytes().all(|b| b.is_ascii_graphic()) => {
