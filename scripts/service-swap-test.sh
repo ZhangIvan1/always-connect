@@ -389,6 +389,82 @@ chmod 700 "$T5D/installed/ApplicationSupport/AlwaysConnect/install-rollback"
 printf 'wrong-marker\n' > "$T5D/installed/ApplicationSupport/AlwaysConnect/install-rollback/active"
 check "tampered rollback marker is rejected" '! /bin/bash "$T5D/driver.sh" check-rollback-valid && ! /bin/bash "$T5D/driver.sh" check-rollback-restore'
 
+# 6a. Overlapping install while an earlier from_service=1 swap has NOT completed yet:
+#     v1 is on disk -> round 1 (from_service=1) installs v2 (swap pending, v1 in rollback)
+#     -> round 2 (from_service=1) installs v3 -> round 2 async swap fails -> MUST restore v1 (NOT v2)!
+T6A="$WORK/case-overlap-async-fail"
+setup_install_fixture "$T6A" 1
+# Round 1 stages v2 payload
+printf 'mid-helper' > "$T6A/app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
+printf 'mid-oc' > "$T6A/app/Contents/Resources/openconnect/bin/openconnect"
+printf 'mid-proxy' > "$T6A/app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy"
+sed -i '' 's/0\.8\.0/0.8.0-rc1/' "$T6A/app/Contents/Info.plist"
+check "overlapping round 1 (from_service=1) installs v2 and queues swap" '/bin/bash "$T6A/driver.sh" install-from-service'
+check "round 1 leaves v2 on disk and v1 in install-rollback" \
+    '[ "$(cat "$T6A/installed/PrivilegedHelperTools/$LABEL")" = mid-helper ] && [ "$(cat "$T6A/installed/ApplicationSupport/AlwaysConnect/install-rollback/bin")" = old-helper ]'
+# Before round 1 swap runs, round 2 installs v3!
+printf 'v3-helper' > "$T6A/app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
+printf 'v3-oc' > "$T6A/app/Contents/Resources/openconnect/bin/openconnect"
+printf 'v3-proxy' > "$T6A/app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy"
+sed -i '' 's/0\.8\.0-rc1/0.8.0/' "$T6A/app/Contents/Info.plist"
+check "overlapping round 2 (from_service=1) installs v3 without destroying v1 rollback" '/bin/bash "$T6A/driver.sh" install-from-service'
+check "round 2 cancels prior pending swap job and preserves original v1 in rollback" \
+    'grep -q "bootout system/com.alwaysconnect.app.service-swap" "$T6A/state/calls.log" && [ "$(cat "$T6A/installed/PrivilegedHelperTools/$LABEL")" = v3-helper ] && [ "$(cat "$T6A/installed/ApplicationSupport/AlwaysConnect/install-rollback/bin")" = old-helper ] && [ "$(cat "$T6A/installed/ApplicationSupport/AlwaysConnect/install-rollback/eng/bin/alwaysconnect-proxy")" = old-proxy ] && [ "$(cat "$T6A/installed/ApplicationSupport/AlwaysConnect/install-rollback/ver")" = 0.7.99 ]'
+SWAP_BIN_6A=$(plutil -extract ProgramArguments.1 raw -o - "$(cat "$T6A/state/swap-plist.path")")
+printf '3' > "$T6A/state/kick-fails"
+check "round 2 async swap failure rolls back all the way to original confirmed v1 (not unverified v2)" \
+    '! /bin/bash "$SWAP_BIN_6A" swap 2>/dev/null && [ "$(cat "$T6A/installed/PrivilegedHelperTools/$LABEL")" = old-helper ] && [ "$(cat "$T6A/installed/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect")" = old-oc ] && [ "$(cat "$T6A/installed/ApplicationSupport/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy")" = old-proxy ] && [ "$(cat "$T6A/installed/ApplicationSupport/AlwaysConnect/installed-version")" = 0.7.99 ] && [ "$(cat "$T6A/installed/LaunchDaemons/$LABEL.plist")" = old-plist ] && [ "$(cat "$T6A/state/kickstarted-plist")" = old-plist ] && [ -f "$T6A/installed/ApplicationSupport/AlwaysConnect-hysteria-client/bin/hysteria" ] && [ ! -e "$T6A/installed/ApplicationSupport/AlwaysConnect/install-rollback" ]'
+
+# 6b. Overlapping direct install (from_service=0) while an earlier from_service=1 swap is pending:
+#     if direct install fails, it restores original confirmed v1 and restarts v1 service.
+T6B="$WORK/case-overlap-direct-fail"
+setup_install_fixture "$T6B" 1
+printf 'mid-helper' > "$T6B/app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
+printf 'mid-proxy' > "$T6B/app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy"
+check "round 1 (from_service=1) leaves pending swap before direct install" '/bin/bash "$T6B/driver.sh" install-from-service'
+printf 'v3-helper' > "$T6B/app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
+printf 'v3-proxy' > "$T6B/app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy"
+printf '10' > "$T6B/state/boot-fails"
+check "overlapping from_service=0 failure restores original v1 instead of mid-helper" \
+    '! /bin/bash "$T6B/driver.sh" install-direct 2>/dev/null && [ "$(cat "$T6B/installed/PrivilegedHelperTools/$LABEL")" = old-helper ] && [ "$(cat "$T6B/installed/ApplicationSupport/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy")" = old-proxy ] && [ "$(cat "$T6B/installed/LaunchDaemons/$LABEL.plist")" = old-plist ] && [ "$(cat "$T6B/state/kickstarted-plist")" = old-plist ] && [ -f "$T6B/installed/ApplicationSupport/AlwaysConnect-hysteria-client/bin/hysteria" ]'
+
+# 6c. Interrupted mid-swap (only bin+oc swapped before SIGKILL; eng+plist+ver still v1 on disk):
+#     subsequent install preserves bin+oc v1 backup, captures remaining eng+plist+ver v1, and rolls back cleanly on failure.
+T6C="$WORK/case-partial-interrupt"
+setup_install_fixture "$T6C" 1
+RB6C="$T6C/installed/ApplicationSupport/AlwaysConnect/install-rollback"
+mkdir -p "$RB6C"
+chmod 700 "$RB6C"
+printf 'install-rollback-v1\n' > "$RB6C/active"
+chmod 600 "$RB6C/active"
+mv "$T6C/installed/PrivilegedHelperTools/$LABEL" "$RB6C/bin"
+mv "$T6C/installed/PrivilegedHelperTools/AlwaysConnect-openconnect" "$RB6C/oc"
+printf 'half-v2-helper' > "$T6C/installed/PrivilegedHelperTools/$LABEL"
+mkdir -p "$T6C/installed/PrivilegedHelperTools/AlwaysConnect-openconnect/bin"
+printf 'half-v2-oc' > "$T6C/installed/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect"
+rm -f "$T6C/state/loaded-plist"
+printf '3' > "$T6C/state/kick-fails"
+check "recovery after partial mid-swap interruption restores full consistent v1 and restarts old service" \
+    '! /bin/bash "$T6C/driver.sh" install-direct 2>/dev/null && [ "$(cat "$T6C/installed/PrivilegedHelperTools/$LABEL")" = old-helper ] && [ "$(cat "$T6C/installed/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect")" = old-oc ] && [ "$(cat "$T6C/installed/ApplicationSupport/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy")" = old-proxy ] && [ "$(cat "$T6C/installed/LaunchDaemons/$LABEL.plist")" = old-plist ] && [ "$(cat "$T6C/state/kickstarted-plist")" = old-plist ]'
+
+# 6d. Corrupted/incomplete leftover rollback dir (no active marker, non-symlink) must NOT permanently block future installs,
+#     whereas a symlinked rollback dir MUST still be rejected without touching its target.
+T6D="$WORK/case-stale-rollback-unblock"
+setup_install_fixture "$T6D" 1
+mkdir -p "$T6D/installed/ApplicationSupport/AlwaysConnect/install-rollback"
+printf 'garbage' > "$T6D/installed/ApplicationSupport/AlwaysConnect/install-rollback/partial"
+chmod 700 "$T6D/installed/ApplicationSupport/AlwaysConnect/install-rollback"
+check "incomplete leftover rollback dir without active marker is safely replaced and does not block install" \
+    '/bin/bash "$T6D/driver.sh" install-direct && [ "$(cat "$T6D/installed/PrivilegedHelperTools/$LABEL")" = new-helper ] && [ ! -e "$T6D/installed/ApplicationSupport/AlwaysConnect/install-rollback" ]'
+
+T6E="$WORK/case-symlink-rollback-blocks-install"
+setup_install_fixture "$T6E" 1
+mkdir -p "$T6E/external-keep"
+printf 'untouched' > "$T6E/external-keep/file"
+ln -s "$T6E/external-keep" "$T6E/installed/ApplicationSupport/AlwaysConnect/install-rollback"
+check "symlinked install-rollback still blocks install and leaves external target untouched" \
+    '! /bin/bash "$T6E/driver.sh" install-direct 2>/dev/null && [ "$(cat "$T6E/external-keep/file")" = untouched ] && [ "$(cat "$T6E/installed/PrivilegedHelperTools/$LABEL")" = old-helper ]'
+
 check "README-GPL.txt in bundle-proxy-engine.sh never instructs sudo on user-writable app bundle" \
     '! grep -q "sudo /bin/bash.*dev-helper.sh" "$ROOT/scripts/bundle-proxy-engine.sh"'
 

@@ -95,6 +95,7 @@ ROLLBACK_DIR="$SUPPORT/install-rollback"
 # Root-private, fixed-slot rollback store (DESIGN §121.6): never reads
 # arbitrary paths from disk; restores only the five fixed installed targets.
 valid_rollback_dir() {
+    local slot
     [ -n "${SUPPORT:-}" ] && [ -d "$SUPPORT" ] && [ ! -L "$SUPPORT" ] || return 1
     [ "$(stat -f %Lp "$SUPPORT" 2>/dev/null)" = "700" ] || return 1
     [ -d "$ROLLBACK_DIR" ] && [ ! -L "$ROLLBACK_DIR" ] || return 1
@@ -107,6 +108,20 @@ valid_rollback_dir() {
         [ "$(stat -f %u "$ROLLBACK_DIR" 2>/dev/null)" = "0" ] || return 1
         [ "$(stat -f %u "$ROLLBACK_DIR/active" 2>/dev/null)" = "0" ] || return 1
     fi
+    for slot in bin oc eng plist ver; do
+        [ ! -L "$ROLLBACK_DIR/$slot" ] && [ ! -L "$ROLLBACK_DIR/$slot.absent" ] || return 1
+        if [ -e "$ROLLBACK_DIR/$slot" ] && [ -e "$ROLLBACK_DIR/$slot.absent" ]; then
+            return 1
+        fi
+        if [ "$(id -u)" -eq 0 ]; then
+            if [ -e "$ROLLBACK_DIR/$slot" ] && [ "$(stat -f %u "$ROLLBACK_DIR/$slot" 2>/dev/null)" != "0" ]; then
+                return 1
+            fi
+            if [ -e "$ROLLBACK_DIR/$slot.absent" ] && [ "$(stat -f %u "$ROLLBACK_DIR/$slot.absent" 2>/dev/null)" != "0" ]; then
+                return 1
+            fi
+        fi
+    done
 }
 
 cleanup_rollback_dir() {
@@ -310,7 +325,24 @@ prepare_rollback_dir() {
     [ -n "${SUPPORT:-}" ] && [ ! -L "$SUPPORT" ] || return 1
     install -d -o root -g wheel -m 700 "$SUPPORT"
     [ ! -L "$ROLLBACK_DIR" ] || return 1
-    rm -rf "$ROLLBACK_DIR"
+    # If an earlier deferred/interrupted update left a verified rollback backup
+    # of the last confirmed working installation, keep those slot backups intact
+    # so a second overlapping install cannot overwrite them with an unverified build,
+    # and cancel any pending swap job from the earlier round before touching files.
+    if valid_rollback_dir; then
+        launchctl bootout "system/$SWAP_LABEL" 2>/dev/null || true
+        [ ! -L "$SWAP_PLIST" ] && rm -f "$SWAP_PLIST" || true
+        [ ! -L "$SWAP_SCRIPT" ] && rm -f "$SWAP_SCRIPT" || true
+        return 0
+    fi
+    # A leftover non-symlink directory that failed validation (e.g. interrupted
+    # before writing the active marker) must not permanently block future installs.
+    if [ -e "$ROLLBACK_DIR" ]; then
+        if [ "$(id -u)" -eq 0 ] && [ "$(stat -f %u "$ROLLBACK_DIR" 2>/dev/null)" != "0" ]; then
+            return 1
+        fi
+        rm -rf "$ROLLBACK_DIR"
+    fi
     install -d -o root -g wheel -m 700 "$ROLLBACK_DIR"
     printf 'install-rollback-v1\n' > "$ROLLBACK_DIR/active"
     chown root:wheel "$ROLLBACK_DIR/active"
@@ -321,9 +353,10 @@ rollback_install_components() {
     if [ "${from_service:-0}" = 0 ]; then
         stop_service >/dev/null 2>&1 || true
     fi
-    restore_from_rollback || true
+    local restored=0
+    restore_from_rollback && restored=1 || true
     cleanup_install_stage
-    if [ "${from_service:-0}" = 0 ] && [ "${stopped_old_service:-0}" = 1 ] && [ -f "$PLIST" ]; then
+    if [ "${from_service:-0}" = 0 ] && { [ "${stopped_old_service:-0}" = 1 ] || [ "$restored" = 1 ]; } && [ -f "$PLIST" ]; then
         start_service >/dev/null 2>&1 && kickstart_service >/dev/null 2>&1 || true
     fi
 }
@@ -412,7 +445,11 @@ EOF
 swap_one_slot() {
     local slot="$1" src_path="$2" dst_path="$3"
     [ ! -L "$ROLLBACK_DIR/$slot" ] && [ ! -L "$ROLLBACK_DIR/$slot.absent" ] || return 1
-    if [ -e "$dst_path" ]; then
+    # Preserve an existing verified backup from an unfinished earlier update
+    # instead of replacing it with the unverified target currently on disk.
+    if [ -e "$ROLLBACK_DIR/$slot" ] || [ -f "$ROLLBACK_DIR/$slot.absent" ]; then
+        rm -rf "$dst_path"
+    elif [ -e "$dst_path" ]; then
         mv "$dst_path" "$ROLLBACK_DIR/$slot" || return 1
     else
         : > "$ROLLBACK_DIR/$slot.absent" || return 1
