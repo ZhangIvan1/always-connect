@@ -1042,7 +1042,7 @@ impl Shared {
                     }
                     // The password goes in right after; wait out the quiet
                     // window before reporting AWAITING_APPROVAL so gateways
-                    // that need no phone confirmation never pop up the card (§118).
+                    // that need no phone confirmation never pop up the card (§120).
                     pushed = Some(Instant::now());
                     return StdinAction::Write(format!("{}\n{}\n", user_value, pass_value));
                 }

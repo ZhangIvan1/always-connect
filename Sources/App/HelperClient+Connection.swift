@@ -1,7 +1,7 @@
 import Foundation
 
 extension HelperClient {
-    /// Panel / Settings server switch (DESIGN.md §21.13, §118): select it,
+    /// Panel / Settings server switch (DESIGN.md §21.13, §120): select it,
     /// and when a session is up or being set up, finish disconnecting first
     /// then start a manual connection so an uncached server prepares its
     /// trusted gateway address while direct.

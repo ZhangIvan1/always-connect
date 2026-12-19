@@ -1,15 +1,15 @@
 import Foundation
 
 /// What the approval card shows, decided from the connection state
-/// alone (DESIGN.md §29.1, §118). Foundation only, so the contract runs
+/// alone (DESIGN.md §29.1, §120). Foundation only, so the contract runs
 /// in scripts/approval-prompt-test.sh without AppKit or a Helper.
 ///
 /// - approval: either engine confirmed a login is waiting on the phone
 ///   (password sent and the gateway stayed silent past the quiet window,
-///   §30.9, §118). Only this (or an expired phone approval) opens a card.
+///   §30.9, §120). Only this (or an expired phone approval) opens a card.
 /// - ownLogin: generic authenticating status before phone approval; never
 ///   opens a card (a VPN that needs no phone approval or fails before the
-///   tunnel must not raise a confirmation bubble, §118). Keeps an already
+///   tunnel must not raise a confirmation bubble, §120). Keeps an already
 ///   visible post-approval/expired card on unrelated status readbacks.
 /// - establishing: the login went through, the tunnel is being set up.
 /// - connected / ended / other: the wait is over one way or another.
@@ -102,7 +102,7 @@ struct ApprovalPromptTracker {
             return close(success: false)
         case .ownLogin:
             // Never open the phone-approval bubble before the engine actually
-            // enters awaitingApproval (§118). Keep an active post-approval or
+            // enters awaitingApproval (§120). Keep an active post-approval or
             // expiry card on unrelated status readbacks; if a waiting card was
             // up and the state left awaitingApproval without a reply, close it.
             guard let current = card else { return .none }
@@ -121,7 +121,7 @@ struct ApprovalPromptTracker {
             return .show(next)
         case .gatewayReply, .configuring:
             // Only update an existing phone-approval wait; a quick login that
-            // needed no phone approval never opens the bubble (§118).
+            // needed no phone approval never opens the bubble (§120).
             guard let previous = card else { return .none }
             let stage: Stage = signal == .configuring ? .configuring : .gatewayReply
             guard previous.stage != stage, !(previous.stage == .configuring && stage == .gatewayReply) else { return .none }

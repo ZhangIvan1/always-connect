@@ -71,7 +71,7 @@ struct ApprovalPromptTest {
             check(c7.request == 1, "count reset by disconnect")
         } else { check(false, "show after disconnect") }
 
-        // 5 own connection without phone approval: never shows the bubble (§118)
+        // 5 own connection without phone approval: never shows the bubble (§120)
         var o = T()
         check(o.handle(.newAttempt, now: at(0)) == .none, "new attempt does not show the bubble")
         check(o.handle(.ownLogin, now: at(3)) == .none, "authenticating before phone approval shows nothing")
