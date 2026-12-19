@@ -485,3 +485,19 @@ fn strict_uri_and_rule_rejections_cover_duplicates_aliases_and_unsupported_param
     assert!(ManagedSpec::parse_rule_line("tuic t.example 8443 uuid=11111111-2222-3333-4444-555555555555 auth=pw cc=bbr cc=cubic").is_none());
     assert!(ManagedSpec::parse_rule_line("vless v.example 8443 uuid=11111111-2222-3333-4444-555555555555 sni=s.example pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fp=chrome fp=firefox").is_none());
 }
+
+#[test]
+fn active_managed_specs_skips_unreferenced_nodes_and_keeps_fallbacks() {
+    let table = crate::split_proxy::Table::parse(&[
+        "proxy:0 trojan primary.example 443 auth=pw0 sni=primary.example",
+        "proxy:1 trojan backup.example 443 auth=pw1 sni=backup.example",
+        "proxy:2 trojan orphan.example 443 auth=pw2 sni=orphan.example",
+        "fallback:0:1",
+        "via:0:full:site.example",
+    ]);
+    assert_eq!(table.managed_specs().len(), 3);
+    let active = table.active_managed_specs();
+    assert!(active.contains_key(&0), "ruled primary must stay active");
+    assert!(active.contains_key(&1), "referenced fallback must stay active");
+    assert!(!active.contains_key(&2), "unreferenced orphan managed node must be skipped");
+}

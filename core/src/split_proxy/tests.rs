@@ -1431,17 +1431,18 @@ fn interop_with_managed_proxy_engine() {
     assert!(waiting.text.contains("本地网络"), "unexpected waiting text: {waiting:?}");
     assert!(manager.running_socks_for(&hy2_spec).is_none());
 
-    // Start shared process on path.
+    // Register specs on path -> starts in zero-child Standby until first use.
     let path = Some(("wifi", "router-a"));
     manager.sync_on_path(spec_map.clone(), routing.clone(), None, path, false);
-    let deadline = Instant::now() + Duration::from_secs(12);
-    loop {
-        if all_specs.iter().all(|(_, s, _)| manager.running_socks_for(s).is_some()) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "managed proxy engine did not bring all nodes ready");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert_eq!(manager.running_process_count(), 0, "unused managed engine must stay in Standby");
+    let (_ent, _warm_guard) = manager
+        .ensure_ready_for(0, Duration::from_secs(12))
+        .expect("on-demand start must bring all healthy nodes ready");
+    drop(_warm_guard);
+    assert!(
+        all_specs.iter().all(|(_, s, _)| manager.running_socks_for(s).is_some()),
+        "managed proxy engine did not bring all nodes ready"
+    );
 
     // Verify all 9 entrances share ONE sing-box child process (PID count == 1).
     assert_eq!(manager.running_process_count(), 1, "all managed nodes must share a single sing-box process");
@@ -1481,17 +1482,15 @@ fn interop_with_managed_proxy_engine() {
     assert!(manager.running_socks_for(&hy2_spec).is_none());
     assert_eq!(manager.running_process_count(), 0);
     manager.sync_on_path(spec_map, routing.clone(), None, Some(("wifi", "router-b")), false);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(replacement) = manager.running_socks_for(&trojan_spec) {
-            assert_ne!(replacement.port, before_socks.port);
-            let (mut stream, _) = open_through(&replacement, &Target::Ip(Ipv4Addr::LOCALHOST), tcp_origin.address.port()).unwrap();
-            round_trip(&mut stream, "");
-            break;
-        }
-        assert!(Instant::now() < deadline, "replacement engine did not become ready");
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    assert_eq!(manager.running_process_count(), 0, "post-loss sync starts in Standby");
+    let (rep_ent, _rep_guard) = manager
+        .ensure_ready_for(2, Duration::from_secs(10))
+        .expect("replacement engine did not become ready on demand");
+    let replacement = rep_ent.local;
+    assert_ne!(replacement.port, before_socks.port);
+    let (mut stream, _) = open_through(&replacement, &Target::Ip(Ipv4Addr::LOCALHOST), tcp_origin.address.port()).unwrap();
+    round_trip(&mut stream, "");
+    drop(_rep_guard);
 
     // 3. Trojan classified retry test:
     //    - 0x81 (cert) / 0x82 (auth) / 0x01 (unknown) MUST NOT retry tunnel
@@ -1520,6 +1519,10 @@ fn interop_with_managed_proxy_engine() {
         manager.sync_on_path(isolated_map.clone(), iso_relay.routing.clone(), None, path, false);
         let deadline = Instant::now() + Duration::from_secs(10);
         while manager.running_socks_for(&trojan_spec).is_none() {
+            let _ = manager.ensure_ready_for(0, Duration::from_secs(10));
+            if manager.running_socks_for(&trojan_spec).is_some() {
+                break;
+            }
             assert!(Instant::now() < deadline, "healthy node blocked by bad sibling node");
             std::thread::sleep(Duration::from_millis(50));
         }

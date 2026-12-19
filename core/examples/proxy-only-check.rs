@@ -459,14 +459,10 @@ mod macos {
             sni: Some("localhost".into()), pin_sha256: Some(pin), obfs: None, obfs_password: None,
             ech: None, up_mbps: None, down_mbps: None, hop_secs: None,
         });
-        let wait_ready = std::time::Instant::now() + Duration::from_secs(10);
-        while split_proxy::managed::shared().running_socks_for(&spec).is_none() {
-            if std::time::Instant::now() >= wait_ready {
-                session.stop();
-                return Err("managed proxy engine did not become ready".into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        let (_ent, _hy_guard) = split_proxy::managed::shared()
+            .ensure_ready_for(0, Duration::from_secs(10))
+            .map_err(|e| format!("managed proxy engine did not become ready: {e}"))?;
+        drop(_hy_guard);
         stage("hysteria2 proxy-only traffic");
         flush();
         let proxied = resolve(&format!("www.{SITE}"));

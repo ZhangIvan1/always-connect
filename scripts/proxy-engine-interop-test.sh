@@ -401,7 +401,7 @@ grep -q '^test result: ok. 1 passed; 0 failed;' "$WORK/results.log" || {
     echo "Expected exactly one completed interop suite" >&2
     exit 1
 }
-for marker in "PASS SGP-02" "PASS TRJ-02"; do
+for marker in "PASS SGP-02" "PASS SGP-06" "PASS TRJ-02"; do
     grep -q "$marker" "$WORK/results.log" || {
         echo "Missing expected interop milestone: $marker" >&2
         exit 1

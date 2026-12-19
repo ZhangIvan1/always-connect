@@ -2520,6 +2520,28 @@ refs = ["DESIGN §121.6", "L92"]
 notes = "切换统一引擎后 cases_proxy.rb 依赖 inputs/sing-box-test-server，但 host.py stage_inputs 未生成或投放该文件，且 regression_cli._mock_arguments 未放行 scripts/vm-tests/test_*.py 导致批量执行器报 Unsupported command。"
 
 [[case]]
+id = "SGP-06"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/proxy-engine-interop-test.sh"
+timeout_sec = 300
+title = "托管引擎按需加载、长连接/UDP 保活不被误关、零活跃流空闲释放与快速恢复"
+run = ["scripts/proxy-engine-interop-test.sh"]
+expect = [
+  "规则表未引用且非备用的孤立托管节点被 active_managed_specs 跳过；sync_on_path 冷启动零流量时保持 0 子进程待机（Standby）",
+  "首条匹配请求在工作线程单飞按需拉起唯一 alwaysconnect-proxy 进程并快速完成回显，不阻塞 TUN 主包循环；长连接 TCP 与活跃 UDP 会话跨过两倍空闲窗口期间进程不退、不断流",
+  "全部活跃流归零满空闲窗口后自动退出归还内存至 0 子进程且 0 Hz 唤醒；随后新请求透明按需重启并完成回显，主备切换与分类重试保持正常",
+]
+refs = ["DESIGN §121.7", "L92"]
+notes = "统一单引擎初版在冷启动与空闲期常驻 11.7–14.7 MiB 且多核下存在 quic-go/TLS 锁争抢。引入 GOMAXPROCS=1 + GOGC=50、按需启动与 0 Hz 安全空闲释放后以本用例防功能与长连接误关退化。"
+
+[[case]]
 id = "TRJ-03"
 feature = "split-proxy"
 type = "fault"

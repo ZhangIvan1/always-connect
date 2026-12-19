@@ -343,9 +343,6 @@ def vm_with_hysteria_fixture(scratch, udp_port: nil)
     vm_hysteria_server(scratch, port, fixture, udp_port: udp_port) do |log|
       vm_proxy_on
       address = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
-      wait_until(15, 'The managed proxy engine did not start for the fixture') do
-        vm_hysteria_client_pids.size == 1
-      end
       yield fixture, address, log
     end
   end
@@ -450,13 +447,11 @@ def case_hy_02(scratch)
 
     vm_hysteria_server(scratch, port, fixture) do |log, pid|
       vm_proxy_on
-      wait_until(15, 'The managed proxy engine did not start for the first server') do
-        vm_hysteria_client_pids.size == 1
-      end
       address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
       address = vm_hysteria_synthetic_address
+      https_exit = vm_proxy_https(scratch, HYSTERIA_TARGET, address, port: origin_port)
       observed[:baseline] = { server_pid: pid, address: address.to_s,
-                              curl_exit: vm_proxy_https(scratch, HYSTERIA_TARGET, address, port: origin_port),
+                              curl_exit: https_exit,
                               proxy: vm_hysteria_proxy_status, client_pids: vm_hysteria_client_pids }
       check(observed[:baseline][:client_pids].size == 1 && vm_hysteria_connection_times(log).any?,
             'Expected one authenticated managed proxy engine connected to the first server')
