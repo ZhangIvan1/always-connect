@@ -51,6 +51,10 @@ sha256_of() {
 
 command -v go >/dev/null 2>&1 || { echo "go toolchain is required to build the proxy engine" >&2; exit 1; }
 GO_ACTUAL=$(go version | awk '{print $3}' | sed 's/^go//')
+if [ "${PROXY_ENGINE_STRICT_GO:-0}" = "1" ] && [ "$GO_ACTUAL" != "$GO_VERSION" ]; then
+    echo "error: pinned Go version is $GO_VERSION (third_party/sing-box/VERSION), found go$GO_ACTUAL" >&2
+    exit 1
+fi
 
 CACHE_DIR=${PROXY_ENGINE_CACHE_DIR:-"$ROOT/.local-build/sing-box-cache"}
 mkdir -p "$CACHE_DIR"

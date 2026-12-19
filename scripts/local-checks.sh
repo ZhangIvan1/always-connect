@@ -199,11 +199,13 @@ check_app-notices() {
 RES=$REPO/.local-build/AlwaysConnect.app/Contents/Resources
 NOK=1
 for f in THIRD_PARTY_NOTICES.md RESPONSIBLE-USE.md LICENSE.txt third_party/rust-crates.txt third_party/licenses/LGPL-2.1.txt \
-         third_party/licenses/v2fly-domain-list-community.txt third_party/licenses/hysteria-MIT.txt; do [ -s "$RES/$f" ] || { echo "  missing $f"; NOK=0; }; done
-if [ -x "$RES/hysteria/bin/hysteria" ]; then
-  codesign --verify --strict "$RES/hysteria/bin/hysteria" || { echo "  hysteria codesign verify failed"; NOK=0; }
-  for f in VERSIONS licenses/hysteria/LICENSE.md; do
-    [ -s "$RES/hysteria/$f" ] || { echo "  missing hysteria/$f"; NOK=0; }; done
+         third_party/licenses/v2fly-domain-list-community.txt third_party/licenses/sing-box-GPL-3.0.txt; do [ -s "$RES/$f" ] || { echo "  missing $f"; NOK=0; }; done
+[ ! -e "$RES/hysteria" ] || { echo "  legacy hysteria directory must not exist in bundle"; NOK=0; }
+if [ -x "$RES/proxy-engine/bin/alwaysconnect-proxy" ]; then
+  codesign --verify --strict "$RES/proxy-engine/bin/alwaysconnect-proxy" || { echo "  proxy-engine codesign verify failed"; NOK=0; }
+  for f in VERSIONS SOURCES README-GPL.txt licenses/sing-box/LICENSE licenses/GPL-3.0.txt; do
+    [ -s "$RES/proxy-engine/$f" ] || { echo "  missing proxy-engine/$f"; NOK=0; }; done
+  grep -q "^sing-box .* https://" "$RES/proxy-engine/SOURCES" || { echo "  no sing-box source line"; NOK=0; }
 fi
 [ -x "$RES/openconnect/bin/alwaysconnect-gate" ] &&
   codesign --verify --strict "$RES/openconnect/bin/alwaysconnect-gate" &&

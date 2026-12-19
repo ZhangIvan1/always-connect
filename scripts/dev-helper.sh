@@ -31,6 +31,7 @@ LABEL=com.alwaysconnect.app.helper
 BIN=/Library/PrivilegedHelperTools/$LABEL
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 OCDIR=/Library/PrivilegedHelperTools/AlwaysConnect-openconnect
+ENGDIR="/Library/Application Support/AlwaysConnect-proxy-engine"
 HYDIR="/Library/Application Support/AlwaysConnect-hysteria-client"
 HYOLD=/Library/PrivilegedHelperTools/AlwaysConnect-hysteria
 HYRUN="/Library/Application Support/AlwaysConnect-hysteria"
@@ -240,19 +241,19 @@ install)
         chmod -R go-w "$OCDIR"
         echo "openconnect: $(head -2 "$OCDIR/VERSIONS" | tail -1)"
     fi
-    # The App's own pinned Hysteria2 client (DESIGN.md §七十), root-owned
-    # and readable/executable by nobody. The helper-tools directory can
-    # be private to root on a new install.
-    hy="$(cd "$(dirname "$src")/../.." && pwd)/Resources/hysteria"
-    if [ -x "$hy/bin/hysteria" ]; then
-        rm -rf "$HYDIR"
-        cp -R "$hy" "$HYDIR"
-        chown -R root:wheel "$HYDIR"
-        chmod -R go-w "$HYDIR"
-        chmod 755 "$HYDIR" "$HYDIR/bin" "$HYDIR/bin/hysteria"
-        rm -rf "$HYOLD"
-        echo "hysteria: $(head -1 "$HYDIR/VERSIONS" 2>/dev/null || echo installed)"
+    # The App's own pinned minimal sing-box proxy engine (spec/sing-box-proxy.md §6),
+    # root-owned and readable/executable by nobody. Also clean up legacy Hysteria2
+    # client binaries/runtime dirs from older installs (§7).
+    eng="$(cd "$(dirname "$src")/../.." && pwd)/Resources/proxy-engine"
+    if [ -x "$eng/bin/alwaysconnect-proxy" ]; then
+        rm -rf "$ENGDIR"
+        cp -R "$eng" "$ENGDIR"
+        chown -R root:wheel "$ENGDIR"
+        chmod -R go-w "$ENGDIR"
+        chmod 755 "$ENGDIR" "$ENGDIR/bin" "$ENGDIR/bin/alwaysconnect-proxy"
+        echo "proxy-engine: $(head -1 "$ENGDIR/VERSIONS" 2>/dev/null || echo installed)"
     fi
+    rm -rf "$HYDIR" "$HYOLD" "$HYRUN"
     # The engine's redacted openconnect output in helper.log is opt-in
     # (DESIGN.md §36.3): it still names the server and the user. Run
     # `sudo ALWAYSCONNECT_DEBUG_CHILD_OUTPUT=1 scripts/dev-helper.sh install`
@@ -343,7 +344,7 @@ uninstall)
     stop_service
     launchctl bootout "system/$SWAP_LABEL" 2>/dev/null || true
     rm -f "$PLIST" "$BIN" "$SWAP_PLIST" "$SWAP_SCRIPT"
-    rm -rf "$OCDIR" "$HYDIR" "$HYOLD" "$HYRUN"
+    rm -rf "$OCDIR" "$ENGDIR" "$HYDIR" "$HYOLD" "$HYRUN"
     echo "uninstalled (log kept in $LOGDIR)"
     ;;
 recover)

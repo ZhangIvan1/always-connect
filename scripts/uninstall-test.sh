@@ -34,6 +34,7 @@ setup() {
     H="$R/Users/someone"
     S="$R/Library/Application Support/AlwaysConnect"
     mkdir -p "$R/Library/LaunchDaemons" "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin" \
+        "$R/Library/Application Support/AlwaysConnect-proxy-engine/bin" \
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin" \
         "$R/Library/Application Support/AlwaysConnect-hysteria-client/bin" \
         "$R/Library/Application Support/AlwaysConnect-hysteria/run-abc" \
@@ -51,6 +52,7 @@ setup() {
         "$R/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper" \
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect" \
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate" "$S/egress.sock" \
+        "$R/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy" \
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria" \
         "$R/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria" \
         "$R/Library/Application Support/AlwaysConnect-hysteria/run-abc/config.json" \
@@ -87,6 +89,7 @@ system_and_user_files_gone() {
     gone "$R/Library/LaunchDaemons/com.alwaysconnect.app.network-fallback.plist"
     gone "$R/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"
     gone "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect"
+    gone "$R/Library/Application Support/AlwaysConnect-proxy-engine"
     gone "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria"
     gone "$R/Library/Application Support/AlwaysConnect-hysteria-client"
     gone "$R/Library/Application Support/AlwaysConnect-hysteria"
