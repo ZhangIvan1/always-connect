@@ -60,7 +60,9 @@ tar -xzOf "$TAR" "third-party-sources-$VERSION/SOURCES" > "$WORK/archive-SOURCES
 for ARCH in "${ARCHS[@]}"; do
     for KIND in openconnect proxy-engine; do
         LIST="$WORK/$ARCH/AlwaysConnect.app/Contents/Resources/$KIND/SOURCES"
-        if missing=$(grep -vxF -f "$WORK/archive-SOURCES" "$LIST"); then
+        BODY=$(tail -n +2 "$LIST" | awk 'NF')
+        [ -n "$BODY" ] || { echo "$ARCH $KIND SOURCES has no entries" >&2; exit 1; }
+        if missing=$(printf '%s\n' "$BODY" | grep -vxF -f "$WORK/archive-SOURCES"); then
             echo "$missing" >&2
             echo "the third-party source archive does not cover $ARCH $KIND (lines above)" >&2
             exit 1
