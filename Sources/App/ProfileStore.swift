@@ -313,10 +313,16 @@ struct AppSettings: Codable, Equatable {
     /// Keep the site lists (geosite:) current from their publisher
     /// (DESIGN.md §66.30). Nil = on.
     var siteListsAutoUpdate: Bool?
+    /// Whether the first-run setup wizard has been completed (including
+    /// skipping Cisco credentials for proxy-only use, DESIGN.md §119).
+    /// Nil in older settings; existing users with a saved username never
+    /// see the wizard again.
+    var wizardCompleted: Bool?
 
     var isSiteListsAutoUpdateOn: Bool { siteListsAutoUpdate ?? true }
     var isDropProtectionOn: Bool { dropProtection ?? true }
     var isApprovalCardOn: Bool { approvalCard ?? true }
+    var isWizardCompleted: Bool { wizardCompleted == true }
     var usesOwnConnection: Bool { connectionMode == "own" }
     /// 按网站分流 is on (the same switch as the own connection, §26.12).
     var splitOn: Bool { usesOwnConnection }

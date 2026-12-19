@@ -100,7 +100,7 @@ struct SettingsTabButton: View {
 
 /// Lets a drag on an empty part of the see-through title bar move the
 /// window.
-private struct WindowDragArea: NSViewRepresentable {
+struct WindowDragArea: NSViewRepresentable {
     final class DragView: NSView {
         override var mouseDownCanMoveWindow: Bool { true }
         override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }

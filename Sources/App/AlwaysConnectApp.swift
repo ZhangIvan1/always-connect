@@ -165,8 +165,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         HotkeyManager.shared.apply(ProfileStore.loadAppSettings())
-        // First run: no username stored yet -> show the wizard.
-        if ProfileStore.loadUsername() == nil {
+        // First run: no username stored and wizard not yet completed -> show the wizard.
+        if WizardLogic.shouldShowWizard(username: ProfileStore.loadUsername(),
+                                        wizardCompleted: ProfileStore.loadAppSettings().isWizardCompleted) {
             showWizard()
         }
     }
@@ -189,13 +190,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let view = WizardView(onDone: { [weak self] in
             self?.wizardWindow?.close()
         })
+        let size = WizardView.windowSize
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 480),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false)
         window.isReleasedWhenClosed = false
-        window.contentViewController = NSHostingController(rootView: view)
+        window.title = "欢迎使用 AlwaysConnect"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        let controller = NSHostingController(rootView: view)
+        controller.sizingOptions = []
+        window.contentViewController = controller
+        window.setContentSize(size)
         window.center()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
