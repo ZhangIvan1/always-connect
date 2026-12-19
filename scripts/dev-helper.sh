@@ -71,6 +71,15 @@ start_service() {
     launchctl bootstrap system "$PLIST"
 }
 
+kickstart_service() {
+    local i
+    for i in 1 2; do
+        launchctl kickstart "system/$LABEL" 2>/dev/null && return 0
+        sleep 1
+    done
+    launchctl kickstart "system/$LABEL"
+}
+
 # The swap of the service as a launchd job of its own (DESIGN.md §69.15).
 # When the service updates itself after the user's approval, it starts
 # this script, and launchd ends everything a service started once that
@@ -81,6 +90,66 @@ start_service() {
 SWAP_LABEL=com.alwaysconnect.app.service-swap
 SWAP_PLIST="$SUPPORT/service-swap.plist"
 SWAP_SCRIPT="$SUPPORT/service-swap.sh"
+ROLLBACK_DIR="$SUPPORT/install-rollback"
+
+# Root-private, fixed-slot rollback store (DESIGN §118.6): never reads
+# arbitrary paths from disk; restores only the five fixed installed targets.
+valid_rollback_dir() {
+    [ -n "${SUPPORT:-}" ] && [ -d "$SUPPORT" ] && [ ! -L "$SUPPORT" ] || return 1
+    [ "$(stat -f %Lp "$SUPPORT" 2>/dev/null)" = "700" ] || return 1
+    [ -d "$ROLLBACK_DIR" ] && [ ! -L "$ROLLBACK_DIR" ] || return 1
+    [ "$(stat -f %Lp "$ROLLBACK_DIR" 2>/dev/null)" = "700" ] || return 1
+    [ -f "$ROLLBACK_DIR/active" ] && [ ! -L "$ROLLBACK_DIR/active" ] || return 1
+    [ "$(stat -f %Lp "$ROLLBACK_DIR/active" 2>/dev/null)" = "600" ] || return 1
+    [ "$(cat "$ROLLBACK_DIR/active" 2>/dev/null)" = "install-rollback-v1" ] || return 1
+    if [ "$(id -u)" -eq 0 ]; then
+        [ "$(stat -f %u "$SUPPORT" 2>/dev/null)" = "0" ] || return 1
+        [ "$(stat -f %u "$ROLLBACK_DIR" 2>/dev/null)" = "0" ] || return 1
+        [ "$(stat -f %u "$ROLLBACK_DIR/active" 2>/dev/null)" = "0" ] || return 1
+    fi
+}
+
+cleanup_rollback_dir() {
+    [ -n "${ROLLBACK_DIR:-}" ] && [ ! -L "$ROLLBACK_DIR" ] || return 0
+    rm -rf "$ROLLBACK_DIR"
+}
+
+restore_one_slot() {
+    local slot="$1" dst_path="$2"
+    [ -n "$dst_path" ] || return 0
+    if [ -e "$ROLLBACK_DIR/$slot" ]; then
+        [ ! -L "$ROLLBACK_DIR/$slot" ] || return 1
+        if [ "$(id -u)" -eq 0 ] && [ "$(stat -f %u "$ROLLBACK_DIR/$slot" 2>/dev/null)" != "0" ]; then
+            return 1
+        fi
+        rm -rf "$dst_path"
+        mv "$ROLLBACK_DIR/$slot" "$dst_path" || return 1
+    elif [ -e "$ROLLBACK_DIR/$slot.absent" ]; then
+        [ -f "$ROLLBACK_DIR/$slot.absent" ] && [ ! -L "$ROLLBACK_DIR/$slot.absent" ] || return 1
+        if [ "$(id -u)" -eq 0 ] && [ "$(stat -f %u "$ROLLBACK_DIR/$slot.absent" 2>/dev/null)" != "0" ]; then
+            return 1
+        fi
+        rm -rf "$dst_path"
+    fi
+}
+
+restore_from_rollback() {
+    valid_rollback_dir || return 1
+    local failed=0
+    restore_one_slot bin "${BIN:-}" || failed=1
+    restore_one_slot oc "${OCDIR:-}" || failed=1
+    restore_one_slot eng "${ENGDIR:-}" || failed=1
+    restore_one_slot plist "${PLIST:-}" || failed=1
+    restore_one_slot ver "${SUPPORT:-}/installed-version" || failed=1
+    [ "$failed" = 0 ] || return 1
+    cleanup_rollback_dir
+}
+
+cleanup_legacy_hysteria_dirs() {
+    [ -n "${HYDIR:-}" ] && [ ! -L "$HYDIR" ] && rm -rf "$HYDIR" || true
+    [ -n "${HYOLD:-}" ] && [ ! -L "$HYOLD" ] && rm -rf "$HYOLD" || true
+    [ -n "${HYRUN:-}" ] && [ ! -L "$HYRUN" ] && rm -rf "$HYRUN" || true
+}
 
 inside_service() {
     local pid=$$ i command
@@ -140,15 +209,24 @@ swap_service() {
     # leave without logging the session off, so the App's reconnect can
     # reuse the cookie (DESIGN.md §26.17).
     pkill -HUP -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" 2>/dev/null || true
-    start_service
-    # Start it now (no RunAtLoad, DESIGN.md §25.6): a hold the replaced
-    # daemon left is adopted and, with no App attached, released after
-    # the grace period instead of waiting for the next App launch.
-    launchctl kickstart "system/$LABEL" 2>/dev/null || true
-    # Clean legacy Hysteria2 directories only after the replacement service is live.
-    [ -n "${HYDIR:-}" ] && rm -rf "$HYDIR" || true
-    [ -n "${HYOLD:-}" ] && rm -rf "$HYOLD" || true
-    [ -n "${HYRUN:-}" ] && rm -rf "$HYRUN" || true
+    # Start and verify the replacement service before discarding rollback
+    # backups or deleting legacy Hysteria2 directories (no RunAtLoad, §25.6).
+    if start_service && kickstart_service; then
+        if valid_rollback_dir; then
+            cleanup_rollback_dir
+            cleanup_legacy_hysteria_dirs
+        fi
+        return 0
+    fi
+    # Replacement failed to bootstrap or kickstart: unload it and restore the
+    # previous working installation if a verified root-private backup exists.
+    stop_service
+    if restore_from_rollback; then
+        if [ -n "${PLIST:-}" ] && [ -f "$PLIST" ]; then
+            start_service >/dev/null 2>&1 && kickstart_service >/dev/null 2>&1 || true
+        fi
+    fi
+    return 1
 }
 # <<< service-swap
 
@@ -228,31 +306,25 @@ cleanup_install_stage() {
     rm -rf "${stage_bin:-}" "${stage_oc:-}" "${stage_eng:-}" "${stage_plist:-}" "${stage_ver:-}"
 }
 
-cleanup_install_backups() {
-    rm -rf "${bak_bin:-}" "${bak_oc:-}" "${bak_eng:-}" "${bak_plist:-}" "${bak_ver:-}"
+prepare_rollback_dir() {
+    [ -n "${SUPPORT:-}" ] && [ ! -L "$SUPPORT" ] || return 1
+    install -d -o root -g wheel -m 700 "$SUPPORT"
+    [ ! -L "$ROLLBACK_DIR" ] || return 1
+    rm -rf "$ROLLBACK_DIR"
+    install -d -o root -g wheel -m 700 "$ROLLBACK_DIR"
+    printf 'install-rollback-v1\n' > "$ROLLBACK_DIR/active"
+    chown root:wheel "$ROLLBACK_DIR/active"
+    chmod 600 "$ROLLBACK_DIR/active"
 }
 
 rollback_install_components() {
-    local target bak
-    for pair in \
-        "$BIN:${bak_bin:-}" \
-        "$OCDIR:${bak_oc:-}" \
-        "$ENGDIR:${bak_eng:-}" \
-        "$PLIST:${bak_plist:-}" \
-        "$SUPPORT/installed-version:${bak_ver:-}"; do
-        target="${pair%%:*}"
-        bak="${pair#*:}"
-        if [ -n "$bak" ] && [ -e "$bak" ]; then
-            rm -rf "$target"
-            mv "$bak" "$target" || true
-        elif [ -n "${swapped_targets:-}" ] && [[ " $swapped_targets " == *" $target "* ]]; then
-            rm -rf "$target"
-        fi
-    done
+    if [ "${from_service:-0}" = 0 ]; then
+        stop_service >/dev/null 2>&1 || true
+    fi
+    restore_from_rollback || true
     cleanup_install_stage
     if [ "${from_service:-0}" = 0 ] && [ "${stopped_old_service:-0}" = 1 ] && [ -f "$PLIST" ]; then
-        start_service >/dev/null 2>&1 || true
-        launchctl kickstart "system/$LABEL" 2>/dev/null || true
+        start_service >/dev/null 2>&1 && kickstart_service >/dev/null 2>&1 || true
     fi
 }
 
@@ -337,25 +409,23 @@ EOF
     plutil -lint -s "$stage_plist"
 }
 
-swap_one_path() {
-    local src_path="$1" dst_path="$2" bak_var="$3"
-    local bak_path="$dst_path.bak.$$"
-    rm -rf "$bak_path"
+swap_one_slot() {
+    local slot="$1" src_path="$2" dst_path="$3"
+    [ ! -L "$ROLLBACK_DIR/$slot" ] && [ ! -L "$ROLLBACK_DIR/$slot.absent" ] || return 1
     if [ -e "$dst_path" ]; then
-        mv "$dst_path" "$bak_path" || return 1
-        eval "$bak_var=\$bak_path"
+        mv "$dst_path" "$ROLLBACK_DIR/$slot" || return 1
     else
-        eval "$bak_var=''"
+        : > "$ROLLBACK_DIR/$slot.absent" || return 1
+        chown root:wheel "$ROLLBACK_DIR/$slot.absent"
+        chmod 600 "$ROLLBACK_DIR/$slot.absent"
     fi
-    swapped_targets="${swapped_targets:-} $dst_path"
     mv "$src_path" "$dst_path" || return 1
 }
 
 commit_install_components() {
-    bak_bin="" bak_oc="" bak_eng="" bak_plist="" bak_ver=""
-    swapped_targets=""
     stopped_old_service=0
     install_rollback_armed=1
+    prepare_rollback_dir || { install_rollback_armed=0; return 1; }
 
     # Stop the old daemon only after all new components are verified and staged.
     if [ "${from_service:-0}" = 0 ]; then
@@ -367,31 +437,33 @@ commit_install_components() {
         pkill -HUP -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" 2>/dev/null || true
     fi
 
-    swap_one_path "$stage_bin" "$BIN" bak_bin || { rollback_install_components; install_rollback_armed=0; return 1; }
-    swap_one_path "$stage_oc" "$OCDIR" bak_oc || { rollback_install_components; install_rollback_armed=0; return 1; }
-    swap_one_path "$stage_eng" "$ENGDIR" bak_eng || { rollback_install_components; install_rollback_armed=0; return 1; }
-    swap_one_path "$stage_plist" "$PLIST" bak_plist || { rollback_install_components; install_rollback_armed=0; return 1; }
+    swap_one_slot bin "$stage_bin" "$BIN" || { rollback_install_components; install_rollback_armed=0; return 1; }
+    swap_one_slot oc "$stage_oc" "$OCDIR" || { rollback_install_components; install_rollback_armed=0; return 1; }
+    swap_one_slot eng "$stage_eng" "$ENGDIR" || { rollback_install_components; install_rollback_armed=0; return 1; }
+    swap_one_slot plist "$stage_plist" "$PLIST" || { rollback_install_components; install_rollback_armed=0; return 1; }
     if [ -n "${stage_ver:-}" ]; then
-        swap_one_path "$stage_ver" "$SUPPORT/installed-version" bak_ver || { rollback_install_components; install_rollback_armed=0; return 1; }
+        swap_one_slot ver "$stage_ver" "$SUPPORT/installed-version" || { rollback_install_components; install_rollback_armed=0; return 1; }
     fi
 
     if [ "${from_service:-0}" = 1 ]; then
+        # Leave $ROLLBACK_DIR and legacy Hysteria2 dirs intact until the
+        # independent swap job confirms start_service && kickstart_service.
         start_swap_job || { rollback_install_components; install_rollback_armed=0; return 1; }
-    else
-        start_service || { rollback_install_components; install_rollback_armed=0; return 1; }
-        launchctl kickstart "system/$LABEL" 2>/dev/null || true
+        install_rollback_armed=0
+        cleanup_install_stage
+        return 0
+    fi
+
+    if ! (start_service && kickstart_service); then
+        rollback_install_components
+        install_rollback_armed=0
+        return 1
     fi
 
     install_rollback_armed=0
-    cleanup_install_backups
+    cleanup_rollback_dir
     cleanup_install_stage
-    # Clean legacy Hysteria2 directories only after the new service is loaded (or
-    # deferred into swap_service when upgrading from inside the old service).
-    if [ "${from_service:-0}" = 0 ]; then
-        [ -n "${HYDIR:-}" ] && rm -rf "$HYDIR" || true
-        [ -n "${HYOLD:-}" ] && rm -rf "$HYOLD" || true
-        [ -n "${HYRUN:-}" ] && rm -rf "$HYRUN" || true
-    fi
+    cleanup_legacy_hysteria_dirs
 }
 # <<< install-components
 
@@ -440,10 +512,12 @@ swap)
     # The job started by an update from the service (start_swap_job).
     need_root
     echo "$(date '+%F %T') swapping the service"
-    swap_service || echo "the new service did not load" >&2
+    swap_rc=0
+    swap_service || { swap_rc=$?; echo "the new service did not load (exit $swap_rc)" >&2; }
     rm -f "$SWAP_PLIST" "$SWAP_SCRIPT"
     # Last: removing this job ends this script.
     launchctl bootout "system/$SWAP_LABEL" 2>/dev/null || true
+    exit "$swap_rc"
     ;;
 uninstall)
     need_root
@@ -454,7 +528,7 @@ uninstall)
     stop_service
     launchctl bootout "system/$SWAP_LABEL" 2>/dev/null || true
     rm -f "$PLIST" "$BIN" "$SWAP_PLIST" "$SWAP_SCRIPT"
-    rm -rf "$OCDIR" "$ENGDIR" "$HYDIR" "$HYOLD" "$HYRUN"
+    rm -rf "$OCDIR" "$ENGDIR" "$ROLLBACK_DIR" "$HYDIR" "$HYOLD" "$HYRUN"
     echo "uninstalled (log kept in $LOGDIR)"
     ;;
 recover)
