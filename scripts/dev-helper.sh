@@ -92,7 +92,7 @@ SWAP_PLIST="$SUPPORT/service-swap.plist"
 SWAP_SCRIPT="$SUPPORT/service-swap.sh"
 ROLLBACK_DIR="$SUPPORT/install-rollback"
 
-# Root-private, fixed-slot rollback store (DESIGN §118.6): never reads
+# Root-private, fixed-slot rollback store (DESIGN §121.6): never reads
 # arbitrary paths from disk; restores only the five fixed installed targets.
 valid_rollback_dir() {
     [ -n "${SUPPORT:-}" ] && [ -d "$SUPPORT" ] && [ ! -L "$SUPPORT" ] || return 1

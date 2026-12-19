@@ -6867,9 +6867,9 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
   - `scripts/approval-wait-test.sh`（真实 `openconnect 9.21` + `AlwaysConnectHelper` + `mock-anyconnect.py` 新增 `badgroup` 与 `otp` 场景：断言立即以 `auth-failure` 停下、报出准确原因、无 `awaiting-approval`、无二次重试）。
 - 需实测（I48）：在真实无需手机确认的企业 VPN（含旧版 AnyConnect CLI、多登录组或登录横幅）及连接中切到新服务器时核对全程无确认弹窗且能直接连上。
 
-## 一百一十八、七种分流代理统一接入精简版 sing-box（2026-12-19）
+## 一百二十一、七种分流代理统一接入精简版 sing-box（2026-12-19）
 
-### 118.1 架构与清理（取代 §七十独立 Hysteria2 客户端与 §117.2 Rust 内置 Trojan 客户端）
+### 121.1 架构与清理（取代 §七十独立 Hysteria2 客户端与 §117.2 Rust 内置 Trojan 客户端）
 
 维护者确认：「统一到sing-box吧」「SOCKS5、HTTP 保留在runst」「把代码搞干净一些，别有什么一堆老逻辑残留」。方案详见 [spec/sing-box-proxy.md](spec/sing-box-proxy.md)。
 
@@ -6878,7 +6878,7 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
   - **Trojan、Hysteria2、VLESS-Reality、AnyTLS、Shadowsocks 2022、TUIC v5、VMess-WS / WSS** 全部统一接入后台服务监管的**单个精简版 sing-box 独立子进程** `alwaysconnect-proxy`；删除旧 Rust Trojan 客户端（`split_proxy/trojan/*`）、旧独立 Hysteria2 客户端（`split_proxy/hysteria/*`、`scripts/bundle-hysteria.sh`、`scripts/hysteria-interop-test.sh`、`ac_hysteria_*` FFI 与 `third_party/licenses/hysteria-MIT.txt`）。
 - **Rust 仍是唯一架构中枢**：代理网卡、DNS 转发、分流匹配、主备代理与 60 秒粘滞、出口保护、自定义代理 DNS、Trojan 经自建 VPN 隧道重试判定、流量统计与进程监管仍在 Rust（`core/src/split_proxy/managed/`）。
 
-### 118.2 精简版 sing-box 构建、五项兼容补丁与 GPL-3.0 交付
+### 121.2 精简版 sing-box 构建、五项兼容补丁与 GPL-3.0 交付
 
 - 上游源码固定在 `third_party/sing-box/VERSION`（`SagerNet/sing-box v1.14.10`，SHA-256 校验，固定 Go `1.27.4`，构建标签 `with_quic,with_utls,http2legacy`），由 `scripts/bundle-proxy-engine.sh` 从源码离线可重建编译并打包为 `AlwaysConnect.app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy`，安装后台服务时由 `scripts/dev-helper.sh` 先校验全部组件与 CDHash 齐备、暂存并经 root 私有固定槽位回滚目录（`/Library/Application Support/AlwaysConnect/install-rollback`，`0700 root:wheel`，带 `active` 标记、拒 symlink 与非 root 属主，只还原 5 个固定安装目标、绝不从磁盘读任意路径）原子切换至 `/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy`（`root:wheel`、`go-w`、同叶证书签名校验）。无论是管理员密码直装（`from_service=0`）还是后台自更新经独立 `service-swap` 任务延迟移交（`from_service=1`），均须确认 `start_service` 与 `kickstart_service` 两者成功才清理回滚目录与旧版 Hysteria2 三个目录；任一步失败即卸载坏新版、自动还原完整旧版并重新拉起旧服务。
 - 五个最小兼容补丁（`third_party/sing-box/patches/`，均带 Go 单测）：
@@ -6889,26 +6889,26 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
   5. `0005-websocket-request-query.patch`：修复 `transport/v2raywebsocket/client.go` 将含 `?` 的 WebSocket 路径整段传给 `URLSetPath` 导致 `?` 被编码为 `%3F` 的问题；仅按字面 `?` 拆分 `RawQuery` 与 `ForceQuery`，完整保留路径转义字节、重复查询键与签名。
 - **GPL-3.0-or-later 对应源码**：`scripts/package-sources.sh` 与 `scripts/verify-release.sh` 将上游源码包、五项补丁、构建脚本、许可证与精确编译期 Go 模块缓存（`sing-box-1.14.10-gomod-proxy.tar.gz`，离线 `GOPROXY=file://` 重建验证通过）随 Release 的 `third-party-sources.tar.gz` 一并分发，`README-GPL.txt` 指导重编重签后经 App 自身授权入口（`PrivilegedBundle`）安装，不在用户可写 `.app` 包内直接 `sudo` 执行脚本；打包前检查无构建机路径泄露与无旧 `Resources/hysteria` 残留。
 
-### 118.3 单进程共享、降权与故障恢复
+### 121.3 单进程共享、降权与故障恢复
 
 - 所有启用的托管节点共享 1 个 `alwaysconnect-proxy` 子进程，每个节点分配独立 `127.0.0.1` 随机端口与 128 位随机凭据（开启「直连不通时经 Cisco」的 Trojan 在自建连接在线时额外分配绑定 VPN `utun` 的 `bind_interface` 第二入口）。
 - **降权与安全边界**：在 `pre_exec` 中严格按 `setgroups(0, NULL)` → `setgid(nobody)` → `setuid(nobody)` → 核验 `geteuid/getegid` 非 root 顺序降权；root 下查不到有效 `nobody` 时常驻与探测均故障关闭拒绝启动；启动验活先经内核套接字归属检查确认子进程 PID 真正占有监听端口后再发送随机凭据，防止被抢占端口窃取凭据。
 - **零重启重排、热切换保活与 0 Hz 崩溃监控**：节点仅调整顺序或同网交接时按 `(spec, tunnel_if)` 复用在跑进程不重启；配置变更切换新代次时，未变节点的在途连接持有旧代 `Arc<GenerationLease>` 直到自然结束，`stop_all` / 物理离网立即清理所有在跑与排空中的旧代进程；macOS 崩溃监控用 `kqueue EVFILT_PROC(NOTE_EXIT) + EVFILT_USER` 实现 0 Hz 空闲唤醒，且 `GenerationLease` 缓存退出状态、动态读取当前 `Routing` 与 `desired_rev`，跨交接后意外退出也能自动退避拉起。
 - **Trojan 分类经隧道重试**：仅 `0x83`（建连不通/超时）与 `0x84`（瞬时 TLS 中断）在自建连接在线且开启开关时改经隧道重试并粘滞 60 秒；`0x81`（证书/Reality）、`0x82`（认证）、`0x01`（未知）严禁绕隧道重试。
 
-### 118.4 配置兼容与降级安全
+### 121.4 配置兼容与降级安全
 
 - 0.7.21 已存的 `socks5`、`http`、`hysteria2`、`trojan` 保持原样编码解码；5 种新增协议（`vless`、`anytls`、`ss2022`、`tuic`、`vmess`）在 plist 中写入版本化键 `managedKind`/`managedHost`/`managedPort`/`managedPasswordStamp`，同时将旧顶层 `kind`/`host`/`port` 置为惰性占位（`"unsupported"` / `""` / `0`），防止降级到 0.7.21 时被误当成 SOCKS5 向真实服务器发明文握手。未知未来协议解码时保留条目与规则并故障关闭。
 - 钥匙串凭据按节点与用途隔离（`proxy`、`proxy-obfs`、`proxy-uuid`、`proxy-wspath`），仅同条目同协议允许沿用，切换协议清除旧凭据与无关字段。配置分享支持全部 9 种协议，默认以 `{…}` 占位脱敏（含 VMess 带 `?` 令牌的路径）。
 
-### 118.5 验证级别
+### 121.5 验证级别
 
 - **Go 补丁单测**（`PROXY_ENGINE_RUN_TESTS=1`，`common/tls`、`protocol/trojan`、`protocol/socks`、`cmd/alwaysconnect-proxy`、`transport/v2raywebsocket`）：叶证书 DER 指纹（含同公钥重签与非叶拒绝）、Trojan 预连接复用与 30 秒超时、SOCKS5 分类错误码与 UDP 首包锁定、精简入口白名单与 `box.New` 启动、WebSocket 路径与查询参数原样保留均通过。
-- **Rust 单测与跨语言整环联调**（`cd core && cargo test` + `scripts/proxy-engine-interop-test.sh`，含 §118.6 的 `SGP-02`–`SGP-04` 与 `TRJ-02`）：全部 7 种托管协议（9 入口，含 Hysteria2 salamander 与带查询参数的 VMess-WSS）通过真实环回 `sing-box` 服务端握手、TCP 双向及适用 UDP 转发；叶证书错指纹 / 同公钥重签 / CA 非叶、错密码、错 Reality 公钥、重复键/别名与不支持非空参数均故障关闭；9 入口共享 1 个进程、节点重排 PID 不变、真实 relay 热切换保活、跨交接 `SIGKILL` 并发轮询下自动恢复、主备切换与双故障 0 直连且原生 SOCKS5 不中断、root 无 `nobody` 拒绝、端口抢占零凭据发送、Trojan 分类重试均通过。
+- **Rust 单测与跨语言整环联调**（`cd core && cargo test` + `scripts/proxy-engine-interop-test.sh`，含 §121.6 的 `SGP-02`–`SGP-04` 与 `TRJ-02`）：全部 7 种托管协议（9 入口，含 Hysteria2 salamander 与带查询参数的 VMess-WSS）通过真实环回 `sing-box` 服务端握手、TCP 双向及适用 UDP 转发；叶证书错指纹 / 同公钥重签 / CA 非叶、错密码、错 Reality 公钥、重复键/别名与不支持非空参数均故障关闭；9 入口共享 1 个进程、节点重排 PID 不变、真实 relay 热切换保活、跨交接 `SIGKILL` 并发轮询下自动恢复、主备切换与双故障 0 直连且原生 SOCKS5 不中断、root 无 `nobody` 拒绝、端口抢占零凭据发送、Trojan 分类重试均通过。
 - **双架构离线构建与包检查**：`darwin/arm64`（19.36 MiB / gzip 7.31 MiB，`minos 13.0`）与 `darwin/amd64`（21.09 MiB / gzip 8.22 MiB，`minos 13.0`，Rosetta 可运行）均完成编译与无构建机路径扫描，精确 Go 模块缓存离线双架构重建与五组 Go 单测通过；`scripts/build-local.sh --tests`（含 `proxy-engine` 与 `service-swap`）、架构门禁、FFI ABI、功能六面登记、卸载/恢复脚本单测与 0.7.21 兼容/降级单测均通过。
-- **需实测（L91、N5）**：真实 Mac 与真实多协议公网服务端连通、隔离虚拟机/真机下以 `root -> nobody` 实际降权后核对 UID/GID/附属组、真实旧版升级清理及长期运行常驻开销、Intel 真机实测。
+- **需实测（L92、N5）**：真实 Mac 与真实多协议公网服务端连通、隔离虚拟机/真机下以 `root -> nobody` 实际降权后核对 UID/GID/附属组、真实旧版升级清理及长期运行常驻开销、Intel 真机实测。
 
-### 118.6 跨语言端到端回归（SGP-02–04、TRJ-02）与沉淀出的真实缺陷
+### 121.6 跨语言端到端回归（SGP-02–04、TRJ-02）与沉淀出的真实缺陷
 
 针对本次大改动，在 `scripts/proxy-engine-interop-test.sh`（macOS 与 Linux CI、`scripts/local-checks.sh` 的 `proxy-engine` 项）中接入真实 App 持久化与跨语言端到端回路（[core/scripts/ManagedProxyRoutes.swift](core/scripts/ManagedProxyRoutes.swift) + [core/src/split_proxy/tests/managed_e2e.rs](core/src/split_proxy/tests/managed_e2e.rs)），并实际复现并修复了两项跨层缺陷：
 
