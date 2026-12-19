@@ -2492,10 +2492,11 @@ title = "直装与后台自更新延迟移交失败时完整回滚旧版，成�
 run = ["scripts/service-swap-test.sh", "scripts/uninstall-test.sh"]
 expect = [
   "组件缺失时拒绝切换；from_service=0 与独立进程 from_service=1 延迟移交在 bootstrap 或 kickstart 失败时均经 root 私有固定槽位恢复旧后台服务、旧引擎、版本与启动配置并重拉旧服务",
+  "异步移交未完成或半截中断时再来重叠安装（from_service=1/0）先撤旧 swap 任务并保留原确认可用旧版备份，失败回退最初旧版；无有效标记的非 symlink 遗留目录自动重建不永久阻塞",
   "仅在 bootstrap 与 kickstart 均成功后删除回滚目录与旧客户端目录；重复 swap 安全不误删，symlink 或篡改标记被拒绝，卸载覆盖新旧路径与回滚目录",
 ]
 refs = ["DESIGN §121.2", "DESIGN §121.6", "L92"]
-notes = "初版 from_service=1 提交独立 swap job 后立刻清理备份，异步 swap_service 失败已无回滚材料，且 kickstart 失败被 || true 忽略。"
+notes = "初版 from_service=1 提交独立 swap job 后立刻清理备份，异步 swap_service 失败已无回滚材料、kickstart 失败被 || true 忽略，且 prepare_rollback_dir 无条件清空会在重叠安装时破坏待回滚旧版。"
 
 [[case]]
 id = "SGP-05"
@@ -2509,14 +2510,14 @@ cuts_network = false
 requires = []
 entry = "mock:python3 scripts/vm-tests/test_proxy_server_staging.py"
 timeout_sec = 300
-title = "虚拟机测试服务端按固定源码构建暂存、复用、禁止入包并完成 HY2 实测回环"
+title = "虚拟机测试服务端按固定源码构建暂存、复用、禁止入包并经执行器完成 HY2 实测回环"
 run = ["python3 scripts/vm-tests/test_proxy_server_staging.py"]
 expect = [
-  "host.py stage_inputs 从固定 sing-box 版本暂存 inputs/sing-box-test-server（0755）、支持缓存复用与损坏重暂存，且 verify_staged_app 拒绝包内携带测试服务端",
-  "同一份暂存产物可直接启动并由 alwaysconnect-proxy 经 Hysteria2 完成真实回环往返，来宾日志解析命中连接记录",
+  "host.py stage_inputs 从固定 sing-box 版本暂存 inputs/sing-box-test-server（0755）、支持缓存复用、零读取宿主 App 或后台服务，且 verify_staged_app 拒绝包内携带测试服务端",
+  "同一份暂存产物可直接启动并由 alwaysconnect-proxy 经 Hysteria2 完成真实回环往返；regression_cli._run_mock 识别全部非委托 mock 命令，直接运行遇 skipped 必失败不误报通过",
 ]
 refs = ["DESIGN §121.6", "L92"]
-notes = "切换统一引擎后 cases_proxy.rb 依赖 inputs/sing-box-test-server，但 host.py stage_inputs 未生成或投放该文件，且旧日志断言与惰性建连顺序失配。"
+notes = "切换统一引擎后 cases_proxy.rb 依赖 inputs/sing-box-test-server，但 host.py stage_inputs 未生成或投放该文件，且 regression_cli._mock_arguments 未放行 scripts/vm-tests/test_*.py 导致批量执行器报 Unsupported command。"
 
 [[case]]
 id = "TRJ-03"
