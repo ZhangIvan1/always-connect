@@ -73,6 +73,7 @@ struct PanelView: View {
                 HStack {
                     Text("断开后网络恢复直连")
                         .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("确认断开") {
                         showConfirmDisconnect = false
@@ -240,6 +241,7 @@ struct PanelView: View {
                 HStack {
                     Text("退出会断开 Cisco，网络恢复直连")
                         .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("断开并退出") {
                         showConfirmQuit = false
@@ -249,8 +251,9 @@ struct PanelView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
-        .frame(width: 340)
+        .frame(width: 340, alignment: .leading)
         .toggleStyle(.always)
         .onAppear {
             if let preview {
@@ -399,11 +402,12 @@ struct PanelView: View {
     /// (design C, user 2026-11-26: "c"; line version: "线条版"). Neutral
     /// card; the state lines carry the colour.
     private var controlCard: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             ciscoRow
             Divider().padding(.leading, 57)
             proxyRow
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.primary.opacity(0.06)))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
             .stroke(cardAlarm ? Color.red.opacity(0.45) : Color.primary.opacity(0.10), lineWidth: 1))
@@ -432,6 +436,7 @@ struct PanelView: View {
             }
             return (header.look.headline + (header.subtitle.isEmpty ? "" : " · " + header.subtitle), tint)
         }()
+        let serverName = servers.first { $0.target == selectedServer }?.name ?? (selectedServer.isEmpty ? "服务器" : selectedServer)
         let since = manager.connectedSince.map { "已连接 " + Self.duration(Date().timeIntervalSince($0)) }
         return HStack(spacing: 11) {
             Image(nsImage: GlobeIcon.image(header.badge, size: 30))
@@ -453,22 +458,20 @@ struct PanelView: View {
                     Divider()
                     Button("管理服务器…") { onOpenSettings("credentials") }
                 } label: {
-                    // One Text: a menu label puts a separate image first.
-                    (Text(servers.first { $0.target == selectedServer }?.name ?? (selectedServer.isEmpty ? "服务器" : selectedServer))
+                    // Keep the native borderless indicator and allow horizontal truncation:
+                    // .fixedSize() on a long hostname overflowed the 340 pt panel and shifted
+                    // every row below the card past the left edge (DESIGN §一百一十八).
+                    Text(serverName)
                         .font(.system(size: 16, weight: .semibold))
-                     + Text("  ") + Text(Image(systemName: "chevron.down"))
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.secondary))
                         .lineLimit(1)
                 }
                 .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("切换服务器")
+                .fixedSize(horizontal: false, vertical: true)
+                .help("\(serverName) · 切换服务器")
                 stateLine(caption, tint, lines: manager.gatewayTrustFailed ? 4 : 2)
                     .help(manager.showsConnected ? (since ?? "") + "\n上网检测：面板开着时每 2 秒试着打开几个常用网址，取最快的应答" : "")
             }
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
             AlwaysSwitchTrack(isOn: Binding(get: { manager.switchIsOn && !manager.loginStopped }, set: { on in
                 if on {
                     showConfirmDisconnect = false
@@ -516,20 +519,17 @@ struct PanelView: View {
                     if !all.isEmpty { Divider() }
                     Button("管理代理…") { onOpenSettings("proxy") }
                 } label: {
-                    (Text("分流代理").font(.system(size: 16, weight: .semibold))
-                     + Text("  ") + Text(Image(systemName: "chevron.down"))
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.secondary))
+                    Text("分流代理")
+                        .font(.system(size: 16, weight: .semibold))
                         .lineLimit(1)
                 }
                 .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
+                .fixedSize(horizontal: false, vertical: true)
                 .help("哪些网站经代理、每个代理现在怎样")
                 stateLine(caption, tint, lines: 2)
                     .help(proxyHelp(all))
             }
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
             AlwaysSwitchTrack(isOn: Binding(get: { on }, set: { turnOn in
                 if all.isEmpty { onOpenSettings("proxy"); return }
                 ActionDispatcher.ui("split.proxy.set", ["on": turnOn])
@@ -906,6 +906,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         effect.layer?.cornerRadius = 12
         effect.layer?.masksToBounds = true
         let host = PanelHostingView(rootView: view)
+        host.sizingOptions = .intrinsicContentSize
         host.onResize = { [weak self, weak host] in
             guard let self, let host, let panel = self.panel else { return }
             let size = host.fittingSize
@@ -925,6 +926,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.delegate = self
         self.panel = panel
         anchor = button
+        effect.layoutSubtreeIfNeeded()
         place(panel, size: host.fittingSize)
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
@@ -944,7 +946,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         var x = icon.midX - size.width / 2
         x = min(max(x, bounds.minX + 6), bounds.maxX - size.width - 6)
         let top = icon.minY - 4
-        panel.setFrame(NSRect(x: x.rounded(), y: (top - size.height).rounded(),
+        let y = max(bounds.minY + 6, top - size.height)
+        panel.setFrame(NSRect(x: x.rounded(), y: y.rounded(),
                               width: size.width, height: size.height), display: true)
     }
 

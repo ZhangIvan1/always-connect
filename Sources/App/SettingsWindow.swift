@@ -114,7 +114,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate, ObservableObject {
         toolbar.allowsUserCustomization = false
         window.toolbar = toolbar
         window.toolbarStyle = .unified
-        window.contentViewController = NSHostingController(rootView: content)
+        let hosting = NSHostingController(rootView: content)
+        // NSWindow owns contentMinSize and saved frame; prevent macOS 13–14 hosting
+        // sizing constraints from overriding them when tabs update (DESIGN §一百一十八).
+        hosting.sizingOptions = []
+        window.contentViewController = hosting
         window.contentMinSize = minimumSize
         window.setContentSize(size)
         return window

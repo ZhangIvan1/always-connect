@@ -6774,3 +6774,34 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
 - 下载 20 MB：Trojan 87–91 Mbit/s，Hysteria2 109 Mbit/s。经 Trojan 的 UDP（DNS 查询）约 130 ms。
 - SOCKS5 没能对照：服务器上的 SOCKS5 只放行一个固定的来源 IP，现在家里的出口不在其中；这也解释了 117.1 那晚 SOCKS5 连不上（与 Wi-Fi 无关）。
 - 组件开销（`overhead_phases_for_sampling`，release 测试程序，进程里还有测试内的服务端替身）：空闲时 CPU 0%、每秒唤醒 0；起入口后 footprint 1.9 MB → 5.5 MB，主要是加载 Security.framework 与替身服务端的 TLS（后台服务本来就加载 Security.framework）；每秒 20 个请求时 CPU 约 12%（含替身服务端）；用后预备连接开着时 CPU 0%、唤醒 0。装进后台服务后的整机数字见 L90。
+
+## 一百一十八、低版本 macOS 界面布局与面板长服务器名兼容（2026-12-19）
+
+### 118.1 背景与最低系统版本核对
+
+- 用户反馈低版本 macOS（现场为 macOS 14.2）上窗口与菜单栏面板界面显示异常。
+- 核对工程目标与接口：App 最低支持系统为 **macOS 13.0**（`project.yml`、`Info.plist` `LSMinimumSystemVersion`、`scripts/build-local.sh` `-target *-apple-macos13.0`）；全部 SwiftUI/AppKit 接口通过 macOS 13.0 编译目标校验，全部 SF Symbols 均在 macOS 13.0 或更早版本可用（核对 `CoreGlyphs` `name_availability.plist`）。自建连接证书转接仍按 §23 要求 macOS 15.0+ 并已有 `#available(macOS 15.0, *)` 保护与界面提示。
+- 根因不在缺失高版本 API，而在 SwiftUI / AppKit 布局在长服务器名与 macOS 13–14 下的运行时差异：
+  1. **菜单栏面板横向溢出与左缘裁切**：`PanelView.ciscoRow` 的服务器下拉 `Menu` 同时用了 `.menuStyle(.borderlessButton)`、`.menuIndicator(.hidden)` 与 `.fixedSize()`。服务器名是较长域名（约 21 字符起，从 Cisco 导入的条目常直接用域名）时，底层 `NSPopUpButton` 拒绝截断并撑破 308 pt 内容宽（340 − 16×2）；`controlCard` 的 `VStack` 默认居中对齐，导致分隔线与「分流代理」行相对 Cisco 行错位；外层 `VStack(alignment: .leading)` 被撑宽后又被 `.frame(width: 340)` 居中，使总控卡下方全部行（拦截提示、红色恢复按钮、选项卡、底部工具栏）整体左移至负坐标并被 `NSVisualEffectView` 左缘裁切、右侧留白。
+  2. **macOS 13–14 分组表单单行脚注右对齐**：`.formStyle(.grouped)` 在 macOS 13–14 下会把未占满宽度的 `Section` `footer`（例如账号页服务器脚注、按需连接脚注）按尾缘对齐，呈现右对齐（macOS 15+ 已改为左对齐）。
+  3. **macOS 13–14 `NSHostingController` / `NSHostingView` 尺寸约束**：`SettingsWindow` 根控制器与 `SettingsPageContainer` 的 7 个标签页子 `NSHostingController` 保留默认 `sizingOptions`，切页时可能向 `NSWindow` 传播子页最小/固有尺寸约束；菜单栏面板 `PanelHostingView` 亦未限制 `sizingOptions` 且首次定位前未先 `layoutSubtreeIfNeeded()`，高度超高时也未限制下沿不超出屏幕可见区。
+
+### 118.2 修复
+
+- **面板总控卡与容器（`Sources/App/PanelAndSettings.swift`）**：
+  - `ciscoRow` 与 `proxyRow` 的下拉 `Menu` 去掉 `.fixedSize()` 与 `.menuIndicator(.hidden)`，保留原生 `.menuStyle(.borderlessButton)` 箭头与 `.fixedSize(horizontal: false, vertical: true)`，文字长时在列内截断且下拉箭头始终可见，悬停提示完整服务器名；中间列与 `controlCard`、外层 `VStack` 均改为左对齐占满可用宽度。
+  - 确认行文案加 `.fixedSize(horizontal: false, vertical: true)` 避免 macOS 13–14 截断。
+  - `PanelHostingView` 设 `sizingOptions = .intrinsicContentSize`，首次定位前执行 `layoutSubtreeIfNeeded()`，`place` 钳制下沿不落出屏幕可见区。
+- **分组表单脚注（`Sources/App/SettingsPages.swift`、`SettingsDesign.swift`、`CredentialsSettingsPage.swift`、`OnDemandSettings.swift`、`RouteDNSFields.swift`、`EgressPage.swift`、`EgressRuleDetail.swift`、`ConfigShareViews.swift`）**：
+  - `Footnote` 增加 `.multilineTextAlignment(.leading)` 与 `.frame(maxWidth: .infinity, alignment: .leading)`；`SplitOrderStrip`、`PageHeader` 及各设置页/弹窗的分组表单 `footer` 统一改用 `Footnote` 或显式占满宽左对齐。
+- **设置窗口宿主尺寸（`Sources/App/SettingsWindow.swift`、`SettingsPages.swift`）**：
+  - `SettingsWindow` 根 `NSHostingController` 与 `SettingsPageContainer` 各页子 `NSHostingController` 显式设 `sizingOptions = []`，由 `NSWindow` 独占最小尺寸（900×560）与记忆窗口大小。
+
+### 118.3 验证级别
+
+- **CI harness / 离屏渲染（`scripts/connections-ui-test.sh`，用例 `UI-01`）**：
+  - 用真实 `PanelView` / `PanelHostingView` 覆盖短名、22 字符和 41 字符服务器名，断言面板宽度固定 340 pt 且所有子视图横向落在 `[0, 340]` 内；在去掉修复的旧代码上复跑确认失败（22 字符域名子视图左移至 `x = -11.5`）。
+  - 在 600 pt 尾对齐容器内实测 `Footnote` 与 `SplitOrderStrip` 占满宽度且左缘从 0 起。
+  - 核对 `SettingsWindow` 根与全部 7 个标签页 `NSHostingController` 的 `sizingOptions == []`。
+- **需实测（L91）**：本机暂无 macOS 13 / 14 虚拟机环境，真机 macOS 13 / 14 上的面板、设置 7 页与弹窗视觉表现仍需在对应系统版本上复核。
+

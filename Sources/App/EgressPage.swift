@@ -96,8 +96,7 @@ struct EgressProtectionPage: View {
             } header: {
                 statusBar
             } footer: {
-                Text("命中代理的受保护网站经代理检查出口，其余经 Cisco 或本地网络检查出口；出口不对直接拦住。Cisco 关闭时仍照常保护。受保护网站不走 QUIC。")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Footnote("命中代理的受保护网站经代理检查出口，其余经 Cisco 或本地网络检查出口；出口不对直接拦住。Cisco 关闭时仍照常保护。受保护网站不走 QUIC。")
             }
             if !config.groups.isEmpty {
                 checkingSection

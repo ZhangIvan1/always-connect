@@ -164,6 +164,7 @@ struct ConnectionsUITest {
         checkEgressDomainException()
         checkTextTrim()
         checkActionDispatch()
+        checkLowMacOSLayout()
         if let output = ProcessInfo.processInfo.environment["AC_EGRESS_RENDER_DIR"] { renderEgress(to: output) }
         // Use the real settings process' snapshot entry. A late engine state
         // can still say connected while the menu App reports a trust failure.
@@ -486,6 +487,115 @@ struct ConnectionsUITest {
         check(TextTrim.liveRuleLines(old: "", new: "  example.com \n  example.org  \n") == "example.com\nexample.org",
               "liveRuleLines cleans pasted multi-line rules immediately")
         print("PASS input auto-trim cleans paste and blur without fighting normal typing")
+    }
+
+    /// Regression for macOS 13–14 window & panel layout (DESIGN §一百一十八):
+    /// long server hostnames must stay inside the 340 pt panel without shifting
+    /// rows past the left edge; grouped Form footers must span full width so
+    /// macOS 13–14 does not trailing-align single-line footers; and Settings
+    /// hosting controllers must leave window sizing to NSWindow.
+    @MainActor private static func checkLowMacOSLayout() {
+        let client = HelperClient.shared
+        let originalProfile = ProfileStore.loadProfile()
+        let originalSettings = ProfileStore.loadAppSettings()
+        defer {
+            ProfileStore.saveProfile(originalProfile)
+            ProfileStore.saveAppSettings(originalSettings)
+            client.applyRemoteSnapshot(#"{"state":0}"#)
+        }
+        client.applyRemoteSnapshot(#"{"state":1,"networkHeld":true,"ownConnection":false,"loginProtectionNotice":"网络已拦截。暂无可信网关地址，请恢复直连后准备网关地址","detail":"网络已更新，等待确认 VPN 接口；断线保护已开启","hasCredentials":true}"#)
+        var settings = originalSettings
+        settings.dropProtection = true
+        settings.proxyRoutes = []
+        ProfileStore.saveAppSettings(settings)
+
+        for name in ["VPN-A", "dvpn-2.example-abc.com", "vpn-gateway-north-02.corp.example-org.com"] {
+            var profile = Profile()
+            profile.servers = [ServerEntry(name: name, address: name)]
+            profile.server = name
+            ProfileStore.saveProfile(profile)
+            let host = PanelHostingView(rootView: PanelView(manager: client, profile: profile, onStart: {}, onStop: {}))
+            host.sizingOptions = .intrinsicContentSize
+            let size = host.fittingSize
+            check(abs(size.width - 340) <= 0.5, "panel keeps 340 pt width for server \(name) (got \(size.width))")
+            let bounds = NSRect(origin: .zero, size: size)
+            let window = NSWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            host.frame = bounds
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            host.layoutSubtreeIfNeeded()
+            var overflow: String?
+            func walk(_ view: NSView) {
+                guard overflow == nil else { return }
+                let rect = view.convert(view.bounds, to: host)
+                if rect.width > 0 && rect.height > 0 && (rect.minX < -0.5 || rect.maxX > bounds.width + 0.5) {
+                    overflow = "\(type(of: view)) \(rect)"
+                    return
+                }
+                for child in view.subviews { walk(child) }
+            }
+            walk(host)
+            window.close()
+            check(overflow == nil, "panel subviews stay inside 340 pt for server \(name): \(overflow ?? "")")
+        }
+
+        // Emulate macOS 13–14 grouped Form trailing alignment for narrow footers:
+        // a full-width leading footer must start at x=0 and fill the 600 pt container.
+        func measureInTrailingContainer<V: View>(_ content: V) -> CGRect {
+            var measured = CGRect.zero
+            let wrapped = ZStack(alignment: .trailing) {
+                content.background(GeometryReader { proxy in
+                    Color.clear.onAppear { measured = proxy.frame(in: .named("box")) }
+                })
+            }
+            .frame(width: 600, height: 80, alignment: .trailing)
+            .coordinateSpace(name: "box")
+            let host = NSHostingView(rootView: wrapped)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 80),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            host.frame = NSRect(x: 0, y: 0, width: 600, height: 80)
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+            host.layoutSubtreeIfNeeded()
+            window.close()
+            return measured
+        }
+        let footnoteRect = measureInTrailingContainer(Footnote("点圆圈选用。"))
+        check(footnoteRect.minX <= 1 && footnoteRect.width >= 590,
+              "Footnote fills width and stays leading-aligned on macOS 13–14 (got \(footnoteRect))")
+        let stripRect = measureInTrailingContainer(SplitOrderStrip())
+        check(stripRect.minX <= 1 && stripRect.width >= 590,
+              "SplitOrderStrip fills width and stays leading-aligned on macOS 13–14 (got \(stripRect))")
+
+        let defaults = UserDefaults(suiteName: AppGroups.suiteName)!
+        let settingsWindow = SettingsWindow.makeWindow(AnyView(SettingsView().defaultAppStorage(defaults)))
+        settingsWindow.contentView?.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+        settingsWindow.contentView?.layoutSubtreeIfNeeded()
+        guard let rootHost = settingsWindow.contentViewController as? NSHostingController<AnyView> else {
+            fail("SettingsWindow did not wrap its root view in NSHostingController")
+        }
+        check(rootHost.sizingOptions.isEmpty, "SettingsWindow root hosting controller clears sizingOptions")
+        func findTabController(in view: NSView) -> NSTabViewController? {
+            if let tab = view.nextResponder as? NSTabViewController { return tab }
+            return view.subviews.lazy.compactMap(findTabController).first
+        }
+        guard let rootView = settingsWindow.contentView, let tabs = findTabController(in: rootView) else {
+            fail("SettingsWindow did not create SettingsPageContainer NSTabViewController")
+        }
+        check(tabs.children.count == SettingsPages.all.count, "all settings pages are hosted")
+        for child in tabs.children {
+            guard let hosting = child as? NSHostingController<AnyView> else {
+                fail("settings tab child is not an NSHostingController")
+            }
+            check(hosting.sizingOptions.isEmpty, "settings tab hosting controller clears sizingOptions")
+        }
+        settingsWindow.close()
+        print("PASS panel bounds, grouped Form footers and Settings hosting sizingOptions for macOS 13–14")
     }
 
     @MainActor private static func renderEgress(to output: String) {

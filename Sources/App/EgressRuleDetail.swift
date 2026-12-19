@@ -94,14 +94,13 @@ struct EgressRuleDetail: View {
                 } header: {
                     Text("要保护的网站或网段")
                 } footer: {
-                    Text("直接在框里增删改，点「完成」保存。网址、*.example.com、粘贴的 Clash 规则行会统一成上面这种写法。")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Footnote("直接在框里增删改，点「完成」保存。网址、*.example.com、粘贴的 Clash 规则行会统一成上面这种写法。")
                 }
                 Section {
                     RouteDNSFields(draft: $dns, automatic: "隧道 DNS")
                 } footer: {
                     if !dns.automatic {
-                        Text("通过自建连接查询。网站走代理时使用对应代理的 DNS。").font(.caption)
+                        Footnote("通过自建连接查询。网站走代理时使用对应代理的 DNS。")
                     }
                 }
 

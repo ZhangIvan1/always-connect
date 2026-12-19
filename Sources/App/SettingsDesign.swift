@@ -201,6 +201,7 @@ struct PageHeader<Trailing: View>: View {
             Spacer(minLength: 12)
             trailing()
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.bottom, 6)
         .textCase(nil)
         .accessibilityElement(children: .contain)
@@ -263,6 +264,7 @@ struct SplitOrderStrip: View {
             }
         }
         .font(.caption)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
 

@@ -6305,3 +6305,27 @@ expect = [
   "后台服务日志不再有代理网卡自身地址、组播的失败和「应答已过期」",
 ]
 refs = ["DESIGN §一百一十二", "L88", "L89"]
+
+# ───────────────────────── 低版本 macOS 界面布局 ─────────────────────────
+
+[[case]]
+id = "UI-01"
+feature = "cisco"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/connections-ui-test.sh"
+timeout_sec = 180
+title = "菜单栏面板长服务器名不溢出、分组表单脚注左对齐与设置窗宿主尺寸约束"
+run = ["scripts/connections-ui-test.sh"]
+expect = [
+  "短名、22 字符与 41 字符服务器名下菜单栏面板保持 340 pt 宽度，全部子视图落在 [0, 340] 内不左移裁切",
+  "Footnote 与 SplitOrderStrip 在尾对齐容器内占满宽度并左对齐，避免 macOS 13–14 分组表单单行脚注靠右",
+  "SettingsWindow 根与全部 7 个标签页 NSHostingController 均清空 sizingOptions，由 NSWindow 管理窗口尺寸",
+]
+refs = ["DESIGN §一百一十八", "L91"]
+notes = "复现 macOS 14.2 现场长域名导致面板总控卡下方整块左移裁切与分组表单单行脚注右对齐。本机无 macOS 13/14 虚拟机，真机对应系统版本视觉核对见 L91。"

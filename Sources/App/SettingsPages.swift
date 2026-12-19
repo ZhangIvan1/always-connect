@@ -71,7 +71,10 @@ private struct SettingsPageContainer: NSViewControllerRepresentable {
         controller.tabView.tabViewType = .noTabsNoBorder
         controller.transitionOptions = []
         for page in pages {
-            controller.addChild(NSHostingController(rootView: page))
+            let child = NSHostingController(rootView: page)
+            // Keep NSWindow in charge of min/current size across tab switches on macOS 13–14.
+            child.sizingOptions = []
+            controller.addChild(child)
         }
         controller.selectedTabViewItemIndex = selection
         return controller
@@ -88,6 +91,8 @@ private struct SettingsPageContainer: NSViewControllerRepresentable {
 }
 
 /// A card footer: one or two short lines, secondary.
+/// Full-width leading alignment avoids macOS 13–14 grouped Form trailing-aligning
+/// single-line section footers (DESIGN §一百一十八).
 struct Footnote: View {
     var text: String
     init(_ text: String) { self.text = text }
@@ -95,7 +100,9 @@ struct Footnote: View {
         Text(text)
             .font(.caption)
             .foregroundStyle(.secondary)
+            .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
