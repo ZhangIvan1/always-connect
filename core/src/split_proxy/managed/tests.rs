@@ -501,3 +501,162 @@ fn active_managed_specs_skips_unreferenced_nodes_and_keeps_fallbacks() {
     assert!(active.contains_key(&1), "referenced fallback must stay active");
     assert!(!active.contains_key(&2), "unreferenced orphan managed node must be skipped");
 }
+
+#[test]
+fn idle_retire_and_try_acquire_are_mutually_exclusive() {
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    // Window A: idle_watcher seals retirement before running terminate_now().
+    // A concurrent Ready fast-path call to lease.try_acquire_stream() during
+    // that exact window MUST observe None instead of binding to the dying lease.
+    let mgr = super::ManagedManager {
+        inner: Arc::new(std::sync::Mutex::new(super::ManagerInner::default())),
+        ready_cv: Arc::new(std::sync::Condvar::new()),
+        idle_cv: Arc::new(std::sync::Condvar::new()),
+        next_gen: std::sync::atomic::AtomicU64::new(1),
+    };
+    mgr.set_idle_release_for_test(Duration::from_millis(20));
+
+    let entered_window = Arc::new(Barrier::new(2));
+    let release_window = Arc::new(Barrier::new(2));
+    let e_hook = entered_window.clone();
+    let r_hook = release_window.clone();
+    mgr.set_idle_hooks_for_test(
+        None,
+        Some(Arc::new(move || {
+            e_hook.wait();
+            r_hook.wait();
+        })),
+    );
+
+    let lease = super::process::GenerationLease::dummy_for_test();
+    let spec = ManagedSpec::Trojan(trojan::TrojanSpec {
+        host: "t.example".into(),
+        port: 443,
+        password: "pw".into(),
+        sni: Some("t.example".into()),
+        pin_sha256: None,
+        via_cisco: false,
+    });
+    mgr.install_test_lease(0, spec, lease.clone());
+
+    // Wait until idle_watcher has sealed retirement and paused right before terminate_now().
+    entered_window.wait();
+    assert!(
+        lease.try_acquire_stream().is_none(),
+        "must never acquire a stream guard on a lease sealed for idle retirement"
+    );
+    assert_eq!(lease.active_streams(), 0);
+    release_window.wait();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while mgr.running_process_count() != 0 {
+        assert!(std::time::Instant::now() < deadline, "idle watcher did not finish retirement");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn idle_watcher_never_misses_last_guard_drop_before_wait() {
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Window B: idle_watcher observes active_streams == 1 and enters the hook
+    // immediately before calling `idle_cv.wait(st)`. Another thread drops the
+    // last guard concurrently. Because `on_idle` serializes on ManagerInner,
+    // the notification cannot be lost and retirement must complete promptly.
+    let mgr = super::ManagedManager {
+        inner: Arc::new(std::sync::Mutex::new(super::ManagerInner::default())),
+        ready_cv: Arc::new(std::sync::Condvar::new()),
+        idle_cv: Arc::new(std::sync::Condvar::new()),
+        next_gen: std::sync::atomic::AtomicU64::new(1),
+    };
+    mgr.set_idle_release_for_test(Duration::from_millis(30));
+
+    let lease = super::process::GenerationLease::dummy_for_test();
+    let guard = lease.try_acquire_stream().expect("initial stream guard");
+
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(Some(tx));
+    mgr.set_idle_hooks_for_test(
+        Some(Arc::new(move || {
+            if let Some(sender) = tx.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+            // Give the dropper thread time to decrement active_streams to 0 and
+            // block on ManagerInner before we enter `idle_cv.wait(st)`.
+            std::thread::sleep(Duration::from_millis(40));
+        })),
+        None,
+    );
+
+    let dropper = std::thread::spawn(move || {
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("watcher did not reach pre-wait hook");
+        drop(guard);
+    });
+
+    let spec = ManagedSpec::Trojan(trojan::TrojanSpec {
+        host: "t.example".into(),
+        port: 443,
+        password: "pw".into(),
+        sni: Some("t.example".into()),
+        pin_sha256: None,
+        via_cisco: false,
+    });
+    mgr.install_test_lease(0, spec, lease);
+
+    dropper.join().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while mgr.running_process_count() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lost wakeup: idle watcher stalled after last guard dropped before wait"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn route_via_same_route_rejects_same_index_node_or_credential_change() {
+    use crate::split_proxy::{Kind, RouteVia, Server};
+    use std::sync::Arc;
+
+    let spec_a = Arc::new(ManagedSpec::Trojan(trojan::TrojanSpec {
+        host: "a.example".into(),
+        port: 443,
+        password: "pw-a".into(),
+        sni: Some("a.example".into()),
+        pin_sha256: None,
+        via_cisco: false,
+    }));
+    let spec_b = Arc::new(ManagedSpec::Trojan(trojan::TrojanSpec {
+        host: "a.example".into(),
+        port: 443,
+        password: "pw-b".into(),
+        sni: Some("a.example".into()),
+        pin_sha256: None,
+        via_cisco: false,
+    }));
+    let srv1 = Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: 10001, auth: None };
+    let srv2 = Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: 10002, auth: None };
+
+    let standby_a = RouteVia::ManagedStandby { index: 0, health_key: None, managed_spec: Some(spec_a.clone()) };
+    let proxy_a = RouteVia::Proxy { server: srv1.clone(), index: 0, health_key: None, managed_spec: Some(spec_a.clone()) };
+    let proxy_a2 = RouteVia::Proxy { server: srv2, index: 0, health_key: None, managed_spec: Some(spec_a) };
+    let standby_b = RouteVia::ManagedStandby { index: 0, health_key: None, managed_spec: Some(spec_b.clone()) };
+    let proxy_b = RouteVia::Proxy { server: srv1.clone(), index: 0, health_key: None, managed_spec: Some(spec_b) };
+    let native_0 = RouteVia::Proxy { server: srv1, index: 0, health_key: None, managed_spec: None };
+
+    // Same index + identical spec matches across Standby <-> Proxy transitions.
+    assert!(standby_a.same_route(&proxy_a));
+    assert!(proxy_a.same_route(&proxy_a2));
+    // Same index with rotated password or switched to native MUST NOT match.
+    assert!(!standby_a.same_route(&standby_b));
+    assert!(!proxy_a.same_route(&standby_b));
+    assert!(!proxy_a.same_route(&proxy_b));
+    assert!(!proxy_a.same_route(&native_0));
+    assert!(!standby_a.same_route(&native_0));
+}

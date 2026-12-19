@@ -22,6 +22,39 @@ const UDP_IDLE: Duration = Duration::from_secs(120);
 /// How often an open flow's thread looks at its idle time and the stop
 /// flag (only while a flow exists; none when UDP is unused).
 const UDP_CHECK: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+static TEST_UDP_IDLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static TEST_UDP_CHECK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn set_udp_timeouts_for_test(idle: Option<Duration>, check: Option<Duration>) {
+    TEST_UDP_IDLE_MS.store(idle.map_or(0, |d| d.as_millis() as u64), Ordering::Release);
+    TEST_UDP_CHECK_MS.store(check.map_or(0, |d| d.as_millis() as u64), Ordering::Release);
+}
+
+fn udp_idle_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_UDP_IDLE_MS.load(Ordering::Acquire);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    UDP_IDLE
+}
+
+fn udp_check_interval() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_UDP_CHECK_MS.load(Ordering::Acquire);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    UDP_CHECK
+}
 /// A proxy that refused a flow is not asked again for this long.
 const UDP_RETRY: Duration = Duration::from_secs(15);
 /// After one end has half-closed, a Mac socket filter lets the FIN we send it
@@ -452,6 +485,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
     };
 
     let mut stream_guard: Option<ActiveStreamGuard> = None;
+    let mut resolved_via_update: Option<RouteVia> = None;
     let (opened, proxy_index) = if local_proxy {
         let res = match resolved.pin.or_else(|| routing.passthrough(&resolved.target)) {
             Some(ip) => crate::child_io::tcp_connect(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
@@ -462,14 +496,26 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         (res, None)
     } else {
         match &resolved.via {
-            RouteVia::Proxy { index, health_key, .. }
-            | RouteVia::ManagedStandby { index, health_key } => {
+            RouteVia::Proxy { index, health_key, managed_spec, .. }
+            | RouteVia::ManagedStandby { index, health_key, managed_spec } => {
                 let target = resolved.dial_target();
                 let port = destination.port();
-                let opened = match routing.acquire_stream_endpoint(*index) {
+                let opened = match routing.acquire_stream_endpoint_checked(*index, managed_spec.as_deref()) {
                     Ok((local_server, tunnel_server, guard)) => {
                         stream_guard = guard;
-                        open_managed_or_direct(*index, &local_server, tunnel_server.as_ref(), &target, port)
+                        // Re-check that this stream was not evicted by a concurrent
+                        // reroute while waiting for cold/post-idle startup.
+                        if !open.lock().unwrap().streams.contains_key(&id) {
+                            Err("代理规则已更改，连接已取消".to_owned())
+                        } else {
+                            resolved_via_update = Some(RouteVia::Proxy {
+                                server: local_server.clone(),
+                                index: *index,
+                                health_key: *health_key,
+                                managed_spec: managed_spec.clone(),
+                            });
+                            open_managed_or_direct(*index, &local_server, tunnel_server.as_ref(), &target, port)
+                        }
                     }
                     Err(reason) => Err(reason),
                 };
@@ -493,6 +539,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
             if let Some((n, key)) = proxy_index { routing.record_for(n, key, Some(&reason)); }
             // Release primary stream guard before failing over to backup.
             drop(stream_guard.take());
+            resolved_via_update = None;
             // The proxy's backup, for this connection too (spec/trojan-proxy.md §4.2).
             match fail_over(routing, &resolved, destination.port()) {
                 Some((opened, retry, via, backup_guard)) => {
@@ -524,6 +571,9 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         let mut open = open.lock().unwrap();
         if let (Some(entry), Ok(copy)) = (open.streams.get_mut(&id), upstream.try_clone()) {
             entry.upstream = Some(copy);
+            if let Some(concrete_via) = resolved_via_update.take() {
+                entry.route.via = concrete_via;
+            }
         } else {
             open.streams.remove(&id);
             reset(&client);
@@ -592,23 +642,29 @@ fn open_managed_or_direct(
 fn fail_over(routing: &Arc<Routing>, resolved: &ResolvedTarget, port: u16)
     -> Option<((TcpStream, Vec<u8>), ResolvedTarget, (usize, Option<(u128, u64)>), Option<ActiveStreamGuard>)>
 {
-    let retry = routing.fail_over(resolved)?;
+    let mut retry = routing.fail_over(resolved)?;
     if routing.check_egress(&retry).is_err() { return None; }
-    let (index, health_key) = match &retry.via {
-        RouteVia::Proxy { index, health_key, .. }
-        | RouteVia::ManagedStandby { index, health_key } => (*index, *health_key),
+    let (index, health_key, managed_spec) = match &retry.via {
+        RouteVia::Proxy { index, health_key, managed_spec, .. }
+        | RouteVia::ManagedStandby { index, health_key, managed_spec } => (*index, *health_key, managed_spec.clone()),
         RouteVia::Local => return None,
     };
-    let target = retry.dial_target();
-    let (local_server, tunnel_server, guard) = match routing.acquire_stream_endpoint(index) {
+    let (local_server, tunnel_server, guard) = match routing.acquire_stream_endpoint_checked(index, managed_spec.as_deref()) {
         Ok(acquired) => acquired,
         Err(reason) => {
             routing.record_for(index, health_key, Some(&reason));
             return None;
         }
     };
+    retry.via = RouteVia::Proxy {
+        server: local_server.clone(),
+        index,
+        health_key,
+        managed_spec,
+    };
+    let target = retry.dial_target();
     match open_managed_or_direct(index, &local_server, tunnel_server.as_ref(), &target, port) {
-        Ok(opened) => Some((opened, retry.clone(), (index, health_key), guard)),
+        Ok(opened) => Some((opened, retry, (index, health_key), guard)),
         Err(reason) => {
             routing.record_for(index, health_key, Some(&reason));
             None
@@ -785,24 +841,25 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
     }
     let pin = resolved.pin;
     let target = resolved.dial_target().into_owned();
-    let (n, health_key) = match &resolved.via {
-        RouteVia::Proxy { server, index, health_key } => {
+    let (n, health_key, managed_spec) = match &resolved.via {
+        RouteVia::Proxy { server, index, health_key, managed_spec } => {
             if server.kind != Kind::Socks5 && !raw {
                 // HTTP CONNECT carries TCP only; the app falls back to TCP.
                 return false;
             }
-            (*index, *health_key)
+            (*index, *health_key, managed_spec.clone())
         }
-        RouteVia::ManagedStandby { index, health_key } => {
+        RouteVia::ManagedStandby { index, health_key, managed_spec } => {
             if !raw && routing.table().managed_specs().get(index).is_some_and(|s| !s.kind().carries_udp()) {
                 return false;
             }
-            (*index, *health_key)
+            (*index, *health_key, managed_spec.clone())
         }
         RouteVia::Local => return false,
     };
+    let udp_idle = udp_idle_timeout();
     if table.len() >= MAX_FLOWS {
-        table.retain(|_, flow| flow.last.elapsed() < UDP_IDLE);
+        table.retain(|_, flow| flow.last.elapsed() < udp_idle);
         if table.len() >= MAX_FLOWS { routing.failed(&target.label(), "同时经代理的 UDP 太多"); return true; }
     }
     let generation = Arc::new(());
@@ -817,6 +874,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
     let started = std::thread::Builder::new().name("ac-proxy-udp".into()).stack_size(STACK).spawn(move || {
         let flows = thread_flows;
         let mut udp_guard: Option<ActiveStreamGuard> = None;
+        let mut concrete_via: Option<RouteVia> = None;
         let opened = if raw {
             pin.or_else(|| routing.passthrough(&target)).ok_or_else(|| "本机代理自己的 UDP 没有可用的真实地址".to_owned())
                 .and_then(|ip| crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
@@ -824,8 +882,14 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
                     .map_err(|e| format!("本机代理自己的 UDP 没能接通（{e}）")))
                 .map(|socket| (None, socket))
         } else {
-            routing.acquire_stream_endpoint(n).and_then(|(server, _, guard)| {
+            routing.acquire_stream_endpoint_checked(n, managed_spec.as_deref()).and_then(|(server, _, guard)| {
                 udp_guard = guard;
+                concrete_via = Some(RouteVia::Proxy {
+                    server: server.clone(),
+                    index: n,
+                    health_key,
+                    managed_spec: managed_spec.clone(),
+                });
                 udp_associate(&server).map(|(control, socket)| (Some(control), socket))
             })
         };
@@ -844,7 +908,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
             if let Some(peer) = control.as_ref().and_then(|c| c.peer_addr().ok()) { routing.connected_to(n, peer); }
         }
         let relay = Arc::new(relay);
-        let _ = relay.set_read_timeout(Some(UDP_CHECK));
+        let _ = relay.set_read_timeout(Some(udp_check_interval()));
         let leg = if raw { None } else { relay.peer_addr().ok().map(|peer| routing.leg_for(n, peer.ip())) };
         {
             let mut table = flows.lock().unwrap();
@@ -853,6 +917,9 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
             flow.state = FlowState::Ready(relay.clone());
             flow.control = control.as_ref().and_then(|c| c.try_clone().ok());
             flow.leg = leg;
+            if let Some(via) = concrete_via {
+                flow.via = via;
+            }
             flow._guard = udp_guard;
             if raw { let _ = relay.send(&first); }
             else if let Some(packet) = udp_wrap(&target, destination.port(), &first) { let _ = relay.send(&packet); }
@@ -883,7 +950,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
             }
             if stopped.load(Ordering::Acquire) { break; }
             let idle = flows.lock().unwrap().get(&key)
-                .is_none_or(|flow| !Arc::ptr_eq(&flow.generation, &generation) || flow.last.elapsed() >= UDP_IDLE);
+                .is_none_or(|flow| !Arc::ptr_eq(&flow.generation, &generation) || flow.last.elapsed() >= udp_idle_timeout());
             if idle { break; }
         }
         let mut table = flows.lock().unwrap();

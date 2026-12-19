@@ -92,10 +92,16 @@ struct ManagerInner {
     allow_vpn_tunnel: bool,
     backoff_step: usize,
     idle_watcher_active: bool,
+    idle_notify_epoch: u64,
     idle_release_after: Duration,
     /// Optional override for tests (replaces live VPN utun lookup).
     #[cfg(test)]
     test_tunnel_if: Option<String>,
+    /// Deterministic interleaving hooks for idle-reaper concurrency tests.
+    #[cfg(test)]
+    test_before_idle_wait: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    test_after_retire_before_term: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for ManagerInner {
@@ -116,9 +122,14 @@ impl Default for ManagerInner {
             allow_vpn_tunnel: false,
             backoff_step: 0,
             idle_watcher_active: false,
+            idle_notify_epoch: 0,
             idle_release_after: DEFAULT_IDLE_RELEASE_AFTER,
             #[cfg(test)]
             test_tunnel_if: None,
+            #[cfg(test)]
+            test_before_idle_wait: None,
+            #[cfg(test)]
+            test_after_retire_before_term: None,
         }
     }
 }
@@ -399,20 +410,49 @@ impl ManagedManager {
         index: usize,
         timeout: Duration,
     ) -> Result<(NodeEntrance, ActiveStreamGuard), String> {
+        self.ensure_ready_for_spec(index, None, timeout)
+    }
+
+    /// Like `ensure_ready_for`, additionally enforcing that `index` still maps
+    /// to `expected_spec` (preventing stale streams from binding to a replaced
+    /// node or rotated credentials at the same index).
+    pub fn ensure_ready_for_spec(
+        &self,
+        index: usize,
+        expected_spec: Option<&ManagedSpec>,
+        timeout: Duration,
+    ) -> Result<(NodeEntrance, ActiveStreamGuard), String> {
         let deadline = Instant::now() + timeout;
         let mut state = self.inner.lock().unwrap();
         loop {
             if !state.path_ready {
                 return Err("本地网络暂不可用，等待恢复…".to_owned());
             }
-            if !state.specs.contains_key(&index) {
+            let Some(current_spec) = state.specs.get(&index) else {
                 return Err("规则指向的代理不存在或已停用".to_owned());
+            };
+            if let Some(want) = expected_spec {
+                if current_spec != want {
+                    return Err("代理配置已更改，请重新连接".to_owned());
+                }
             }
             if let Some(cur) = &state.current {
                 if cur.lease.as_ref().is_some_and(|l| l.is_alive()) {
-                    if let Some(ent) = cur.entrances.get(&index) {
-                        let guard = ent.lease.acquire_stream();
-                        return Ok((ent.clone(), guard));
+                    let spec_ok = cur
+                        .fingerprints
+                        .get(&index)
+                        .is_some_and(|fp| expected_spec.is_none_or(|want| &fp.spec == want));
+                    if spec_ok {
+                        if let Some(ent) = cur.entrances.get(&index) {
+                            if let Some((guard, was_zero)) = ent.lease.try_acquire_stream_raw() {
+                                let ent_clone = ent.clone();
+                                if was_zero {
+                                    state.idle_notify_epoch = state.idle_notify_epoch.wrapping_add(1);
+                                    self.idle_cv.notify_all();
+                                }
+                                return Ok((ent_clone, guard));
+                            }
+                        }
                     }
                 }
             }
@@ -688,7 +728,56 @@ impl ManagedManager {
 
     #[cfg(test)]
     pub(crate) fn set_idle_release_for_test(&self, delay: Duration) {
-        self.inner.lock().unwrap().idle_release_after = delay;
+        let mut st = self.inner.lock().unwrap();
+        st.idle_release_after = delay;
+        st.idle_notify_epoch = st.idle_notify_epoch.wrapping_add(1);
+        self.idle_cv.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_idle_hooks_for_test(
+        &self,
+        before_wait: Option<Arc<dyn Fn() + Send + Sync>>,
+        after_retire_before_term: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        let mut st = self.inner.lock().unwrap();
+        st.test_before_idle_wait = before_wait;
+        st.test_after_retire_before_term = after_retire_before_term;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_lease(&self, idx: usize, spec: ManagedSpec, lease: Arc<GenerationLease>) {
+        let idle_inner = self.inner.clone();
+        let idle_cv = self.idle_cv.clone();
+        lease.set_on_idle(Arc::new(move || {
+            let mut st = idle_inner.lock().unwrap();
+            st.idle_notify_epoch = st.idle_notify_epoch.wrapping_add(1);
+            idle_cv.notify_all();
+        }));
+        lease.touch_activity();
+        let mut st = self.inner.lock().unwrap();
+        st.path_ready = true;
+        st.desired_rev = st.desired_rev.wrapping_add(1);
+        st.specs.insert(idx, spec.clone());
+        let mut fps = BTreeMap::new();
+        fps.insert(idx, NodeFingerprint { spec, resolved_ip: Ipv4Addr::LOCALHOST, tunnel_if: None });
+        let mut ents = HashMap::new();
+        ents.insert(idx, NodeEntrance {
+            local: Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: 1, auth: None },
+            tunnel: None,
+            server_ip: Ipv4Addr::LOCALHOST,
+            ports: "1".into(),
+            lease: lease.clone(),
+        });
+        st.current = Some(LiveGeneration {
+            generation: self.next_gen.fetch_add(1, Ordering::AcqRel),
+            fingerprints: fps,
+            entrances: ents,
+            lease: Some(lease),
+            stop_monitor: Arc::new(AtomicBool::new(true)),
+        });
+        ensure_idle_watcher_locked(&mut st, &self.inner, &self.idle_cv);
+        st.idle_notify_epoch = st.idle_notify_epoch.wrapping_add(1);
         self.idle_cv.notify_all();
     }
 }
@@ -738,42 +827,53 @@ fn ensure_idle_watcher_locked(
                     st.idle_watcher_active = false;
                     return;
                 }
-                if lease.active_streams() > 0 {
-                    // 0 Hz idle wait while any TCP stream, UDP flow, or probe is open.
-                    let _guard = idle_cv.wait(st).unwrap();
-                    continue;
-                }
                 let limit = st.idle_release_after;
-                let elapsed = lease.last_idle_at().elapsed();
-                if elapsed >= limit {
-                    // Double-check still zero active streams before retiring to Standby.
-                    if lease.active_streams() > 0 {
-                        continue;
-                    }
-                    let old = st.current.take();
-                    if let Some(old) = old {
-                        old.stop_monitor.store(true, Ordering::Release);
-                        if st.path_ready {
-                            if let Some(routing) = st.routing.clone() {
-                                for &idx in old.entrances.keys() {
-                                    if st.specs.contains_key(&idx) {
-                                        routing.set_managed_standby(idx);
+                // Lock order is strictly ManagerInner -> Lease.activity (never reversed).
+                // Because `on_idle` also acquires ManagerInner before calling `notify_all`,
+                // any drop from 1 -> 0 after `try_retire_if_idle` is serialized after
+                // `idle_cv.wait(st)` releases ManagerInner, eliminating lost wakeups.
+                match lease.try_retire_if_idle(limit) {
+                    Ok(()) => {
+                        let old = st.current.take();
+                        #[cfg(test)]
+                        let after_retire = st.test_after_retire_before_term.take();
+                        if let Some(old) = old {
+                            old.stop_monitor.store(true, Ordering::Release);
+                            if st.path_ready {
+                                if let Some(routing) = st.routing.clone() {
+                                    for &idx in old.entrances.keys() {
+                                        if st.specs.contains_key(&idx) {
+                                            routing.set_managed_standby(idx);
+                                        }
                                     }
                                 }
                             }
+                            st.idle_watcher_active = false;
+                            drop(st);
+                            #[cfg(test)]
+                            if let Some(hook) = after_retire {
+                                hook();
+                            }
+                            if let Some(old_lease) = old.lease {
+                                old_lease.terminate_now();
+                            }
+                            return;
                         }
                         st.idle_watcher_active = false;
-                        drop(st);
-                        if let Some(old_lease) = old.lease {
-                            old_lease.terminate_now();
-                        }
                         return;
                     }
-                    st.idle_watcher_active = false;
-                    return;
+                    Err(None) => {
+                        #[cfg(test)]
+                        if let Some(hook) = st.test_before_idle_wait.take() {
+                            hook();
+                        }
+                        // 0 Hz wait while any TCP stream, UDP flow, or probe is active.
+                        let _guard = idle_cv.wait(st).unwrap();
+                    }
+                    Err(Some(wait_for)) => {
+                        let (_guard, _) = idle_cv.wait_timeout(st, wait_for).unwrap();
+                    }
                 }
-                let wait_for = limit.saturating_sub(elapsed);
-                let (_guard, _) = idle_cv.wait_timeout(st, wait_for).unwrap();
             }
         })
         .ok();
@@ -1042,8 +1142,13 @@ fn reconcile_worker(
     // old process terminates immediately; otherwise it retires when its last
     // unchanged stream finishes (spec §3).
     let stop_monitor = Arc::new(AtomicBool::new(false));
+    let idle_inner_hook = inner.clone();
     let idle_cv_hook = idle_cv.clone();
     lease.set_on_idle(Arc::new(move || {
+        // Lock ManagerInner before notify_all so idle_watcher can never miss
+        // the 1 -> 0 transition between `try_retire_if_idle` and `idle_cv.wait`.
+        let mut st = idle_inner_hook.lock().unwrap();
+        st.idle_notify_epoch = st.idle_notify_epoch.wrapping_add(1);
         idle_cv_hook.notify_all();
     }));
     lease.touch_activity();

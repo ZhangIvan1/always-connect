@@ -7,7 +7,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -299,6 +298,12 @@ struct LeaseState {
     kq: Option<i32>,
 }
 
+struct LeaseActivity {
+    active_streams: usize,
+    retired: bool,
+    last_idle_at: Instant,
+}
+
 /// RAII guard held by every active TCP stream, UDP association, and in-flight
 /// probe referencing a managed engine generation. Keeps both draining old
 /// generations alive and prevents the idle reaper from retiring an active child.
@@ -308,8 +313,17 @@ pub struct ActiveStreamGuard {
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        if self.lease.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
-            *self.lease.last_idle_at.lock().unwrap() = Instant::now();
+        let became_zero = {
+            let mut act = self.lease.activity.lock().unwrap();
+            act.active_streams = act.active_streams.saturating_sub(1);
+            if act.active_streams == 0 {
+                act.last_idle_at = Instant::now();
+                true
+            } else {
+                false
+            }
+        };
+        if became_zero {
             self.lease.notify_idle_state();
         }
     }
@@ -323,8 +337,7 @@ pub struct GenerationLease {
     pub generation: u64,
     pid: i32,
     state: Mutex<LeaseState>,
-    active_streams: AtomicUsize,
-    last_idle_at: Mutex<Instant>,
+    activity: Mutex<LeaseActivity>,
     on_idle: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -340,8 +353,11 @@ impl GenerationLease {
                 #[cfg(target_os = "macos")]
                 kq: None,
             }),
-            active_streams: AtomicUsize::new(0),
-            last_idle_at: Mutex::new(Instant::now()),
+            activity: Mutex::new(LeaseActivity {
+                active_streams: 0,
+                retired: false,
+                last_idle_at: Instant::now(),
+            }),
             on_idle: Mutex::new(None),
         })
     }
@@ -357,8 +373,11 @@ impl GenerationLease {
                 #[cfg(target_os = "macos")]
                 kq: None,
             }),
-            active_streams: AtomicUsize::new(0),
-            last_idle_at: Mutex::new(Instant::now()),
+            activity: Mutex::new(LeaseActivity {
+                active_streams: 0,
+                retired: false,
+                last_idle_at: Instant::now(),
+            }),
             on_idle: Mutex::new(None),
         })
     }
@@ -367,16 +386,13 @@ impl GenerationLease {
         self.pid
     }
 
+    #[cfg(test)]
     pub(crate) fn active_streams(&self) -> usize {
-        self.active_streams.load(Ordering::Acquire)
-    }
-
-    pub(super) fn last_idle_at(&self) -> Instant {
-        *self.last_idle_at.lock().unwrap()
+        self.activity.lock().unwrap().active_streams
     }
 
     pub(super) fn touch_activity(&self) {
-        *self.last_idle_at.lock().unwrap() = Instant::now();
+        self.activity.lock().unwrap().last_idle_at = Instant::now();
     }
 
     pub(super) fn set_on_idle(&self, cb: Arc<dyn Fn() + Send + Sync>) {
@@ -390,12 +406,56 @@ impl GenerationLease {
         }
     }
 
-    pub fn acquire_stream(self: &Arc<Self>) -> ActiveStreamGuard {
-        let prev = self.active_streams.fetch_add(1, Ordering::AcqRel);
-        if prev == 0 {
+    /// Acquires a stream guard without invoking `on_idle` (for callers that
+    /// already hold `ManagerInner` and can update `idle_notify_epoch` directly).
+    pub(super) fn try_acquire_stream_raw(self: &Arc<Self>) -> Option<(ActiveStreamGuard, bool)> {
+        let mut act = self.activity.lock().unwrap();
+        if act.retired {
+            return None;
+        }
+        let was_zero = act.active_streams == 0;
+        act.active_streams += 1;
+        drop(act);
+        Some((ActiveStreamGuard { lease: self.clone() }, was_zero))
+    }
+
+    /// Atomically acquires a stream guard only if this generation has NOT been
+    /// retired for shutdown. Returns `None` once `try_retire_if_idle` or
+    /// `mark_retired` has sealed this generation, eliminating the race between
+    /// the Ready fast-path and idle termination.
+    pub fn try_acquire_stream(self: &Arc<Self>) -> Option<ActiveStreamGuard> {
+        let (guard, was_zero) = self.try_acquire_stream_raw()?;
+        if was_zero {
             self.notify_idle_state();
         }
-        ActiveStreamGuard { lease: self.clone() }
+        Some(guard)
+    }
+
+    /// Atomically checks idle eligibility and seals `retired = true` in one
+    /// critical section so no concurrent `try_acquire_stream` can slip in
+    /// between checking zero streams and terminating the child.
+    /// - `Ok(())`: zero active streams & idle >= `limit`; `retired` is now `true`.
+    /// - `Err(None)`: at least one active stream is still open (wait on condvar).
+    /// - `Err(Some(rem))`: zero active streams, wait `rem` until `limit`.
+    pub(super) fn try_retire_if_idle(&self, limit: Duration) -> Result<(), Option<Duration>> {
+        let mut act = self.activity.lock().unwrap();
+        if act.retired {
+            return Ok(());
+        }
+        if act.active_streams > 0 {
+            return Err(None);
+        }
+        let elapsed = act.last_idle_at.elapsed();
+        if elapsed >= limit {
+            act.retired = true;
+            Ok(())
+        } else {
+            Err(Some(limit.saturating_sub(elapsed)))
+        }
+    }
+
+    pub(super) fn mark_retired(&self) {
+        self.activity.lock().unwrap().retired = true;
     }
 
     fn poll_locked(st: &mut LeaseState) {
@@ -534,6 +594,7 @@ impl GenerationLease {
     }
 
     pub(super) fn terminate_now(&self) {
+        self.mark_retired();
         let mut child = {
             let mut st = self.state.lock().unwrap();
             st.child.take()
