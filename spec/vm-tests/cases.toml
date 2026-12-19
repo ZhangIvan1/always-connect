@@ -2531,15 +2531,15 @@ cuts_network = false
 requires = []
 entry = "mock:scripts/proxy-engine-interop-test.sh"
 timeout_sec = 300
-title = "托管引擎按需加载、长连接/UDP 保活不被误关、零活跃流空闲释放与快速恢复"
+title = "托管引擎按需加载、纯 TCP / 真实 Flow 纯 UDP 独立保活、空闲释放、并发冷启与同槽位换节点回归"
 run = ["scripts/proxy-engine-interop-test.sh"]
 expect = [
   "规则表未引用且非备用的孤立托管节点被 active_managed_specs 跳过；sync_on_path 冷启动零流量时保持 0 子进程待机（Standby）",
-  "首条匹配请求在工作线程单飞按需拉起唯一 alwaysconnect-proxy 进程并快速完成回显，不阻塞 TUN 主包循环；长连接 TCP 与活跃 UDP 会话跨过两倍空闲窗口期间进程不退、不断流",
-  "全部活跃流归零满空闲窗口后自动退出归还内存至 0 子进程且 0 Hz 唤醒；随后新请求透明按需重启并完成回显，主备切换与分类重试保持正常",
+  "SGP-06A（纯 TCP）与 SGP-06B（真实 relay/Flow 纯 UDP，测试专用短超时）分别独立从 0 进程冷启并实收回显、各自跨越两倍引擎空闲窗口仍保持同一 PID 不断流、流量结束后真实流/Flow 到期归零并自动退出为 0 子进程、再透明恢复",
+  "SGP-06C 验证 8 并发 TCP+UDP 同时冷启单飞共享 1 个进程；活跃态与冷态 Standby 下同 index 更换节点或凭据时，RouteVia::same_route 判否、reroute 切断旧流且未变节点不断流、新请求严格按新配置执行；退役/获取互斥与 1->0 丢通知两条确定性并发交错单测通过",
 ]
 refs = ["DESIGN §121.7", "L92"]
-notes = "统一单引擎初版在冷启动与空闲期常驻 11.7–14.7 MiB 且多核下存在 quic-go/TLS 锁争抢。引入 GOMAXPROCS=1 + GOGC=50、按需启动与 0 Hz 安全空闲释放后以本用例防功能与长连接误关退化。"
+notes = "统一单引擎初版在冷启动与空闲期常驻 11.7–14.7 MiB 且多核下存在 quic-go/TLS 锁争抢。引入按需启动与 0 Hz 空闲释放后，进一步拆分纯 TCP/纯 UDP 真实 Flow 验证并封堵退役-获取与 1->0 丢通知两个并发窗口及同 index 路由身份判等漏点。"
 
 [[case]]
 id = "TRJ-03"

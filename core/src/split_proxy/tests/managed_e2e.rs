@@ -50,7 +50,16 @@ fn app_rules(manifest: &str, origin: &Origin) -> Vec<String> {
     lines
 }
 
-pub(super) fn check_routes(_manifest: &str, _wire: Vec<String>, origin: &Origin) {
+struct ResetTestTimeouts;
+impl Drop for ResetTestTimeouts {
+    fn drop(&mut self) {
+        managed::shared().set_idle_release_for_test(Duration::from_secs(35));
+        super::relay::set_udp_timeouts_for_test(None, None);
+    }
+}
+
+pub(super) fn check_routes(_manifest: &str, _wire: Vec<String>, origin: &Origin, udp_port: u16) {
+    let _reset = ResetTestTimeouts;
     // macOS sends the actual App output. Linux covers the same relay path
     // with the reference server's rules and has no dependency on Swift.
     #[cfg(target_os = "macos")]
@@ -83,55 +92,197 @@ pub(super) fn check_routes(_manifest: &str, _wire: Vec<String>, origin: &Origin)
         assert_eq!(manager.running_pid(), Some(pid));
     }
     eprintln!("PASS SGP-02 nine site rules reached their own reference inbounds through one process (cold_start={cold_ms}ms)");
-
-    // SGP-06: Long-lived TCP + UDP streams MUST prevent idle retirement;
-    // once all streams close, idle release retires the child back to 0 processes,
-    // and the next TCP request transparently resumes with fast latency.
-    manager.set_idle_release_for_test(Duration::from_millis(350));
-    let mut long_lived = relay.open("node2.interop.example", port);
-    round_trip(&mut long_lived, "");
-    // Acquire an explicit active stream guard simulating an open UDP flow too.
-    let (udp_socks, _, udp_guard) = relay.routing.acquire_stream_endpoint(0).expect("hy2 endpoint");
-    let (_udp_ctrl, _udp_sock) = udp_associate(&udp_socks).expect("hy2 udp associate");
-    let pid_before_idle = manager.running_pid().expect("running pid");
-    std::thread::sleep(Duration::from_millis(700));
-    assert_eq!(
-        manager.running_pid(),
-        Some(pid_before_idle),
-        "idle reaper must never terminate while a long-lived TCP or UDP stream is active"
-    );
-    round_trip(&mut long_lived, "");
-    // Release TCP first; UDP guard alone must still keep the engine alive.
-    drop(long_lived);
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(
-        manager.running_pid(),
-        Some(pid_before_idle),
-        "idle reaper must never terminate while an active UDP flow holds a guard"
-    );
-    // Release the last active guard -> process must retire automatically.
-    drop(_udp_sock);
-    drop(_udp_ctrl);
-    drop(udp_guard);
-    let retire_deadline = Instant::now() + Duration::from_secs(4);
-    while manager.running_process_count() != 0 {
-        assert!(Instant::now() < retire_deadline, "idle engine did not retire to zero processes");
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    // Resume transparently after idle retirement and measure resume latency.
-    let resume_t0 = Instant::now();
-    let mut resumed = relay.open("node2.interop.example", port);
-    round_trip(&mut resumed, "");
-    let resume_ms = resume_t0.elapsed().as_millis();
-    assert!(resume_ms < 2500, "post-idle resume took too long: {resume_ms}ms");
-    let pid_after_resume = manager.running_pid().expect("resumed pid");
-    assert_ne!(pid_after_resume, pid_before_idle);
-    drop(resumed);
-    manager.set_idle_release_for_test(Duration::from_secs(35));
-    eprintln!("PASS SGP-06 long-lived TCP/UDP preserved across idle window, retired to 0 on idle, resumed in {resume_ms}ms");
-
     manager.stop_all();
     drop(relay);
+
+    // SGP-06A: Pure TCP lifecycle from 0 child -> cold start -> long-lived TCP
+    // survives >2x idle window alone (no manual guards / no UDP) -> close ->
+    // idle retire to 0 -> transparent TCP resume.
+    {
+        manager.set_idle_release_for_test(Duration::from_millis(350));
+        let tcp_relay = start(&lines, 9);
+        assert_eq!(manager.running_process_count(), 0);
+        let mut long_tcp = tcp_relay.open("node2.interop.example", port);
+        round_trip(&mut long_tcp, "");
+        assert_eq!(manager.running_process_count(), 1);
+        let tcp_pid = manager.running_pid().expect("tcp pid");
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(
+            manager.running_pid(),
+            Some(tcp_pid),
+            "pure TCP long-lived stream must prevent idle retirement"
+        );
+        round_trip(&mut long_tcp, "");
+        drop(long_tcp);
+        let retire_deadline = Instant::now() + Duration::from_secs(4);
+        while manager.running_process_count() != 0 {
+            assert!(Instant::now() < retire_deadline, "engine did not retire after pure TCP closed");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let resume_t0 = Instant::now();
+        let mut resumed_tcp = tcp_relay.open("node2.interop.example", port);
+        round_trip(&mut resumed_tcp, "");
+        let tcp_resume_ms = resume_t0.elapsed().as_millis();
+        assert!(tcp_resume_ms < 2500, "pure TCP resume took too long: {tcp_resume_ms}ms");
+        let resumed_pid = manager.running_pid().expect("resumed tcp pid");
+        assert_ne!(resumed_pid, tcp_pid);
+        drop(resumed_tcp);
+        manager.stop_all();
+        drop(tcp_relay);
+        eprintln!("PASS SGP-06A pure TCP cold->keepalive->retire->resume ({tcp_resume_ms}ms)");
+    }
+
+    // SGP-06B: Pure UDP lifecycle through REAL relay/Flow (no TCP, no manual
+    // acquire_stream_endpoint), using test-only short UDP_IDLE so production
+    // 120s UDP_IDLE is untouched.
+    {
+        manager.set_idle_release_for_test(Duration::from_millis(350));
+        super::relay::set_udp_timeouts_for_test(
+            Some(Duration::from_millis(1200)),
+            Some(Duration::from_millis(100)),
+        );
+        let udp_relay = start(&lines, 9);
+        assert_eq!(manager.running_process_count(), 0);
+        let hy2_ip = udp_relay.routing.answer("node0.interop.example").expect("hy2 fake ip");
+        let udp_sock = udp_relay.udp(SocketAddrV4::new(hy2_ip, udp_port));
+        assert_eq!(
+            udp_exchange(&udp_sock, b"sgp06-udp-first").as_deref(),
+            Some(b"sgp06-udp-first".as_slice()),
+            "real relay UDP cold start via HY2 failed"
+        );
+        assert_eq!(manager.running_process_count(), 1);
+        let udp_pid = manager.running_pid().expect("udp pid");
+        // Stay quiet for >2x engine idle timeout (750ms > 700ms) while < UDP_IDLE (1200ms):
+        // real Flow._guard alone must keep the engine alive on the same PID.
+        std::thread::sleep(Duration::from_millis(750));
+        assert_eq!(
+            manager.running_pid(),
+            Some(udp_pid),
+            "real relay UDP Flow must prevent idle retirement"
+        );
+        assert_eq!(
+            udp_exchange(&udp_sock, b"sgp06-udp-keep").as_deref(),
+            Some(b"sgp06-udp-keep".as_slice()),
+            "real relay UDP Flow stopped answering before UDP_IDLE"
+        );
+        // Stop sending and let real Flow expire after UDP_IDLE (1200ms) + engine idle (350ms).
+        let retire_deadline = Instant::now() + Duration::from_secs(6);
+        while manager.running_process_count() != 0 {
+            assert!(Instant::now() < retire_deadline, "engine did not retire after real UDP Flow expired");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        // Resume pure UDP from 0 child processes via real relay/Flow.
+        let resume_t0 = Instant::now();
+        let udp_sock2 = udp_relay.udp(SocketAddrV4::new(hy2_ip, udp_port));
+        assert_eq!(
+            udp_exchange(&udp_sock2, b"sgp06-udp-resumed").as_deref(),
+            Some(b"sgp06-udp-resumed".as_slice()),
+            "real relay UDP post-idle resume failed"
+        );
+        let udp_resume_ms = resume_t0.elapsed().as_millis();
+        let udp_pid2 = manager.running_pid().expect("resumed udp pid");
+        assert_ne!(udp_pid2, udp_pid);
+        super::relay::set_udp_timeouts_for_test(None, None);
+        manager.stop_all();
+        drop(udp_relay);
+        eprintln!("PASS SGP-06B pure real-relay UDP cold->keepalive->retire->resume ({udp_resume_ms}ms)");
+    }
+
+    // SGP-06C: Concurrent cold start (8 simultaneous TCP+UDP callers coalesce on 1 child)
+    // and same-index node/credential swap anti-regression (old stream cut, unchanged stream
+    // survives, cold Standby swap honors new config with zero cross-wiring).
+    {
+        manager.set_idle_release_for_test(Duration::from_secs(35));
+        let conc_relay = start(&lines, 9);
+        assert_eq!(manager.running_process_count(), 0);
+        let hy2_ip = conc_relay.routing.answer("node0.interop.example").expect("hy2 fake ip");
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for n in 0..7 {
+                let r = &conc_relay;
+                handles.push(s.spawn(move || {
+                    let mut st = r.open(&format!("node{n}.interop.example"), port);
+                    round_trip(&mut st, "");
+                }));
+            }
+            let r = &conc_relay;
+            handles.push(s.spawn(move || {
+                let sock = r.udp(SocketAddrV4::new(hy2_ip, udp_port));
+                assert_eq!(
+                    udp_exchange(&sock, b"sgp06-concurrent-udp").as_deref(),
+                    Some(b"sgp06-concurrent-udp".as_slice())
+                );
+            }));
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert_eq!(manager.running_process_count(), 1, "concurrent cold start must spawn exactly 1 engine");
+        manager.stop_all();
+        drop(conc_relay);
+
+        // Same-index replacement while active: proxy:0 rotated to bad credential,
+        // proxy:2 (Trojan) untouched. Old proxy:0 stream MUST be cut by reroute,
+        // proxy:2 stream MUST keep working, and new proxy:0 stream MUST fail closed.
+        let swap_relay = start(&lines, 9);
+        let mut target_old = swap_relay.open("node0.interop.example", port);
+        round_trip(&mut target_old, "");
+        let mut control_stream = swap_relay.open("node2.interop.example", port);
+        round_trip(&mut control_stream, "");
+
+        let mut rotated = lines.clone();
+        let mut bad0 = swap_relay.routing.table().managed_specs().remove(&0).unwrap();
+        let managed::ManagedSpec::Hysteria2(hy) = &mut bad0 else { panic!("expected HY2 at 0") };
+        hy.auth = "rotated-wrong-credential".into();
+        let line0 = rotated.iter_mut().find(|s| s.starts_with("proxy:0 ")).unwrap();
+        *line0 = format!("proxy:0 {}", bad0.to_rule_line());
+        let new_table = Table::parse(&rotated);
+        let new_specs = new_table.active_managed_specs();
+        swap_relay.routing.set_table(new_table);
+        manager.sync_on_path(new_specs, swap_relay.routing.clone(), None, Some(("wifi", "router")), false);
+        let cut = swap_relay.listener.reroute(&swap_relay.routing, false);
+        assert!(cut >= 1, "reroute must cut established stream when same index changes credentials");
+        let _ = target_old.write_all(b"after-rotate");
+        match target_old.read(&mut [0u8; 8]) {
+            Ok(0) => {}
+            Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => {}
+            other => panic!("old stream at replaced index 0 must be closed, got {other:?}"),
+        }
+        // Unchanged node2 stream must survive the swap intact.
+        round_trip(&mut control_stream, "");
+        // Wait for replacement generation and confirm new request on index 0 uses new (bad) cred.
+        let wait_rot = Instant::now() + Duration::from_secs(8);
+        while manager.running_socks_for(&bad0).is_none() {
+            assert!(Instant::now() < wait_rot, "rotated generation did not start");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_closed(&swap_relay, "node0.interop.example", origin);
+        round_trip(&mut control_stream, "");
+        drop(control_stream);
+        manager.stop_all();
+        drop(swap_relay);
+
+        // Cold Standby same-index swap: replace proxy:0 while still at 0 child processes ->
+        // first cold stream must follow the NEW config (fail closed for bad cred, then pass after restore).
+        let cold_swap = start(&lines, 9);
+        assert_eq!(manager.running_process_count(), 0);
+        let new_table = Table::parse(&rotated);
+        let new_specs = new_table.active_managed_specs();
+        cold_swap.routing.set_table(new_table);
+        manager.sync_on_path(new_specs, cold_swap.routing.clone(), None, Some(("wifi", "router")), false);
+        assert_eq!(manager.running_process_count(), 0);
+        assert_closed(&cold_swap, "node0.interop.example", origin);
+        manager.stop_all();
+        let restored_table = Table::parse(&lines);
+        let restored_specs = restored_table.active_managed_specs();
+        cold_swap.routing.set_table(restored_table);
+        manager.sync_on_path(restored_specs, cold_swap.routing.clone(), None, Some(("wifi", "router")), false);
+        assert_eq!(manager.running_process_count(), 0);
+        round_trip(&mut cold_swap.open("node0.interop.example", port), "");
+        manager.stop_all();
+        drop(cold_swap);
+        eprintln!("PASS SGP-06 concurrent cold start, same-index credential swap, pure TCP and real-relay UDP idle release");
+    }
 
     // Break only the primary's authentication. The reference server accepts
     // the switch name exclusively via Trojan, not via any other live node.

@@ -1652,7 +1652,7 @@ fn interop_with_managed_proxy_engine() {
     assert_eq!(manager.running_process_count(), 0);
     assert!(manager.running_socks_for(&hy2_spec).is_none());
 
-    managed_e2e::check_routes(&manifest_path, rule_lines, &tcp_origin);
+    managed_e2e::check_routes(&manifest_path, rule_lines, &tcp_origin, udp_origin.port());
 }
 
 fn verify_trojan_classified_tunnel_retry(origin: &Origin) {
