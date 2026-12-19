@@ -76,7 +76,7 @@ PATCH_HASH=$(
         for p in "$ROOT/third_party/sing-box/patches/"*.patch; do
             cat "$p"
         done
-    } | shasum -a 256 | awk '{print substr($1, 1, 16)}'
+    } | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | awk '{print substr($1, 1, 16)}'
 )
 
 CACHED_BIN="$CACHE_DIR/alwaysconnect-proxy-${UPSTREAM_VERSION}-${TARGET_OS}-${GOARCH}-go${GO_ACTUAL}-${PATCH_HASH}"

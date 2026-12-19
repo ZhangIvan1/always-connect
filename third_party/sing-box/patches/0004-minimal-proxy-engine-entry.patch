@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..0ba302b
 --- /dev/null
 +++ b/cmd/alwaysconnect-proxy/main.go
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,201 @@
 +package main
 +
 +import (
@@ -25,6 +25,7 @@ index 0000000..0ba302b
 +	"github.com/sagernet/sing-box/adapter/service"
 +	C "github.com/sagernet/sing-box/constant"
 +	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing-box/dns/transport/local"
 +	"github.com/sagernet/sing-box/experimental/deprecated"
 +	"github.com/sagernet/sing-box/option"
 +	"github.com/sagernet/sing-box/protocol/anytls"
@@ -57,12 +58,15 @@ index 0000000..0ba302b
 +	tuic.RegisterOutbound(outbounds)
 +	vmess.RegisterOutbound(outbounds)
 +
++	dnsTransports := dns.NewTransportRegistry()
++	local.RegisterTransport(dnsTransports)
++
 +	return box.Context(
 +		ctx,
 +		inbounds,
 +		outbounds,
 +		endpoint.NewRegistry(),
-+		dns.NewTransportRegistry(),
++		dnsTransports,
 +		service.NewRegistry(),
 +		certificate.NewRegistry(),
 +	)
@@ -206,23 +210,25 @@ new file mode 100644
 index 0000000..e5df4a5
 --- /dev/null
 +++ b/cmd/alwaysconnect-proxy/main_test.go
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,103 @@
 +package main
 +
 +import (
 +	"context"
 +	"testing"
 +
++	box "github.com/sagernet/sing-box"
 +	"github.com/sagernet/sing-box/experimental/deprecated"
 +	"github.com/sagernet/sing-box/option"
 +	"github.com/sagernet/sing/common/json"
 +	singService "github.com/sagernet/sing/service"
 +)
 +
-+func parseMinimal(t *testing.T, raw string) (option.Options, error) {
++func parseMinimal(t *testing.T, raw string) (context.Context, option.Options, error) {
 +	t.Helper()
 +	ctx := deprecated.ContextWithCollector(singService.ExtendContext(minimalContext(context.Background())))
-+	return json.UnmarshalExtendedContext[option.Options](ctx, []byte(raw))
++	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(raw))
++	return ctx, opts, err
 +}
 +
 +func TestValidateManagedOptions(t *testing.T) {
@@ -243,13 +249,18 @@ index 0000000..e5df4a5
 +			"final": "reject"
 +		}
 +	}`
-+	opts, err := parseMinimal(t, valid)
++	ctx, opts, err := parseMinimal(t, valid)
 +	if err != nil {
 +		t.Fatalf("expected valid config to parse, got %v", err)
 +	}
 +	if err := validateManagedOptions(opts); err != nil {
 +		t.Fatalf("expected valid config to pass validation, got %v", err)
 +	}
++	instance, err := box.New(box.Options{Context: ctx, Options: opts})
++	if err != nil {
++		t.Fatalf("expected box.New to succeed with minimal registries, got %v", err)
++	}
++	_ = instance.Close()
 +
 +	// Non-loopback listen must be rejected.
 +	nonLoopback := `{
@@ -262,7 +273,7 @@ index 0000000..e5df4a5
 +		}],
 +		"outbounds": [{"type": "block", "tag": "reject"}]
 +	}`
-+	opts, err = parseMinimal(t, nonLoopback)
++	_, opts, err = parseMinimal(t, nonLoopback)
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -280,7 +291,7 @@ index 0000000..e5df4a5
 +		}],
 +		"outbounds": [{"type": "block", "tag": "reject"}]
 +	}`
-+	opts, err = parseMinimal(t, noAuth)
++	_, opts, err = parseMinimal(t, noAuth)
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -299,7 +310,7 @@ index 0000000..e5df4a5
 +		}],
 +		"outbounds": [{"type": "direct", "tag": "d"}]
 +	}`
-+	if _, err := parseMinimal(t, directOut); err == nil {
++	if _, _, err := parseMinimal(t, directOut); err == nil {
 +		t.Fatal("expected direct outbound to be rejected by minimal registry")
 +	}
 +}

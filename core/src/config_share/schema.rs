@@ -8,14 +8,19 @@ const MAX_PROXY_RULES: usize = 512;
 const MAX_STRING: usize = 4096;
 const MAX_NOTES: usize = 50;
 /// Placeholders a proxy link may carry, with the word shown to the reader.
-const PLACEHOLDERS: [(&str, &str); 7] = [
+const PLACEHOLDERS: [(&str, &str); 12] = [
     ("host", "地址"),
     ("username", "用户名"),
     ("password", "密码"),
+    ("uuid", "UUID"),
     ("obfs_password", "混淆密码"),
     ("sni", "域名"),
     ("pin", "证书指纹"),
     ("ech", "ECH"),
+    ("pbk", "公钥"),
+    ("sid", "短 ID"),
+    ("ws_host", "伪装域名"),
+    ("ws_path", "路径"),
 ];
 
 fn parse_dns(value: &toml::Value) -> Option<crate::rule_dns::Config> {
@@ -553,8 +558,18 @@ fn link_kind(link: &str) -> Result<&'static str, String> {
         "hysteria2"
     } else if lower.starts_with("trojan://") {
         "trojan"
+    } else if lower.starts_with("vless://") {
+        "vless"
+    } else if lower.starts_with("anytls://") {
+        "anytls"
+    } else if lower.starts_with("ss://") {
+        "ss2022"
+    } else if lower.starts_with("tuic://") {
+        "tuic"
+    } else if lower.starts_with("vmess://") {
+        "vmess"
     } else {
-        return Err("认不出代理类型，支持 socks5://、http://、hysteria2://、trojan://".into());
+        return Err("认不出代理类型，支持 socks5://、http://、hysteria2://、trojan://、vless://、anytls://、ss://、tuic://、vmess://".into());
     };
     for token in placeholders(link) {
         if !PLACEHOLDERS.iter().any(|(t, _)| *t == token) {

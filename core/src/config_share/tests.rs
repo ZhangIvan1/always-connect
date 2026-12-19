@@ -250,7 +250,7 @@ fn full_links_parse_back_to_the_same_proxy() {
     assert!(r.text.contains("本文件含代理的完整链接"));
     let f = parse(&r.text).unwrap();
     let hy = &f.proxies[1].link;
-    let u = crate::split_proxy::hysteria::parse_uri(hy).unwrap();
+    let u = crate::split_proxy::uri::hysteria2::parse_uri(hy).unwrap();
     assert_eq!(u.host, "proxy.example.net");
     assert_eq!(u.ports, "443,20000-30000");
     assert_eq!(u.auth.as_deref(), Some("s3cret/+"));
@@ -358,7 +358,7 @@ wifi = true
 rules = ["example.com", "{host}", "DOMAIN-SUFFIX,example.org", 5, "EXAMPLE.com"]
 [[proxy]]
 name = "a"
-link = "vless://{host}"
+link = "wireguard://{host}"
 [[proxy]]
 name = "b"
 link = "socks5://{abc}:1080"
@@ -503,4 +503,81 @@ fn trojan_links_backups_and_the_cisco_switch_travel_together() {
     let here = Local { proxies: Vec::new(), ..local() };
     let a = apply(&ApplyRequest { text: full.text, local: here, proxies: vec![1], ..Default::default() });
     assert_eq!(a.proxies[0].fallback, None);
+}
+
+#[test]
+fn five_new_protocols_redact_by_default_and_round_trip_full() {
+    let mut local = Local::default();
+    local.proxies = vec![
+        LocalProxy {
+            id: "v1".into(), name: "VLESS 节点".into(), kind: "vless".into(),
+            host: "vless.example.net".into(), port: 8443,
+            uuid: Some("11111111-2222-3333-4444-555555555555".into()),
+            public_key: Some("c3ByaW5nLXB1YmxpYy1rZXktMzItYnl0ZXMtZXhhbXA".into()),
+            short_id: Some("a1b2c3d4".into()), fingerprint: Some("chrome".into()),
+            sni: Some("cdn.example.com".into()), flow: Some("xtls-rprx-vision".into()),
+            sites: vec!["vless.example".into()], ..Default::default()
+        },
+        LocalProxy {
+            id: "a1".into(), name: "AnyTLS 节点".into(), kind: "anytls".into(),
+            host: "any.example.net".into(), port: 9443,
+            password: Some("any-s3cret".into()), sni: Some("any.example.net".into()),
+            sites: vec!["any.example".into()], ..Default::default()
+        },
+        LocalProxy {
+            id: "s1".into(), name: "SS2022 节点".into(), kind: "ss2022".into(),
+            host: "ss.example.net".into(), port: 8388,
+            method: Some("2022-blake3-aes-128-gcm".into()),
+            password: Some("AAAAAAAAAAAAAAAAAAAAAA==".into()),
+            sites: vec!["ss.example".into()], ..Default::default()
+        },
+        LocalProxy {
+            id: "t1".into(), name: "TUIC 节点".into(), kind: "tuic".into(),
+            host: "tuic.example.net".into(), port: 8443,
+            uuid: Some("22222222-3333-4444-5555-666666666666".into()),
+            password: Some("tuic-pass".into()), sni: Some("tuic.example.net".into()),
+            congestion_control: Some("bbr".into()), alpn: Some("h3".into()),
+            udp_relay_mode: Some("native".into()),
+            sites: vec!["tuic.example".into()], ..Default::default()
+        },
+        LocalProxy {
+            id: "m1".into(), name: "VMess 节点".into(), kind: "vmess".into(),
+            host: "vmess.example.net".into(), port: 2053,
+            uuid: Some("33333333-4444-5555-6666-777777777777".into()),
+            vmess_security: Some("auto".into()),
+            ws_host: Some("ws.example.net".into()),
+            ws_path: Some("/ws?token=supersecret".into()),
+            vmess_tls: Some(true), sni: Some("ws.example.net".into()),
+            sites: vec!["vmess.example".into()], ..Default::default()
+        },
+    ];
+    let ids: Vec<String> = local.proxies.iter().map(|p| p.id.clone()).collect();
+    let redacted = export(&ExportRequest {
+        local: local.clone(), proxies: ids.clone(), full_links: false,
+        app_version: "0.7.22".into(), date: "2026-12-19".into(), ..Default::default()
+    });
+    assert!(!redacted.contains_secrets);
+    assert_eq!(redacted.to_fill, 5);
+    for secret in ["11111111-2222", "any-s3cret", "AAAAAAAAAAAAAAAAAAAAAA==", "tuic-pass", "supersecret", "vless.example.net", "ws.example.net"] {
+        assert!(!redacted.text.contains(secret), "redacted export leaked {secret}:\n{}", redacted.text);
+    }
+    let parsed_redacted = parse(&redacted.text).unwrap();
+    assert!(parsed_redacted.skipped.is_empty(), "{:?}", parsed_redacted.skipped);
+    assert_eq!(
+        parsed_redacted.proxies.iter().map(|p| p.kind.as_str()).collect::<Vec<_>>(),
+        vec!["vless", "anytls", "ss2022", "tuic", "vmess"]
+    );
+
+    let full = export(&ExportRequest {
+        local, proxies: ids, full_links: true,
+        app_version: "0.7.22".into(), date: "2026-12-19".into(), ..Default::default()
+    });
+    assert!(full.contains_secrets);
+    assert_eq!(full.to_fill, 0);
+    let parsed_full = parse(&full.text).unwrap();
+    assert_eq!(parsed_full.proxies.len(), 5);
+    for p in &parsed_full.proxies {
+        let parsed = crate::split_proxy::link::parse(&p.link).unwrap_or_else(|e| panic!("{}: {e}", p.link));
+        assert_eq!(parsed.kind.as_str(), p.kind);
+    }
 }

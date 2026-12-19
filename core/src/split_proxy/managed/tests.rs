@@ -1,0 +1,323 @@
+use super::config::{build_engine_config, BuiltEntrance, ManagedKind, ManagedSpec};
+use super::process::{classify_stderr_line, Repeats};
+use crate::split_proxy::link;
+use crate::split_proxy::uri::{
+    anytls, hysteria2, redact_uris, ss2022, trojan, tuic, vless, vmess,
+};
+
+#[test]
+fn all_seven_protocol_uris_and_rule_lines_round_trip() {
+    let pin = "a1b2c3d4".repeat(8);
+
+    // 1. Hysteria2
+    let hy_uri = format!(
+        "hy2://my%20pass@proxy.example.net:443,20000-20010/?sni=cdn.example.net&pinSHA256={pin}&obfs=salamander&obfs-password=ob%20pw&upmbps=30&downmbps=100&hop=45#HK"
+    );
+    let hy = link::parse(&hy_uri).expect("hy2 uri");
+    assert_eq!(hy.kind.as_str(), "hysteria2");
+    assert_eq!(hy.host, "proxy.example.net");
+    assert_eq!(hy.ports.as_deref(), Some("443,20000-20010"));
+    assert_eq!(hy.password.as_deref(), Some("my pass"));
+    assert_eq!(hy.obfs.as_deref(), Some("salamander"));
+    assert_eq!(hy.obfs_password.as_deref(), Some("ob pw"));
+    let hy_spec = ManagedSpec::Hysteria2(hysteria2::HysteriaSpec {
+        host: hy.host,
+        ports: hy.ports.unwrap(),
+        auth: hy.password.unwrap(),
+        sni: hy.sni,
+        pin_sha256: hy.pin_sha256,
+        obfs: hy.obfs,
+        obfs_password: hy.obfs_password,
+        ech: None,
+        up_mbps: hy.up_mbps,
+        down_mbps: hy.down_mbps,
+        hop_secs: hy.hop_seconds,
+    });
+    assert_eq!(ManagedSpec::parse_rule_line(&hy_spec.to_rule_line()), Some(hy_spec));
+
+    // 2. Trojan
+    let tj_uri = format!("trojan://tr%20pw@proxy.example.net:443?sni=cdn.example.net&pinSHA256={pin}#TJ");
+    let tj = link::parse(&tj_uri).expect("trojan uri");
+    assert_eq!(tj.kind.as_str(), "trojan");
+    assert_eq!(tj.password.as_deref(), Some("tr pw"));
+    let tj_spec = ManagedSpec::Trojan(trojan::TrojanSpec {
+        host: tj.host,
+        port: tj.port,
+        password: tj.password.unwrap(),
+        sni: tj.sni,
+        pin_sha256: tj.pin_sha256,
+        via_cisco: true,
+    });
+    assert_eq!(ManagedSpec::parse_rule_line(&tj_spec.to_rule_line()), Some(tj_spec));
+
+    // 3. VLESS-Reality
+    let vl_uri = "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:8443?encryption=none&security=reality&sni=www.example.com&fp=chrome&pbk=c3ByaW5nLXB1YmxpYy1rZXktMzItYnl0ZXMtZXhhbXA&sid=a1b2c3d4&flow=xtls-rprx-vision#VL";
+    let vl = link::parse(vl_uri).expect("vless uri");
+    assert_eq!(vl.kind.as_str(), "vless");
+    assert_eq!(vl.uuid.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+    assert_eq!(vl.fingerprint.as_deref(), Some("chrome"));
+    let vl_spec = ManagedSpec::Vless(vless::VlessRealitySpec {
+        host: vl.host,
+        port: vl.port,
+        uuid: vl.uuid.unwrap(),
+        sni: vl.sni.unwrap(),
+        public_key: vl.public_key.unwrap(),
+        short_id: vl.short_id,
+        fingerprint: vl.fingerprint.unwrap(),
+        flow: vl.flow,
+    });
+    assert_eq!(ManagedSpec::parse_rule_line(&vl_spec.to_rule_line()), Some(vl_spec));
+
+    // 4. AnyTLS
+    let at_uri = format!("anytls://any%20pw@proxy.example.net:9443?sni=any.example.net&pinSHA256={pin}#AT");
+    let at = link::parse(&at_uri).expect("anytls uri");
+    assert_eq!(at.kind.as_str(), "anytls");
+    let at_spec = ManagedSpec::AnyTls(anytls::AnyTlsSpec {
+        host: at.host,
+        port: at.port,
+        password: at.password.unwrap(),
+        sni: at.sni,
+        pin_sha256: at.pin_sha256,
+    });
+    assert_eq!(ManagedSpec::parse_rule_line(&at_spec.to_rule_line()), Some(at_spec));
+
+    // 5. SS2022 (both SIP022 plain and SIP002 base64)
+    let ss_uri = "ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@203.0.113.10:8388#SS";
+    let ss = link::parse(ss_uri).expect("ss2022 uri");
+    assert_eq!(ss.kind.as_str(), "ss2022");
+    assert_eq!(ss.method.as_deref(), Some("2022-blake3-aes-128-gcm"));
+    assert_eq!(ss.password.as_deref(), Some("AAAAAAAAAAAAAAAAAAAAAA=="));
+    let ss_spec = ManagedSpec::Ss2022(ss2022::Ss2022Spec {
+        host: ss.host,
+        port: ss.port,
+        method: ss.method.unwrap(),
+        password: ss.password.unwrap(),
+    });
+    assert_eq!(ManagedSpec::parse_rule_line(&ss_spec.to_rule_line()), Some(ss_spec));
+
+    // 6. TUIC v5
+    let tu_uri = format!("tuic://22222222-3333-4444-5555-666666666666:tuic%20pw@proxy.example.net:8443?sni=tuic.example.net&congestion_control=bbr&alpn=h3&udp_relay_mode=native&pinSHA256={pin}#TU");
+    let tu = link::parse(&tu_uri).expect("tuic uri");
+    assert_eq!(tu.kind.as_str(), "tuic");
+    assert_eq!(tu.uuid.as_deref(), Some("22222222-3333-4444-5555-666666666666"));
+    let tu_spec = ManagedSpec::Tuic(tuic::TuicSpec {
+        host: tu.host,
+        port: tu.port,
+        uuid: tu.uuid.unwrap(),
+        password: tu.password.unwrap(),
+        sni: tu.sni,
+        congestion_control: tu.congestion_control,
+        alpn: tu.alpn.unwrap_or_else(|| vec!["h3".into()]),
+        udp_relay_mode: tu.udp_relay_mode,
+        pin_sha256: tu.pin_sha256,
+    });
+    assert_eq!(ManagedSpec::parse_rule_line(&tu_spec.to_rule_line()), Some(tu_spec));
+
+    // 7. VMess-WS & WSS
+    let vm_uri = vmess::encode_full_uri(
+        "VM",
+        "proxy.example.net",
+        2053,
+        "33333333-4444-5555-6666-777777777777",
+        "auto",
+        Some("ws.example.net"),
+        "/ws?token=abc",
+        true,
+        Some("ws.example.net"),
+        Some(&pin),
+    );
+    let vm = link::parse(&vm_uri).expect("vmess uri");
+    assert_eq!(vm.kind.as_str(), "vmess");
+    assert_eq!(vm.tls, Some(true));
+    assert_eq!(vm.ws_path.as_deref(), Some("/ws?token=abc"));
+    let vm_spec = ManagedSpec::Vmess(vmess::VmessWsSpec {
+        host: vm.host,
+        port: vm.port,
+        uuid: vm.uuid.unwrap(),
+        security: vm.security.unwrap(),
+        ws_host: vm.ws_host,
+        ws_path: vm.ws_path.unwrap(),
+        tls: vm.tls.unwrap(),
+        sni: vm.sni,
+        pin_sha256: vm.pin_sha256,
+    });
+    assert_eq!(ManagedSpec::parse_rule_line(&vm_spec.to_rule_line()), Some(vm_spec));
+}
+
+#[test]
+fn unsupported_or_insecure_uris_are_rejected() {
+    let cases = [
+        // Legacy SS cipher
+        "ss://aes-256-gcm:secret@203.0.113.10:8388",
+        // Wrong SS2022 key length (16 bytes for aes-256-gcm)
+        "ss://2022-blake3-aes-256-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@203.0.113.10:8388",
+        // SS plugin unsupported
+        "ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@203.0.113.10:8388?plugin=obfs",
+        // VLESS non-reality
+        "vless://11111111-2222-3333-4444-555555555555@proxy.example.net:443?security=tls&sni=proxy.example.net",
+        // VLESS missing pbk
+        "vless://11111111-2222-3333-4444-555555555555@proxy.example.net:443?security=reality&sni=www.example.com",
+        // VLESS invalid short_id
+        "vless://11111111-2222-3333-4444-555555555555@proxy.example.net:443?security=reality&sni=www.example.com&pbk=c3ByaW5nLXB1YmxpYy1rZXktMzItYnl0ZXMtZXhhbXA&sid=xyz!",
+        // AnyTLS insecure=1
+        "anytls://pw@proxy.example.net:9443?insecure=1",
+        // TUIC allow_insecure=1
+        "tuic://22222222-3333-4444-5555-666666666666:pw@proxy.example.net:8443?allow_insecure=1",
+        // Duplicate query parameter
+        "trojan://pw@proxy.example.net:443?sni=a.example&sni=b.example",
+        // Trojan IP without pin or sni
+        "trojan://pw@203.0.113.10:443",
+        // Unsupported scheme
+        "wireguard://key@203.0.113.10:51820",
+    ];
+    for uri in cases {
+        assert!(link::parse(uri).is_err(), "must reject: {uri}");
+    }
+    // VMess non-WS or aid != 0 rejected
+    let bad_vmess_aid = format!(
+        "vmess://{}",
+        crate::split_proxy::uri::base64_encode_std(
+            br#"{"v":"2","add":"proxy.example.net","port":2053,"id":"33333333-4444-5555-6666-777777777777","aid":1,"net":"ws"}"#
+        )
+    );
+    assert!(link::parse(&bad_vmess_aid).is_err());
+    let bad_vmess_tcp = format!(
+        "vmess://{}",
+        crate::split_proxy::uri::base64_encode_std(
+            br#"{"v":"2","add":"proxy.example.net","port":2053,"id":"33333333-4444-5555-6666-777777777777","aid":0,"net":"tcp"}"#
+        )
+    );
+    assert!(link::parse(&bad_vmess_tcp).is_err());
+}
+
+#[test]
+fn redact_uris_masks_all_nine_schemes() {
+    let line = "err trojan://s3cret@h:443 vless://11111111-2222-3333-4444-555555555555@h:8443 anytls://a@h:9443 ss://2022-blake3-aes-128-gcm:key@h:8388 tuic://u:p@h:8443 vmess://eyJpZCI6InNlY3JldCJ9 hy2://pw@h:443";
+    let clean = redact_uris(line);
+    for secret in ["s3cret", "11111111", "eyJpZCI6", "key@h", "u:p@"] {
+        assert!(!clean.contains(secret), "leaked {secret} in {clean}");
+    }
+    assert!(clean.contains("trojan://[REDACTED]"));
+    assert!(clean.contains("vless://[REDACTED]"));
+    assert!(clean.contains("vmess://[REDACTED]"));
+}
+
+#[test]
+fn build_engine_config_is_allowlisted_loopback_auth_and_fail_closed() {
+    let pin = "ab".repeat(32);
+    let ip = std::net::Ipv4Addr::new(203, 0, 113, 10);
+    let hy_spec = ManagedSpec::Hysteria2(hysteria2::HysteriaSpec {
+        host: "proxy.example.net".into(),
+        ports: "443,20000-20010".into(),
+        auth: "hy2-secret".into(),
+        sni: Some("cdn.example.net".into()),
+        pin_sha256: Some(pin.clone()),
+        obfs: Some("salamander".into()),
+        obfs_password: Some("obfs-pw".into()),
+        ech: Some("AABBCC==".into()),
+        up_mbps: Some(25),
+        down_mbps: Some(100),
+        hop_secs: Some(30),
+    });
+    let tj_spec = ManagedSpec::Trojan(trojan::TrojanSpec {
+        host: "proxy.example.net".into(),
+        port: 443,
+        password: "tj-secret".into(),
+        sni: Some("proxy.example.net".into()),
+        pin_sha256: Some(pin),
+        via_cisco: true,
+    });
+    let entrances = vec![
+        BuiltEntrance {
+            inbound_tag: "in-0".into(),
+            outbound_tag: "out-0".into(),
+            listen_port: 19001,
+            username: "0123456789abcdef".into(),
+            password: "0123456789abcdef0123456789abcdef".into(),
+            resolved_ip: ip,
+            bind_interface: None,
+            spec: hy_spec,
+        },
+        BuiltEntrance {
+            inbound_tag: "in-1".into(),
+            outbound_tag: "out-1".into(),
+            listen_port: 19002,
+            username: "fedcba9876543210".into(),
+            password: "fedcba9876543210fedcba9876543210".into(),
+            resolved_ip: ip,
+            bind_interface: None,
+            spec: tj_spec.clone(),
+        },
+        BuiltEntrance {
+            inbound_tag: "in-1-tunnel".into(),
+            outbound_tag: "out-1-tunnel".into(),
+            listen_port: 19003,
+            username: "1122334455667788".into(),
+            password: "11223344556677881122334455667788".into(),
+            resolved_ip: ip,
+            bind_interface: Some("utun9".into()),
+            spec: tj_spec,
+        },
+    ];
+    let json = build_engine_config(&entrances);
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    // Never emits direct outbound; final is reject.
+    let outbounds = parsed["outbounds"].as_array().unwrap();
+    assert!(!outbounds.iter().any(|o| o["type"] == "direct"));
+    assert_eq!(parsed["route"]["final"], "reject");
+    assert_eq!(parsed["inbounds"].as_array().unwrap().len(), 3);
+    for inbound in parsed["inbounds"].as_array().unwrap() {
+        assert_eq!(inbound["type"], "socks");
+        assert_eq!(inbound["listen"], "127.0.0.1");
+        let users = inbound["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert!(users[0]["username"].as_str().unwrap().len() >= 16);
+        assert!(users[0]["password"].as_str().unwrap().len() >= 24);
+    }
+    // Check Hysteria2 server_ports uses ':' syntax and ECH is PEM-wrapped.
+    let hy_out = outbounds.iter().find(|o| o["tag"] == "out-0").unwrap();
+    assert_eq!(hy_out["server_ports"], serde_json::json!(["443:443", "20000:20010"]));
+    let expected_pin_b64 = crate::split_proxy::uri::base64_encode_std(&[0xab; 32]);
+    assert_eq!(hy_out["tls"]["certificate_sha256"], serde_json::json!([expected_pin_b64]));
+    assert!(hy_out["tls"]["ech"]["config"][0].as_str().unwrap().contains("BEGIN ECH CONFIGS"));
+    // Check Trojan spare_idle_timeout and tunnel bind_interface.
+    let tj_out = outbounds.iter().find(|o| o["tag"] == "out-1").unwrap();
+    assert_eq!(tj_out["spare_idle_timeout"], "30s");
+    let tj_tun = outbounds.iter().find(|o| o["tag"] == "out-1-tunnel").unwrap();
+    assert_eq!(tj_tun["bind_interface"], "utun9");
+    assert_eq!(tj_tun["spare_idle_timeout"], "30s");
+}
+
+#[test]
+fn stderr_classification_and_repeat_folding() {
+    assert_eq!(
+        classify_stderr_line("certificate sha256 mismatch"),
+        Some("证书对不上（服务端证书校验失败）")
+    );
+    assert_eq!(
+        classify_stderr_line("authentication failed"),
+        Some("认证失败（密码或凭据不对）")
+    );
+    assert_eq!(classify_stderr_line("address already in use"), Some("port-conflict"));
+    assert_eq!(
+        classify_stderr_line("permission denied"),
+        Some("代理组件权限不足，无法启动")
+    );
+
+    let repeats = Repeats::default();
+    let t0 = std::time::Instant::now();
+    assert_eq!(repeats.admit(0, "服务器没回应", t0), Some(0));
+    assert_eq!(repeats.admit(0, "服务器没回应", t0 + std::time::Duration::from_secs(5)), None);
+    assert_eq!(repeats.admit(0, "服务器没回应", t0 + std::time::Duration::from_secs(601)), Some(1));
+}
+
+#[test]
+fn managed_kind_labels_and_udp_flags() {
+    assert!(ManagedKind::Hysteria2.carries_udp());
+    assert!(ManagedKind::Trojan.carries_udp());
+    assert!(ManagedKind::Vless.carries_udp());
+    assert!(ManagedKind::AnyTls.carries_udp());
+    assert!(ManagedKind::Ss2022.carries_udp());
+    assert!(ManagedKind::Tuic.carries_udp());
+    assert!(!ManagedKind::Vmess.carries_udp());
+}
