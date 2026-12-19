@@ -107,7 +107,7 @@ if [ "$NEED_BUILD" = 1 ]; then
         (cd "$SRCDIR" && CGO_ENABLED=0 go test -tags "$GO_BUILD_TAGS" \
             ./protocol/socks)
         (cd "$SRCDIR" && CGO_ENABLED=0 go test -tags "$GO_BUILD_TAGS" \
-            ./cmd/alwaysconnect-proxy)
+            ./cmd/alwaysconnect-proxy ./transport/v2raywebsocket)
     fi
     if [ -n "${PROXY_ENGINE_EXPORT_SOURCE:-}" ]; then
         mkdir -p "$(dirname "$PROXY_ENGINE_EXPORT_SOURCE")"
@@ -130,7 +130,7 @@ if [ "$NEED_BUILD" = 1 ]; then
             {
                 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go list -tags "$GO_BUILD_TAGS" -deps -f '{{if and .Module (not .Module.Main)}}{{.Module.Path}}@{{.Module.Version}}{{end}}' ./cmd/alwaysconnect-proxy
                 CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go list -tags "$GO_BUILD_TAGS" -deps -f '{{if and .Module (not .Module.Main)}}{{.Module.Path}}@{{.Module.Version}}{{end}}' ./cmd/alwaysconnect-proxy
-                CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go list -tags "$GO_BUILD_TAGS" -test -deps -f '{{if and .Module (not .Module.Main)}}{{.Module.Path}}@{{.Module.Version}}{{end}}' ./cmd/alwaysconnect-proxy ./common/tls ./protocol/trojan ./protocol/socks
+                CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go list -tags "$GO_BUILD_TAGS" -test -deps -f '{{if and .Module (not .Module.Main)}}{{.Module.Path}}@{{.Module.Version}}{{end}}' ./cmd/alwaysconnect-proxy ./common/tls ./protocol/trojan ./protocol/socks ./transport/v2raywebsocket
             } | sed '/^$/d' | sort -u > "$DEP_MODS"
             # Batch-download required dep modules in one parallel `go mod download` call.
             if [ -s "$DEP_MODS" ]; then

@@ -60,6 +60,7 @@ pub(crate) struct Link {
     // New managed protocol fields (spec/sing-box-proxy.md §1, §4)
     pub(crate) uuid: Option<String>,
     pub(crate) public_key: Option<String>,
+    #[serde(rename = "shortID")]
     pub(crate) short_id: Option<String>,
     pub(crate) fingerprint: Option<String>,
     pub(crate) flow: Option<String>,
