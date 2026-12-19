@@ -4,6 +4,7 @@ AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自�
 
 ## 当前状态
 
+- **统一精简版 sing-box 托管代理引擎（开发中，待审查）** 仅 SOCKS5、HTTP 保留在 Rust，Trojan、Hysteria2、VLESS-Reality、AnyTLS、SS2022、TUIC、VMess-WS/WSS 七种协议统一接入单个精简版 `sing-box`（`v1.14.10`，GPL-3.0-or-later，仅注册 `socks` 入站与 7 种出站，`run -c stdin` 零落盘）进程 `alwaysconnect-proxy`，并彻底移除旧 Rust Trojan 与旧独立 Hysteria2 客户端实现及打包脚本。新增四项兼容补丁（叶证书 DER 指纹、Trojan 预连接、SOCKS5 分类错误码与 UDP 锁定、精简白名单入口），支持 0 Hz `kqueue` 崩溃自启、节点重排零重启、版本化安全降级编码与旧 Hysteria2 升级清理。[DESIGN §一百一十八](DESIGN.md#一百一十八七种分流代理统一接入精简版-sing-box2026-12-19) · [方案](spec/sing-box-proxy.md)
 - **虚拟机回归隔离** 预检和收尾只读系统网络与专用 Tart 存储。宿主机 App 状态记为未执行，批次可在宿主机没有启动 App 时执行。中断时保留已落盘用例并核对网络和克隆残留。[DESIGN §108.8](DESIGN.md#1088-批次不读取宿主机-app)
 - **0.7.21（构建 61）** 分流代理加第四种类型 Trojan（TLS over TCP，客户端写在 Rust，不新打包程序），每个代理可选「连不上时改用」的备用代理：起因是维护者在一个挡 UDP 的 Wi-Fi 上 Hysteria2 一直「UDP 出不去」。Trojan 可选直连不通时经 Cisco 连服务器（默认关）。用过后预备一条连接，经代理打开网站约 128 ms，与 Hysteria2 持平。重复的代理失败日志合并，不再挤掉别的记录。新增 TRJ-01–03。[PR #207](https://github.com/weiazm/always-connect/pull/207) · [DESIGN §一百一十七](DESIGN.md#一百一十七分流代理支持-trojan代理连不上时改用备用代理2026-12-19) · [方案](spec/trojan-proxy.md)
 - **0.7.20（构建 60）** 连公司 VPN 一直没弹手机确认：路由器不回 ARP 时登录根本发不出去，面板却写「登录中…（手机收到批准请求时请点批准）」让人等手机。现在网关探测失败且路由器地址解析不到时直接写「这台 Mac 找不到路由器……」，网络恢复后自动接着登录；密码真正发到网关前，面板和气泡都不再提手机。新增端到端回归用例 OBS-07（虚拟机环境恢复后补跑）。[PR #205](https://github.com/weiazm/always-connect/pull/205) · [DESIGN §一百一十六](DESIGN.md#一百一十六找不到路由器时直接说出来没发出密码前不提手机2026-12-18)

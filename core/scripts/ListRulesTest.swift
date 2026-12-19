@@ -356,6 +356,69 @@ struct ListRulesTest {
               !backupSettings.proxyLines.contains(where: { $0.hasPrefix("fallback:") }))
         ProxyPasswords.delete(for: tjRoute)
 
+        // Five new managed protocols + safe downgrade / 0.7.21 compatibility (spec/sing-box-proxy.md §4).
+        let vl = ProxyLink.parse("vless://11111111-2222-3333-4444-555555555555@203.0.113.10:8443?encryption=none&security=reality&sni=www.example.com&fp=chrome&pbk=c3ByaW5nLXB1YmxpYy1rZXktMzItYnl0ZXMtZXhhbXA&sid=a1b2c3d4&flow=xtls-rprx-vision#VL").link
+        check("vless-reality link parses",
+              vl?.kind == .vless && vl?.uuid == "11111111-2222-3333-4444-555555555555" && vl?.fingerprint == "chrome")
+        let at = ProxyLink.parse("anytls://anypw@proxy.example.net:9443?sni=any.example.net#AT").link
+        check("anytls link parses", at?.kind == .anytls && at?.password == "anypw")
+        let ss = ProxyLink.parse("ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@203.0.113.10:8388#SS").link
+        check("ss2022 link parses", ss?.kind == .ss2022 && ss?.method == "2022-blake3-aes-128-gcm" && ss?.password == "AAAAAAAAAAAAAAAAAAAAAA==")
+        let tu = ProxyLink.parse("tuic://22222222-3333-4444-5555-666666666666:tuicpw@proxy.example.net:8443?sni=tuic.example.net&congestion_control=bbr&alpn=h3&udp_relay_mode=native#TU").link
+        check("tuic link parses", tu?.kind == .tuic && tu?.uuid == "22222222-3333-4444-5555-666666666666" && tu?.password == "tuicpw")
+        let vmJson = #"{"v":"2","ps":"VM","add":"proxy.example.net","port":"2053","id":"33333333-4444-5555-6666-777777777777","aid":"0","scy":"auto","net":"ws","type":"none","host":"ws.example.net","path":"/ws?token=tok1","tls":"tls","sni":"ws.example.net"}"#
+        let vm = ProxyLink.parse("vmess://" + Data(vmJson.utf8).base64EncodedString()).link
+        check("vmess-wss link parses", vm?.kind == .vmess && vm?.tls == true && vm?.wsPath == "/ws?token=tok1")
+
+        // Verify encoding of a new managed protocol is inert for 0.7.21 decoders (never dials SOCKS5)
+        // while round-tripping losslessly in the new decoder.
+        struct Legacy0721Route: Decodable {
+            enum OldKind: String, Decodable { case socks5, http, hysteria2, trojan }
+            let kind: OldKind
+            let host: String
+            let port: Int
+            let username: String?
+            let passwordStamp: String?
+            enum CodingKeys: String, CodingKey { case kind, host, port, username, passwordStamp }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                kind = (try? c.decodeIfPresent(OldKind.self, forKey: .kind)) ?? .socks5
+                host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+                port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 0
+                username = try c.decodeIfPresent(String.self, forKey: .username)
+                passwordStamp = try c.decodeIfPresent(String.self, forKey: .passwordStamp)
+            }
+        }
+        var vlRoute = ProxyRoute(name: "VL", kind: .vless, host: "203.0.113.10", port: 8443, sites: ["example.org"],
+                                 sni: "www.example.com", uuidStamp: "u1", publicKey: "c3ByaW5nLXB1YmxpYy1rZXktMzItYnl0ZXMtZXhhbXA",
+                                 shortID: "a1b2c3d4", fingerprint: "chrome", flow: "xtls-rprx-vision")
+        let encodedVl = try! JSONEncoder().encode(vlRoute)
+        let oldDecoded = try! JSONDecoder().decode(Legacy0721Route.self, from: encodedVl)
+        check("0.7.21 decoder sees inert host/port for new managed protocol (never dials SOCKS5)",
+              oldDecoded.host.isEmpty && oldDecoded.port == 0 && oldDecoded.username == nil && oldDecoded.passwordStamp == nil)
+        let newDecoded = try! JSONDecoder().decode(ProxyRoute.self, from: encodedVl)
+        check("new decoder round-trips versioned managed protocol cleanly",
+              newDecoded.kind == .vless && newDecoded.host == "203.0.113.10" && newDecoded.port == 8443
+              && newDecoded.publicKey == vlRoute.publicKey && newDecoded.unsupportedKind == nil)
+        check("vless display hides uuid and serverLine includes uuid",
+              !ProxyLink.display(vlRoute).contains("11111111")
+              && vlRoute.serverLine(password: nil, uuid: "11111111-2222-3333-4444-555555555555").hasPrefix("vless 203.0.113.10 8443 uuid=11111111-2222-3333-4444-555555555555 "))
+
+        // 0.7.21 legacy JSON fixture (trojan + hysteria2) decodes identically.
+        let legacyFixture = Data(#"{"name":"旧 Trojan","kind":"trojan","host":"proxy.example.net","port":443,"sites":["example.org"],"enabled":true,"passwordStamp":"p1","sni":"proxy.example.net","viaCisco":true}"#.utf8)
+        let decodedLegacy = try! JSONDecoder().decode(ProxyRoute.self, from: legacyFixture)
+        check("0.7.21 trojan fixture decodes identically",
+              decodedLegacy.kind == .trojan && decodedLegacy.host == "proxy.example.net" && decodedLegacy.port == 443
+              && decodedLegacy.passwordStamp == "p1" && decodedLegacy.viaCisco == true && decodedLegacy.unsupportedKind == nil)
+
+        // Unknown future protocol preserves rules and fails closed.
+        let futureFixture = Data(#"{"name":"未来","kind":"unsupported","host":"","port":0,"managedKind":"futureproto","managedHost":"203.0.113.9","managedPort":443,"sites":["example.org"],"enabled":true}"#.utf8)
+        let decodedFuture = try! JSONDecoder().decode(ProxyRoute.self, from: futureFixture)
+        check("unknown future protocol preserves rules and fails closed",
+              decodedFuture.unsupportedKind == "futureproto" && decodedFuture.sites == ["example.org"]
+              && decodedFuture.serverLine(password: nil) == "socks5 invalid 0")
+        vlRoute.sites = []
+
         print("list-rules FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }

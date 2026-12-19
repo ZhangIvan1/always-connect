@@ -2299,7 +2299,7 @@ steps = [
   "分别经 split proxy off、app quit 结束后再查",
 ]
 expect = [
-  "未启用时无进程，启用后有一个",
+  "未启用时无进程，启用后有一个托管代理引擎进程（alwaysconnect-proxy）",
   "每次结束后无进程，/Library/Application Support/AlwaysConnect-hysteria 没有残留",
 ]
 refs = ["L24"]
@@ -2343,10 +2343,10 @@ harness = "batch"
 title = "改无关规则时 Hysteria2 不重启"
 actions = ["config.set"]
 steps = [
-  "记下 hysteria 进程号，修改另一个代理的规则",
+  "记下托管代理引擎进程号，修改另一个代理的规则",
 ]
 expect = [
-  "hysteria 进程号不变",
+  "托管代理引擎进程号不变",
 ]
 refs = ["L22"]
 
@@ -2360,12 +2360,16 @@ group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:scripts/hysteria-interop-test.sh"
+entry = "mock:scripts/proxy-engine-interop-test.sh"
 timeout_sec = 600
-title = "Hysteria2 等路由、同网交接、换网重连（模拟）"
-run = ["scripts/hysteria-interop-test.sh", "cd core && cargo test split_proxy"]
-expect = ["全绿"]
-refs = ["DESIGN §72.1"]
+title = "精简版 sing-box 七种托管协议联调、叶证书固定、单进程共享与跨交接崩溃恢复（模拟）"
+run = ["scripts/proxy-engine-interop-test.sh", "cd core && cargo test split_proxy"]
+expect = [
+  "Trojan / Hysteria2（含 salamander）/ VLESS-Reality / AnyTLS / SS2022 / TUIC / VMess-WS 与 WSS 全部通过真实环回服务端握手、TCP 双向及适用 UDP 转发",
+  "错指纹、同公钥重签叶证书、CA 非叶证书指纹、错密码、错 Reality 公钥均故障关闭",
+  "9 个托管入口共享 1 个 alwaysconnect-proxy 进程，节点重排零重启，交接后 SIGKILL 自动拉起恢复，主备全失效时 0 直连且原生 SOCKS5 不中断",
+]
+refs = ["DESIGN §72.1", "DESIGN §118"]
 
 [[case]]
 id = "TRJ-01"
@@ -2377,15 +2381,15 @@ group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:cd core && cargo test split_proxy::trojan"
+entry = "mock:cd core && cargo test split_proxy::managed"
 timeout_sec = 300
-title = "Trojan 经本地入口转发 TCP 与 UDP，错指纹、错密码、服务器不通都说清楚（整环模拟）"
-run = ["cd core && cargo test split_proxy::trojan"]
+title = "七种托管协议链接解析、白名单配置生成、降权门禁与端口归属核对（整环模拟）"
+run = ["cd core && cargo test split_proxy::managed"]
 expect = [
-  "测试内 Trojan 服务端替身走真套接字：TCP 往返、两个方向同时 4 MiB、UDP 关联往返",
-  "错指纹写「证书对不上」，服务器不通写「连不上服务器」，错密码的检测写「服务器没认这个密码」，都不改走别的路",
+  "七种托管协议链接与规则行往返一致，拒绝明文跳过校验/非 AEAD/弱加密/重复参数",
+  "生成配置仅含 127.0.0.1 认证入站且无 direct 出站；root 查不到 nobody 时拒绝启动；端口被抢占时不发凭据",
 ]
-refs = ["DESIGN §117.2", "L90"]
+refs = ["DESIGN §117.2", "DESIGN §118", "L90", "L91"]
 
 [[case]]
 id = "TRJ-02"
@@ -2397,16 +2401,37 @@ group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:cd core && cargo test split_proxy::trojan::tests"
+entry = "mock:cd core && cargo test split_proxy::managed::tests"
 timeout_sec = 300
 title = "代理连不上时网站改经备用代理，不改走直连或 Cisco；重复失败只记一行（模拟）"
-run = ["cd core && cargo test split_proxy::trojan::tests"]
+run = ["cd core && cargo test split_proxy::managed::tests"]
 expect = [
   "主代理一条连接失败后同一连接改经备用，之后 60 秒备用先走；没设备用时照旧拒绝；互相指向的一对都不生效",
   "同一代理同一原因 10 分钟内只写第一次，过后注明折叠了几次",
 ]
-refs = ["DESIGN §117.3", "DESIGN §117.5", "L90"]
+refs = ["DESIGN §117.3", "DESIGN §117.5", "DESIGN §118", "L90"]
 notes = "2026-12-18 维护者在一个挡 UDP 的 Wi-Fi 上，Hysteria2 每 35 秒报「UDP 出不去」约 4 小时，网站一直打不开；重复报错挤掉了后台服务日志里同时段 SOCKS5 的记录"
+
+[[case]]
+id = "SGP-01"
+feature = "split-proxy"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "manual:L91"
+timeout_sec = 900
+title = "真实 Mac 上七种托管代理接入精简版 sing-box、降权运行与开销验收"
+steps = [
+  "在真实 Mac（及可选 Intel Mac）上配置七种托管协议对接真实多协议代理服务端，测量常驻进程数、footprint、CPU、空闲唤醒并检查升级清理旧 Hysteria2 目录与 nobody 权限",
+]
+expect = [
+  "七种协议均可正常连通且出口 IP 为代理节点，多节点共享 1 个 nobody 无附属组进程，无旧 Hysteria2 残留",
+]
+refs = ["DESIGN §118", "L91"]
 
 [[case]]
 id = "TRJ-03"

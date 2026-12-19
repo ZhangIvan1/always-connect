@@ -75,14 +75,8 @@ pub(crate) struct Link {
 }
 
 pub(crate) fn parse(input: &str) -> Result<Link, String> {
-    if input.len() > super::uri::MAX_URI_BYTES {
-        return Err("代理链接太长".into());
-    }
     // Foundation's whitespace set also contains ZERO WIDTH SPACE.
     let text = input.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{200b}');
-    if text.contains('\0') || text.contains('\n') || text.contains('\r') {
-        return Err("代理链接含非法换行或空字符".into());
-    }
     if text.is_empty() {
         return Err("填一个代理地址，例如 socks5://、http://、hy2://、trojan://、vless://、anytls://、ss://、tuic:// 或 vmess://".into());
     }

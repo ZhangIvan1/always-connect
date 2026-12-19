@@ -155,7 +155,7 @@ def _run_mock(host, rows):
             for entry in row["run"]:
                 if entry not in commands:
                     venue = DELEGATED_MOCKS.get(entry)
-                    if entry == "scripts/hysteria-interop-test.sh" and sys.platform != "darwin":
+                    if entry == "scripts/proxy-engine-interop-test.sh" and sys.platform != "darwin":
                         venue = "ci"
                     if venue:
                         skipped = {"deferred_to": venue, "entry": entry}

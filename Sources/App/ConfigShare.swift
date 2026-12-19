@@ -32,6 +32,19 @@ enum ConfigShare {
         var up_mbps: Int?
         var down_mbps: Int?
         var hop_seconds: Int?
+        var uuid: String?
+        var public_key: String?
+        var short_id: String?
+        var fingerprint: String?
+        var flow: String?
+        var method: String?
+        var alpn: String?
+        var congestion_control: String?
+        var udp_relay_mode: String?
+        var vmess_security: String?
+        var ws_host: String?
+        var ws_path: String?
+        var vmess_tls: Bool?
         var fallback_id: String?
         var via_cisco: Bool?
         var sites: [String]
@@ -76,14 +89,22 @@ enum ConfigShare {
     static func local(secrets: Bool = false) -> Local {
         let settings = ProfileStore.loadAppSettings()
         let profile = ProfileStore.loadProfile()
-        let proxies = (settings.proxyRoutes ?? []).map { r in
-            WireProxy(id: r.id.uuidString, name: r.name, kind: r.kind.rawValue, host: r.host, port: r.port,
-                      username: r.username, password: secrets ? ProxyPasswords.password(for: r) : nil,
-                      ports: r.hysteriaPorts, sni: r.sni, pin_sha256: r.pinSHA256, obfs: r.obfs,
-                      obfs_password: secrets ? ProxyPasswords.obfsPassword(for: r) : nil, ech: r.ech,
-                      up_mbps: r.upMbps, down_mbps: r.downMbps, hop_seconds: r.hopSeconds,
-                      fallback_id: r.fallbackID?.uuidString, via_cisco: r.viaCisco,
-                      sites: r.sites, exceptions: r.exceptions ?? [], dns: r.dns)
+        let proxies = (settings.proxyRoutes ?? []).filter { $0.unsupportedKind == nil }.map { r -> WireProxy in
+            let resolvedPath = secrets ? ProxyPasswords.wsPath(for: r) : (r.wsPathStamp != nil ? "/?secret" : r.wsPath)
+            return WireProxy(
+                id: r.id.uuidString, name: r.name, kind: r.kind.rawValue, host: r.host, port: r.port,
+                username: r.username, password: secrets ? ProxyPasswords.password(for: r) : nil,
+                ports: r.hysteriaPorts, sni: r.sni, pin_sha256: r.pinSHA256, obfs: r.obfs,
+                obfs_password: secrets ? ProxyPasswords.obfsPassword(for: r) : nil, ech: r.ech,
+                up_mbps: r.upMbps, down_mbps: r.downMbps, hop_seconds: r.hopSeconds,
+                uuid: secrets ? ProxyPasswords.uuid(for: r) : nil,
+                public_key: r.publicKey, short_id: r.shortID, fingerprint: r.fingerprint, flow: r.flow,
+                method: r.method, alpn: r.alpn?.joined(separator: ","),
+                congestion_control: r.congestionControl, udp_relay_mode: r.udpRelayMode,
+                vmess_security: r.vmessSecurity, ws_host: r.wsHost, ws_path: resolvedPath,
+                vmess_tls: r.vmessTLS,
+                fallback_id: r.fallbackID?.uuidString, via_cisco: r.viaCisco,
+                sites: r.sites, exceptions: r.exceptions ?? [], dns: r.dns)
         }
         let egress = (settings.egressProtection ?? EgressProtection()).withoutExpandedMatches.groups
         return Local(
@@ -348,29 +369,20 @@ enum ConfigShare {
             route.dns = np.dns
             route.viaCisco = np.via_cisco == true && route.kind == .trojan ? true : nil
             if let parsed = choices.links[np.index].flatMap(parseLink), let l = parsed.link {
-                route.kind = l.kind
-                route.host = l.host
-                route.port = l.port
-                route.username = l.username
-                if l.kind == .hysteria2 {
-                    route.hysteriaPorts = l.ports
-                    route.sni = l.sni
-                    route.pinSHA256 = l.pinSHA256
-                    route.obfs = l.obfs
-                    route.ech = l.ech
-                    route.upMbps = l.upMbps
-                    route.downMbps = l.downMbps
-                    route.hopSeconds = l.hopSeconds
-                    if let obfsPassword = l.obfsPassword, l.obfs != nil {
-                        route.obfsPasswordStamp = ProxyPasswords.saveObfs(obfsPassword, for: route) ? UUID().uuidString : nil
-                    }
+                route.applyProtocolFields(from: l)
+                route.viaCisco = np.via_cisco == true && route.kind == .trojan ? true : nil
+                if let obfsPassword = l.obfsPassword, l.kind == .hysteria2, l.obfs != nil {
+                    route.obfsPasswordStamp = ProxyPasswords.saveObfs(obfsPassword, for: route) ? UUID().uuidString : nil
                 }
-                if l.kind == .trojan {
-                    route.sni = l.sni
-                    route.pinSHA256 = l.pinSHA256
-                }
-                if let password = l.password, l.kind.passwordOnly || l.username != nil {
+                if let password = l.password, l.kind.usesPassword, (l.kind.isManaged || l.username != nil) {
                     route.passwordStamp = ProxyPasswords.save(password, for: route) ? UUID().uuidString : nil
+                }
+                if let uuid = l.uuid, l.kind.usesUUID {
+                    route.uuidStamp = ProxyPasswords.saveUUID(uuid, for: route) ? UUID().uuidString : nil
+                }
+                if l.kind == .vmess, let path = l.wsPath, path.contains("?") {
+                    route.wsPath = nil
+                    route.wsPathStamp = ProxyPasswords.saveWsPath(path, for: route) ? UUID().uuidString : nil
                 }
                 route.enabled = true
                 linked += 1
