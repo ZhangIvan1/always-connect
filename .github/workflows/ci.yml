@@ -661,7 +661,7 @@ jobs:
         run: scripts/proxy-engine-interop-test.sh
       - name: Guest test-only sing-box server staging and HY2 loopback (no VM)
         timeout-minutes: 5
-        run: python3 -B -m unittest -v scripts/vm-tests/test_proxy_server_staging.py
+        run: python3 -B scripts/vm-tests/test_proxy_server_staging.py -v
       - name: Proxy engine install rollback and legacy cleanup (stub launchctl)
         run: scripts/service-swap-test.sh
       - name: Configuration sharing (export, import, undo; stand-in service and keychain)

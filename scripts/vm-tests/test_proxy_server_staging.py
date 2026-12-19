@@ -362,4 +362,11 @@ class ProxyServerStagingTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    program = unittest.main(exit=False)
+    res = program.result
+    if not res.wasSuccessful() or res.skipped or res.testsRun < 2:
+        if res.skipped:
+            sys.stderr.write(f"FAIL: direct staging check must not skip tests ({len(res.skipped)} skipped)\n")
+        elif res.testsRun < 2:
+            sys.stderr.write(f"FAIL: expected at least 2 staging tests, ran {res.testsRun}\n")
+        sys.exit(1)
