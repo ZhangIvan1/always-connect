@@ -66,8 +66,7 @@ struct OnDemandSettings: View {
         } header: {
             Text("按需连接")
         } footer: {
-            Text("按顺序匹配规则；未命中时连接 Cisco。")
-                .font(.caption).foregroundStyle(.secondary)
+            Footnote("按顺序匹配规则；未命中时连接 Cisco。")
         }
         .onReceive(ActionDispatcher.preferencesChanged) { _ in
             let latest = ProfileStore.loadAppSettings()

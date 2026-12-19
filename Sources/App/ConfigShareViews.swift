@@ -276,6 +276,7 @@ struct ShareExportSheet: View {
                         Footnote("代理名「\(renamed.joined(separator: "」「"))」里带了服务器地址或账号，文件里改用编号。")
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .formStyle(.grouped)
@@ -529,6 +530,7 @@ struct ShareImportSheet: View {
                 formats
                 Footnote("没有就空着：代理先停用，它的规则照样导入，之后在「分流代理」里补。")
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

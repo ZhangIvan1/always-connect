@@ -35,8 +35,7 @@ struct TunnelDNSSection: View {
         } header: {
             Text("自建连接的 DNS")
         } footer: {
-            Text("经自建连接访问时，网关下发的后缀、短域名和这里匹配的网站使用公司 DNS。其余符合条件的网站使用上面的自定义 DNS。")
-                .font(.caption)
+            Footnote("经自建连接访问时，网关下发的后缀、短域名和这里匹配的网站使用公司 DNS。其余符合条件的网站使用上面的自定义 DNS。")
         }
         .onReceive(ActionDispatcher.preferencesChanged) { _ in
             let latest = ProfileStore.loadAppSettings().tunnelDNS

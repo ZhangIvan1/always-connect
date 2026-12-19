@@ -55,9 +55,7 @@ struct ServerListSection: View {
         } header: {
             Text("服务器")
         } footer: {
-            Text(footer)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Footnote(footer)
         }
         .onAppear { sync(force: false) }
         .onReceive(ActionDispatcher.preferencesChanged) { _ in
@@ -293,10 +291,8 @@ struct CredentialForm: View {
                 Text("登录")
             }
         } footer: {
-            Text("密码存在钥匙串里，所有服务器共用，只能改不能看。登录时如果公司要求，请在手机上确认。"
-                 + "Group 是网关上的登录组，留空就用网关默认的组；只有单位让你选别的组时才填。经 Cisco 连接时用的是 Cisco 自己的设置。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Footnote("密码存在钥匙串里，所有服务器共用，只能改不能看。登录时如果公司要求，请在手机上确认。"
+                     + "Group 是网关上的登录组，留空就用网关默认的组；只有单位让你选别的组时才填。经 Cisco 连接时用的是 Cisco 自己的设置。")
         }
     }
 
@@ -365,9 +361,12 @@ struct LoginCertificateSection: View {
                     : "只在按网站分流开着时用；现在经 Cisco 连接，证书由 Cisco 出示。")
                 if own, !preview, let problem = LoginCertificate.problem(settings.clientCertificate, certificates) {
                     Text(problem).font(.caption).foregroundStyle(.red)
+                        .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear {
             guard !preview else { return }
