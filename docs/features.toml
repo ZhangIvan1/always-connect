@@ -490,6 +490,7 @@ directPaused = "none: 面板暂时停用状态（§75.2）"
 proxiesPaused = "none: 面板暂时停用状态（§75.2）"
 egressPausedRules = "none: 面板暂停前的本机规则编号（§75.2）"
 siteListsAutoUpdate = "general.site_lists_auto_update"
+wizardCompleted = "none: 本机首次引导是否完成标记（§119）"
 
 [settings_fields."Profile"]
 server = "cisco.selected"
@@ -557,6 +558,21 @@ fallback = "proxy.dns.fallback / egress.rule.dns.fallback / tunnel_dns.dns.fallb
 [settings_fields."DNSOverride.Fallback"]
 target = "proxy.dns.fallback.target / egress.rule.dns.fallback.target / tunnel_dns.dns.fallback.target"
 server = "proxy.dns.fallback.server / egress.rule.dns.fallback.server / tunnel_dns.dns.fallback.server"
+
+[[feature]]
+id = "setup-wizard"
+title = "首次安装引导"
+design = ["119"]
+settings = "首次启动三步安装引导（准备含装服务与导入配置 / 账号自动保存 / 连接方式）"
+panel = "none: 引导仅在首次使用且未保存账号时独立弹出"
+panel_status = "none: 引导是一次性初始化流程，不占面板运行状态"
+checkup = "none: 引导在建立连接前完成配置，体检检查连接后的实际通路"
+diagnostics_bundle = "none: 引导完成状态不写入诊断包"
+share = "none: 引导入口复用分享配置导入，引导完成标记留在本机（§119）"
+uninstall = "随设置与钥匙串清理，重装后重新进入首次引导"
+cli = "none: 首次引导是界面流程，凭据与配置项另有对应入口"
+tests = ["scripts/connections-ui-test.sh"]
+mac_proof = "I47"
 
 [[feature]]
 id = "cli-control"

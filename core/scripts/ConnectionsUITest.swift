@@ -165,6 +165,7 @@ struct ConnectionsUITest {
         checkTextTrim()
         checkActionDispatch()
         checkLowMacOSLayout()
+        checkWizard()
         if let output = ProcessInfo.processInfo.environment["AC_EGRESS_RENDER_DIR"] { renderEgress(to: output) }
         // Use the real settings process' snapshot entry. A late engine state
         // can still say connected while the menu App reports a trust failure.
@@ -744,6 +745,203 @@ struct ConnectionsUITest {
     private static func findTable(in view: NSView) -> NSTableView? {
         if let table = view as? NSTableView { return table }
         return view.subviews.lazy.compactMap(findTable).first
+    }
+
+    private struct MeasuredButton {
+        var title: String
+        var enabled: Bool
+        var frame: CGRect
+    }
+
+    private static func findScrollView(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView { return scroll }
+        return view.subviews.lazy.compactMap(findScrollView).first
+    }
+
+    @MainActor private static func checkWizard() {
+        // 1. Visibility & completion rules (backward compatible with existing users).
+        check(WizardLogic.shouldShowWizard(username: nil, wizardCompleted: false),
+              "fresh install with no username shows wizard")
+        check(WizardLogic.shouldShowWizard(username: "   ", wizardCompleted: false),
+              "whitespace-only username still shows wizard")
+        check(!WizardLogic.shouldShowWizard(username: "alice", wizardCompleted: false),
+              "existing user with saved username does not see wizard after upgrade")
+        check(!WizardLogic.shouldShowWizard(username: nil, wizardCompleted: true),
+              "user who completed wizard without Cisco credentials does not see wizard again")
+
+        // 2. Account auto-save validation.
+        check(WizardLogic.validateAccount(WizardAccountDraft(
+            server: "", username: "alice", password: "pw", group: "", hasSavedCredentials: false)) == "请先添加并选择一台服务器",
+            "account validation requires a server")
+        check(WizardLogic.validateAccount(WizardAccountDraft(
+            server: "VPN-A", username: "  ", password: "pw", group: "", hasSavedCredentials: false)) == "请填写用户名",
+            "account validation requires a non-blank username")
+        check(WizardLogic.validateAccount(WizardAccountDraft(
+            server: "VPN-A", username: "alice", password: "", group: "", hasSavedCredentials: false)) == "请填写密码",
+            "account validation requires a password when none is saved")
+        check(WizardLogic.validateAccount(WizardAccountDraft(
+            server: "VPN-A", username: "alice", password: "", group: "", hasSavedCredentials: true)) == nil,
+            "account validation allows empty password when credentials are already saved")
+        check(WizardLogic.validateAccount(WizardAccountDraft(
+            server: "VPN-A", username: "alice", password: "pw", group: "Staff", hasSavedCredentials: false)) == nil,
+            "complete account draft passes validation")
+
+        // 3. Mode recommendation & split feature summary.
+        check(WizardLogic.recommendedMode(hasSplitFeatures: true, splitProblem: nil) == "own",
+              "imported split config with ready Mac recommends own split mode")
+        check(WizardLogic.recommendedMode(hasSplitFeatures: true, splitProblem: "证书转接需要 macOS 15 或更新。") == "cisco",
+              "incompatible Mac falls back to Cisco even with imported split rules")
+        check(WizardLogic.recommendedMode(hasSplitFeatures: false, splitProblem: nil) == "cisco",
+              "fresh install without split rules defaults to Cisco")
+
+        var splitSettings = AppSettings()
+        check(!WizardLogic.hasSplitFeatures(splitSettings) && WizardLogic.splitSummary(splitSettings) == nil,
+              "empty settings report no split features")
+        splitSettings.directSites = [DirectSite(name: "example.com", domains: ["example.com"])]
+        splitSettings.proxyRoutes = [ProxyRoute(name: "P", kind: .socks5, host: "198.51.100.1", port: 1080, sites: ["example.org"])]
+        splitSettings.egressProtection = EgressProtection(enabled: false, groups: [
+            EgressProtection.Group(id: 1, name: "G", enabled: false, sites: ["example.net"], expect: ["SG"], unverified: .block),
+        ])
+        check(WizardLogic.hasSplitFeatures(splitSettings), "settings with rules report split features")
+        check(WizardLogic.splitSummary(splitSettings) == "1 条分流直连 · 1 个代理 · 1 条出口保护",
+              "split summary lists direct, proxy and egress counts")
+        check(WizardLogic.compactBadge(splitSettings) == "已导入 1 条分流 · 1 个代理",
+              "compact badge stays concise in account header")
+
+        // 4. ActionDispatcher validation & wizardCompleted persistence.
+        let savedProfile = ProfileStore.loadProfile()
+        let savedSettings = ProfileStore.loadAppSettings()
+        let savedUser = ProfileStore.loadUsername()
+        defer {
+            ProfileStore.saveProfile(savedProfile)
+            ProfileStore.saveAppSettings(savedSettings, updatingEgress: true)
+            if let savedUser { ProfileStore.saveUsername(savedUser) }
+            else { UserDefaults(suiteName: AppGroups.suiteName)?.removeObject(forKey: AppGroups.usernameKey) }
+        }
+        UserDefaults(suiteName: AppGroups.suiteName)?.removeObject(forKey: AppGroups.usernameKey)
+        let missingPass = ActionDispatcher.saveCredentialsFromUI(server: "VPN-A", group: "", username: "alice", password: "")
+        check(!missingPass.ok && missingPass.message == "请填写密码" && ProfileStore.loadUsername() == nil,
+              "failed credential save rejects missing password without writing username")
+        let missingServer = ActionDispatcher.saveCredentialsFromUI(server: " ", group: "", username: "alice", password: "pw")
+        check(!missingServer.ok && missingServer.message == "请先添加并选择一台服务器" && ProfileStore.loadUsername() == nil,
+              "failed credential save rejects empty server without writing username")
+
+        var cliReply: ActionDispatcher.Reply?
+        ActionDispatcher.dispatch("config.set", args: ["key": "local.wizard_completed", "value": "on"], source: .cli) {
+            cliReply = $0
+        }
+        check(cliReply?.code == "usage", "CLI cannot write UI-only local.wizard_completed")
+        var uiReply: ActionDispatcher.Reply?
+        ActionDispatcher.setConfig("local.wizard_completed", value: "on", source: .ui) { uiReply = $0 }
+        check(uiReply?.ok == true && ProfileStore.loadAppSettings().isWizardCompleted,
+              "UI marks wizardCompleted in AppSettings")
+
+        // 5. Real SwiftUI WizardView layout & regression assertions (feedback #1 & #2).
+        let renderDir = ProcessInfo.processInfo.environment["AC_WIZARD_RENDER_DIR"]
+        let windowBounds = CGRect(origin: .zero, size: WizardView.windowSize)
+        func mount(_ base: WizardPreview, shot: String?) -> (NSWindow, NSView, [String: MeasuredButton]) {
+            var measured: [String: MeasuredButton] = [:]
+            var preview = base
+            preview.onButton = { title, enabled, frame in
+                measured[title] = MeasuredButton(title: title, enabled: enabled, frame: frame)
+            }
+            let bounds = NSRect(origin: .zero, size: WizardView.windowSize)
+            let controller = NSHostingController(rootView: WizardView(preview: preview, onDone: {})
+                .background(Color(nsColor: .windowBackgroundColor)))
+            controller.sizingOptions = []
+            let window = NSWindow(contentRect: bounds,
+                                  styleMask: [.titled, .closable, .fullSizeContentView],
+                                  backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.contentViewController = controller
+            window.setContentSize(WizardView.windowSize)
+            let host = controller.view
+            host.frame = bounds
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            check(host.bounds.size == WizardView.windowSize, "wizard window keeps exact 640x540 bounds")
+            if let shot, let renderDir {
+                let capture = host.bounds
+                guard let rep = host.bitmapImageRepForCachingDisplay(in: capture) else { fail("wizard bitmap") }
+                host.cacheDisplay(in: capture, to: rep)
+                guard let png = rep.representation(using: .png, properties: [:]) else { fail("wizard png") }
+                try! png.write(to: URL(fileURLWithPath: renderDir).appendingPathComponent(shot + ".png"))
+            }
+            return (window, host, measured)
+        }
+
+        // Step 0: Prepare (helper install + config import)
+        do {
+            let (w0, _, buttons) = mount(WizardPreview(step: 0, helperReady: false), shot: "wizard-step0-install")
+            check(buttons["安装"]?.enabled == true, "step 0 offers active Install button when helper is missing")
+            check(buttons["导入…"]?.enabled == false, "step 0 disables Import until helper is ready")
+            check(buttons["下一步"]?.enabled == false, "step 0 disables Next until helper is ready")
+            if let nf = buttons["下一步"]?.frame {
+                check(windowBounds.insetBy(dx: -1, dy: -1).contains(nf), "step 0 Next button fits inside 640x540 window")
+            }
+            w0.close()
+
+            let (w0Ready, _, readyButtons) = mount(WizardPreview(
+                step: 0, helperReady: true,
+                importLine: "已导入：18 条直连规则、2 个代理、1 条出口保护（已暂停）"), shot: "wizard-step0-ready")
+            check(readyButtons["重新导入…"]?.enabled == true, "step 0 enables re-import after helper is ready")
+            check(readyButtons["下一步"]?.enabled == true, "step 0 enables Next once helper is ready")
+            w0Ready.close()
+        }
+
+        // Step 1: Account (feedback #1 regression: no separate Save button, fits 640x540 without scrolling, Next enabled)
+        do {
+            let (w1, v1, buttons) = mount(WizardPreview(step: 1, helperReady: true), shot: "wizard-step1-account")
+            check(buttons["保存"] == nil, "wizard account step removes redundant Save button")
+            guard let nextBtn = buttons["下一步"] else { fail("wizard account step missing Next button") }
+            check(nextBtn.enabled && windowBounds.insetBy(dx: -1, dy: -1).contains(nextBtn.frame),
+                  "wizard account Next button is enabled and fully visible inside 640x540 without scrolling")
+            check(findScrollView(in: v1) == nil,
+                  "two-server wizard account step fits cleanly on one screen without a scroll view")
+            check(buttons["暂不填，只用分流代理"]?.enabled == true,
+                  "wizard account step offers skip path for proxy-only users")
+            w1.close()
+
+            // When >3 servers are present, only the server list scrolls while Next remains visible inside 640x540.
+            let manyServers = (1...5).map { ServerEntry(name: "VPN-\($0)", address: "vpn-\($0).example.com") }
+            let (w1Many, v1Many, manyButtons) = mount(WizardPreview(
+                step: 1, helperReady: true, servers: manyServers, selectedServer: "vpn-1.example.com"), shot: nil)
+            check(findScrollView(in: v1Many) != nil, "five-server account step scrolls only inside the server list")
+            if let nf = manyButtons["下一步"]?.frame {
+                check(windowBounds.insetBy(dx: -1, dy: -1).contains(nf), "Next button stays visible with 5 servers")
+            }
+            w1Many.close()
+        }
+
+        // Step 2: Connection mode (split vs Cisco + proxy-only skip finish)
+        do {
+            let (w2Split, _, bSplit) = mount(WizardPreview(step: 2, helperReady: true, selectedMode: "own"), shot: "wizard-step2-split")
+            guard let finishBtn = bSplit["完成并连接"] else { fail("step 2 missing Finish & Connect") }
+            check(finishBtn.enabled && windowBounds.insetBy(dx: -1, dy: -1).contains(finishBtn.frame),
+                  "step 2 Finish & Connect is enabled and fits inside 640x540")
+            check(bSplit["稍后连接"]?.enabled == true, "step 2 offers Connect Later")
+            w2Split.close()
+
+            let (w2Cisco, _, bCisco) = mount(WizardPreview(
+                step: 2, helperReady: true, recommendedByImport: false, selectedMode: "cisco",
+                splitProblem: "证书转接需要 macOS 15 或更新。", localLanEnabled: false), shot: "wizard-step2-cisco")
+            check(bCisco["打开 Cisco"]?.enabled == true, "Cisco mode shows inline LAN action when LAN access is off")
+            w2Cisco.close()
+
+            let (w2Skip, _, bSkip) = mount(WizardPreview(
+                step: 2, helperReady: true, hasSavedCredentials: false, skippedAccount: true), shot: nil)
+            check(bSkip["完成"]?.enabled == true && bSkip["完成并连接"] == nil,
+                  "skipped Cisco account finishes without attempting VPN connect")
+            w2Skip.close()
+        }
+
+        print("PASS wizard logic, account auto-save validation, and 640x540 three-step layout")
     }
 
     // Run the production SettingsLink on both ends of its inherited socket.

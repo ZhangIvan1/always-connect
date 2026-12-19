@@ -141,6 +141,9 @@ extension ActionDispatcher {
         case "local.secure_mode" where source == .ui:
             profile.defaultMode = .secure
             ProfileStore.saveProfile(profile)
+        case "local.wizard_completed" where source == .ui:
+            guard let on else { finish(invalid); return }
+            settings.wizardCompleted = on
         case "split.direct.rules":
             guard let lines = decode([String].self, value), let rules = normalizedRules(lines) else {
                 finish(invalid)
@@ -482,23 +485,36 @@ extension ActionDispatcher {
     static func saveCredentialsFromUI(server: String, group: String, username: String, password: String) -> Reply {
         // The credential form owns the Keychain write. This entry is
         // called in-process and has no JSON or command-line representation.
-        var profile = ProfileStore.loadProfile()
-        profile.server = server
-        profile.group = group
-        ProfileStore.saveProfile(profile)
-        ProfileStore.saveUsername(username)
+        let cleanServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanGroup = group.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanServer.isEmpty else {
+            return .failure("failed", "请先添加并选择一台服务器")
+        }
+        guard !cleanUser.isEmpty else {
+            return .failure("failed", "请填写用户名")
+        }
+        if password.isEmpty && !HelperClient.shared.hasCredentials {
+            return .failure("failed", "请填写密码")
+        }
         let saved: Bool
         if password.isEmpty {
-            saved = HelperClient.shared.hasCredentials
+            saved = true
         } else {
-            saved = KeychainStore.save(server: KeychainStore.accountKey, username: username, password: password)
+            saved = KeychainStore.save(server: KeychainStore.accountKey, username: cleanUser, password: password)
         }
-        NSLog("AlwaysConnect: action=credentials.save source=ui result=%@", saved ? "ok" : "failed")
+        guard saved else {
+            NSLog("AlwaysConnect: action=credentials.save source=ui result=failed")
+            return .failure("failed", "保存失败，请重试")
+        }
+        var profile = ProfileStore.loadProfile()
+        profile.server = cleanServer
+        profile.group = cleanGroup
+        ProfileStore.saveProfile(profile)
+        ProfileStore.saveUsername(cleanUser)
+        NSLog("AlwaysConnect: action=credentials.save source=ui result=ok")
         notifyPreferencesChanged()
         if AppRole.isSettings { SettingsLink.shared.send("preferencesChanged") }
-        guard saved else {
-            return .failure("failed", password.isEmpty ? "请填写密码" : "保存失败，请重试")
-        }
         HelperClient.shared.credentialsChanged()
         return .success()
     }

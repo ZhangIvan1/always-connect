@@ -6329,3 +6329,53 @@ expect = [
 ]
 refs = ["DESIGN §一百一十八", "L91"]
 notes = "复现 macOS 14.2 现场长域名导致面板总控卡下方整块左移裁切与分组表单单行脚注右对齐。本机无 macOS 13/14 虚拟机，真机对应系统版本视觉核对见 L91。"
+
+# ───────────────────────── 首次安装引导 ─────────────────────────
+
+[[case]]
+id = "WIZ-01"
+feature = "setup-wizard"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/connections-ui-test.sh"
+timeout_sec = 180
+title = "三步安装引导布局、自动保存账号校验与模式推荐（回归）"
+run = ["scripts/connections-ui-test.sh"]
+expect = [
+  "账号步在 640x540 窗口内一屏展示（2 台服务器无滚动条），去掉单独的「保存」按钮，「下一步」直接可点且完整可见",
+  "缺服务器、用户名或密码时校验返回中文提示且不提前落盘用户名；已有密码时留空允许通过",
+  "导入分流规则且本机条件满足时推荐按网站分流，不满足（如 macOS 14 缺证书转接）时回落经 Cisco",
+  "准备步在后台服务未安装时禁用导入与下一步，装好后启用；跳过账号完成写入 wizardCompleted 后不再重弹",
+]
+refs = ["DESIGN §一百一十九", "I47"]
+notes = "回归用户反馈：旧 560x480 向导账号页把保存按钮挤到滚动区下方且点保存前下一步置灰，同时补齐配置导入与连接方式对齐。"
+
+[[case]]
+id = "WIZ-02"
+feature = "setup-wizard"
+type = "functional"
+priority = "P2"
+method = "real"
+group = "real-mac"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "manual"
+timeout_sec = 0
+title = "真机首次安装引导走通安装服务、导入配置与自动保存连接"
+steps = [
+  "在未保存账号的状态启动新版，第 1 步安装后台服务并导入一份 .toml 分享配置",
+  "第 2 步核对已自动带入的服务器与用户名，只填密码点「下一步」",
+  "第 3 步确认连接方式推荐与快捷开关，分别验证「完成并连接」「稍后连接」与跳过账号",
+]
+expect = [
+  "2–3 台服务器时账号步无需滚动、无独立保存按钮，点下一步即保存并前进",
+  "导入的服务器、分流直连、代理、出口保护与 DNS 一次生效且可在准备步撤销",
+  "完成引导后重启 App 不再重复弹出向导",
+]
+refs = ["DESIGN §一百一十九", "I47"]
