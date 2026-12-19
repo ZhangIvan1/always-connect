@@ -91,6 +91,32 @@ BODY_DONE = """<?xml version="1.0" encoding="UTF-8"?>
 <title>SSL VPN Service</title></auth></config-auth>
 """
 
+BODY_GROUPS = """<?xml version="1.0" encoding="UTF-8"?>
+<config-auth client="vpn" type="auth-request">
+<version who="sg">0.1(1)</version>
+<auth id="main">
+<message>Please enter your username and password.</message>
+<form method="post" action="/auth">
+<select name="group_list" label="GROUP:"><option selected="true">Staff</option><option>Ops</option></select>
+<input type="text" name="username" label="Username:" />
+<input type="password" name="password" label="Password:" />
+</form></auth>
+</config-auth>
+"""
+
+BODY_OTP = """<?xml version="1.0" encoding="UTF-8"?>
+<config-auth client="vpn" type="auth-request">
+<version who="sg">0.1(1)</version>
+<auth id="main">
+<message>Please enter your credentials and OTP.</message>
+<form method="post" action="/auth">
+<input type="text" name="username" label="Username:" />
+<input type="password" name="password" label="Password:" />
+<input type="password" name="secondary_password" label="OTP:" />
+</form></auth>
+</config-auth>
+"""
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -132,7 +158,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self._read_body()
         if self.path == "/":
-            self._send_xml(BODY_USER, [
+            body = BODY_GROUPS if MODE["groups"] else (BODY_OTP if MODE["otp"] else BODY_USER)
+            self._send_xml(body, [
                 "webvpncontext=; expires=Thu, 01 Jan 1970 22:00:00 GMT; "
                 "path=/; Secure; HttpOnly",
             ])
@@ -175,7 +202,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-MODE = {"hold": 0.0, "expire": None, "reject": False}
+MODE = {"hold": 0.0, "expire": None, "reject": False, "groups": False, "otp": False}
 
 
 
@@ -196,6 +223,8 @@ def main():
             value = float(args[args.index(flag) + 1])
             MODE["hold" if flag == "--approval-hold" else "expire"] = value
     MODE["reject"] = "--reject-password" in args
+    MODE["groups"] = "--groups" in args
+    MODE["otp"] = "--otp" in args
     port = int(sys.argv[1])
     cert, key = sys.argv[2], sys.argv[3]
     server = LocalServer(("127.0.0.1", port), Handler)

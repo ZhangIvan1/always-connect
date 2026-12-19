@@ -52,8 +52,10 @@ run() {
         return 1
     fi
     mkdir -p "$W/$name"
+    local extra=()
+    [ -n "${GROUP:-}" ] && extra+=(--group "$GROUP")
     ( printf 'testpass\n' | ALWAYSCONNECT_TEST_APPROVAL_MIN=${APPROVAL_MIN:-2} ALWAYSCONNECT_TEST_PUSH_BACKOFF=1 \
-        "$HELPER" run-once --server "https://127.0.0.1:$port" --user testuser --cafile "$W/ca.pem" \
+        "$HELPER" run-once --server "https://127.0.0.1:$port" --user testuser "${extra[@]+"${extra[@]}"}" --cafile "$W/ca.pem" \
         --max-attempts "$attempts" --no-routes --cookie-store "$W/$name/session.json" --support-dir "$W/$name" \
         > "$W/$name.out" 2>&1 ) &
     local rp=$!
@@ -70,6 +72,8 @@ run quick 1 & approval_pids+=("$!")
 run expired 2 --approval-expire 4 & approval_pids+=("$!")
 run rejected 3 --reject-password & approval_pids+=("$!")
 APPROVAL_MIN=60 run declined 3 --approval-expire 4 & approval_pids+=("$!")
+GROUP=WrongGroup run badgroup 3 --groups & approval_pids+=("$!")
+run otp 3 --otp & approval_pids+=("$!")
 setup_failed=0
 for pid in "${approval_pids[@]}"; do wait "$pid" || setup_failed=1; done
 [ "$setup_failed" -eq 0 ] || exit 1
@@ -95,6 +99,16 @@ check "declined: a second login follows" "$(has 'spawning openconnect (attempt 2
 check "declined: stops after the second failure" "$(has 'TERMINAL approval-declined' declined)"
 check "declined: never called a wrong password" "$(hasnt 'TERMINAL auth-failure' declined)"
 check "declined: no third push" "$(hasnt 'attempt 3' declined)"
+
+check "badgroup: stops cleanly with wrong-group message" "$(has '网关没有这个登录组' badgroup)"
+check "badgroup: stops as auth-failure without retrying" "$(has 'TERMINAL auth-failure' badgroup)"
+check "badgroup: never shows as an approval wait" "$(hasnt 'awaiting-approval' badgroup)"
+check "badgroup: no second try" "$(hasnt 'attempt 2' badgroup)"
+
+check "otp: stops cleanly with extra-input message" "$(has '网关要求额外验证输入' otp)"
+check "otp: stops as auth-failure without retrying" "$(has 'TERMINAL auth-failure' otp)"
+check "otp: never shows as an approval wait" "$(hasnt 'awaiting-approval' otp)"
+check "otp: no second try" "$(hasnt 'attempt 2' otp)"
 
 grep -q testpass "$W"/*.out && check "password never in the output" no || check "password never in the output" yes
 [ $FAILS -eq 0 ] || for f in "$W"/*.out; do echo "== $f"; grep -E '^(STATE|TERMINAL)' "$f"; done

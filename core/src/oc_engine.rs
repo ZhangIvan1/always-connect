@@ -157,6 +157,10 @@ const LOGIN_COMPONENT_UNTRUSTED: &str = "内置连接组件缺失或不可信，
 /// The gateway probe failed and the router's ARP entry is unresolved: the
 /// login never left this Mac, so no phone confirmation can come (§116).
 const LOGIN_NO_ROUTER: &str = "这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi";
+const LOGIN_BAD_GROUP: &str = "网关没有这个登录组（Group），请在账号设置里清空或修改 Group";
+const LOGIN_CLIENT_CERT_REQUIRED: &str = "VPN 网关需要客户端证书，请在设置里选择证书或改用经 Cisco 连接";
+const LOGIN_EXTRA_INPUT: &str = "网关要求额外验证输入（如动态口令或特定登录组），自建连接暂不支持，可改用经 Cisco 连接";
+const LOGIN_REJECTED_OR_EXTRA: &str = "登录未通过（可能是账号密码错误，或网关要求额外验证）";
 
 /// What an attempt that ended before the tunnel tells the user (§116): a
 /// lost router first, then the transport error openconnect printed.
@@ -165,7 +169,18 @@ fn login_exit_detail(router_lost: bool, transport: Option<&'static str>) -> &'st
 }
 
 pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
-    [LOGIN_NO_TUNNEL, LOGIN_UNREACHABLE, LOGIN_REFUSED, LOGIN_TIMEOUT, LOGIN_COMPONENT_UNTRUSTED, LOGIN_NO_ROUTER]
+    [
+        LOGIN_NO_TUNNEL,
+        LOGIN_UNREACHABLE,
+        LOGIN_REFUSED,
+        LOGIN_TIMEOUT,
+        LOGIN_COMPONENT_UNTRUSTED,
+        LOGIN_NO_ROUTER,
+        LOGIN_BAD_GROUP,
+        LOGIN_CLIENT_CERT_REQUIRED,
+        LOGIN_EXTRA_INPUT,
+        LOGIN_REJECTED_OR_EXTRA,
+    ]
         .into_iter().find(|label| *label == detail)
 }
 
@@ -452,6 +467,9 @@ struct Core {
     direct_certificate_error: Option<bool>,
     gate_lost: bool,
     saw_login_failed: bool,
+    saw_stdin_eof: bool,
+    auth_error: Option<&'static str>,
+    credential_sent_in_attempt: bool,
     transport_error: Option<&'static str>,
     fed: Credential,
     cookie_fallback_used: bool,
@@ -586,6 +604,9 @@ impl Engine {
                 direct_certificate_error: None,
                 gate_lost: false,
                 saw_login_failed: false,
+                saw_stdin_eof: false,
+                auth_error: None,
+                credential_sent_in_attempt: false,
                 transport_error: None,
                 fed: Credential::Password,
                 cookie_fallback_used: false,
