@@ -2422,8 +2422,8 @@ group = "real-mac"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "manual:L91"
-timeout_sec = 900
+entry = "manual"
+timeout_sec = 0
 title = "真实 Mac 上七种托管代理接入精简版 sing-box、降权运行与开销验收"
 steps = [
   "在真实 Mac（及可选 Intel Mac）上配置七种托管协议对接真实多协议代理服务端，测量常驻进程数、footprint、CPU、空闲唤醒并检查升级清理旧 Hysteria2 目录与 nobody 权限",

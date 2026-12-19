@@ -446,7 +446,7 @@ def verify_staged_app(app):
         "Contents/Library/LaunchDaemons/AlwaysConnectHelper",
         "Contents/Resources/openconnect/bin/openconnect",
         "Contents/Resources/openconnect/bin/alwaysconnect-gate",
-        "Contents/Resources/hysteria/bin/hysteria",
+        "Contents/Resources/proxy-engine/bin/alwaysconnect-proxy",
     ):
         path = app / component
         if not path.is_file() or not os.access(path, os.X_OK):
@@ -1273,7 +1273,7 @@ def smoke_with_dns(guest, output):
 @contextmanager
 def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
     guest.root("/usr/bin/sudo", "-u", "nobody", "/bin/test", "-x",
-               "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria")
+               "/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy")
     # Match HYSTERIA_TEST_ROUTE and the fixture server's synthetic password.
     vault = {"proxy@proxy-0DD514B3-29AD-4E93-8311-C9AC50CAB3E7": "vm-fixture-auth"}
     if include_rejections:
@@ -1624,6 +1624,7 @@ def case_uni_01(guest, output, *, before_uninstall=None):
         "/Library/LaunchDaemons/com.alwaysconnect.app.helper.plist",
         "/Library/LaunchDaemons/com.alwaysconnect.app.network-fallback.plist",
         "/Library/Application Support/AlwaysConnect/network-fallback",
+        "/Library/Application Support/AlwaysConnect-proxy-engine",
         "/Library/Application Support/AlwaysConnect-hysteria-client",
         f"{home}/Library/Application Support/AlwaysConnect/control",
     ):
@@ -1663,9 +1664,9 @@ def _verify_active_uninstall_start(guest):
         and egress["on"] is True and egress["active"] is True,
         "Proxy and exit protection were not active just before uninstall",
     )
-    binary = "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria"
-    pids = guest.root("/usr/bin/pgrep", "-f", f"^{re.escape(binary)} client( |$)").stdout.split()
-    lifecycle_cases._require(len(pids) == 1 and pids[0].isdecimal(), "Expected one running managed Hysteria2 client")
+    binary = "/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy"
+    pids = guest.root("/usr/bin/pgrep", "-f", f"^{re.escape(binary)} run -c stdin( |$)").stdout.split()
+    lifecycle_cases._require(len(pids) == 1 and pids[0].isdecimal(), "Expected one running managed proxy engine")
 
 
 def _verify_active_uninstall_cleanup(guest):
@@ -1673,19 +1674,22 @@ def _verify_active_uninstall_cleanup(guest):
     paths = {
         "host_network_record_absent": f"{support}/network-fallback/host-network.json",
         "fallback_directory_absent": f"{support}/network-fallback",
+        "proxy_engine_bundle_absent": "/Library/Application Support/AlwaysConnect-proxy-engine",
         "hysteria_runtime_absent": "/Library/Application Support/AlwaysConnect-hysteria",
         "hysteria_bundle_absent": "/Library/Application Support/AlwaysConnect-hysteria-client",
         "legacy_hysteria_bundle_absent": "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria",
     }
     observed = {name: lifecycle_cases._file_absent(guest, path) for name, path in paths.items()}
-    try:
-        guest.root("/usr/bin/pgrep", "-x", "hysteria")
-    except subprocess.CalledProcessError as error:
-        if error.returncode != 1:
-            raise RuntimeError("Could not enumerate guest Hysteria2 processes") from error
-        observed["hysteria_processes_absent"] = True
-    else:
-        observed["hysteria_processes_absent"] = False
+    for key, proc in (("proxy_engine_processes_absent", "alwaysconnect-proxy"),
+                      ("hysteria_processes_absent", "hysteria")):
+        try:
+            guest.root("/usr/bin/pgrep", "-x", proc)
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 1:
+                raise RuntimeError(f"Could not enumerate guest {proc} processes") from error
+            observed[key] = True
+        else:
+            observed[key] = False
     proxy_anchor = "com.apple/301.AlwaysConnectProxy"
     observed.update(
         protection_anchor_empty=not guest.root("/sbin/pfctl", "-a", PROTECTION_ANCHOR, "-sr").stdout.strip(),

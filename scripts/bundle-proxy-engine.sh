@@ -109,6 +109,10 @@ if [ "$NEED_BUILD" = 1 ]; then
         (cd "$SRCDIR" && CGO_ENABLED=0 go test -tags "$GO_BUILD_TAGS" \
             ./cmd/alwaysconnect-proxy)
     fi
+    if [ -n "${PROXY_ENGINE_EXPORT_SOURCE:-}" ]; then
+        mkdir -p "$(dirname "$PROXY_ENGINE_EXPORT_SOURCE")"
+        cp "$TARBALL" "$PROXY_ENGINE_EXPORT_SOURCE"
+    fi
     if [ -n "${PROXY_ENGINE_EXPORT_MODCACHE:-}" ]; then
         echo "collecting exact Go module dependencies for corresponding source archive..."
         MOD_OUT="$WORK/gomod-proxy"
@@ -117,24 +121,50 @@ if [ "$NEED_BUILD" = 1 ]; then
             cd "$SRCDIR"
             GOMODCACHE_DIR=$(go env GOMODCACHE)
             # Collect exact external modules referenced by ./cmd/alwaysconnect-proxy
-            # across both macOS architectures without pulling unused modules.
+            # (and its patch unit tests) across both macOS architectures, plus .mod/.info
+            # metadata for all modules in go.mod so offline `go build` and `go test`
+            # succeed with an empty GOMODCACHE.
+            ALL_MODS="$WORK/all-mods.txt"
+            DEP_MODS="$WORK/dep-mods.txt"
+            go list -m -f '{{if not .Main}}{{.Path}}@{{.Version}}{{end}}' all | sed '/^$/d' | sort -u > "$ALL_MODS"
             {
                 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go list -tags "$GO_BUILD_TAGS" -deps -f '{{if and .Module (not .Module.Main)}}{{.Module.Path}}@{{.Module.Version}}{{end}}' ./cmd/alwaysconnect-proxy
                 CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go list -tags "$GO_BUILD_TAGS" -deps -f '{{if and .Module (not .Module.Main)}}{{.Module.Path}}@{{.Module.Version}}{{end}}' ./cmd/alwaysconnect-proxy
-            } | sort -u | while IFS= read -r mod; do
-                [ -n "$mod" ] || continue
-                go mod download "$mod"
-                path="${mod%@*}"
-                ver="${mod#*@}"
-                # Go module proxy escapes uppercase letters as !lowercase.
-                esc=$(python3 -c 'import re, sys; print(re.sub(r"[A-Z]", lambda m: "!" + m.group(0).lower(), sys.argv[1]))' "$path")
-                src_dir="$GOMODCACHE_DIR/cache/download/$esc/@v"
-                dst_dir="$MOD_OUT/$esc/@v"
-                mkdir -p "$dst_dir"
-                for ext in info mod zip ziphash; do
-                    [ -f "$src_dir/$ver.$ext" ] && cp "$src_dir/$ver.$ext" "$dst_dir/"
-                done
-            done
+                CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go list -tags "$GO_BUILD_TAGS" -test -deps -f '{{if and .Module (not .Module.Main)}}{{.Module.Path}}@{{.Module.Version}}{{end}}' ./cmd/alwaysconnect-proxy ./common/tls ./protocol/trojan ./protocol/socks
+            } | sed '/^$/d' | sort -u > "$DEP_MODS"
+            # Batch-download required dep modules in one parallel `go mod download` call.
+            if [ -s "$DEP_MODS" ]; then
+                xargs go mod download < "$DEP_MODS"
+            fi
+            python3 - "$GOMODCACHE_DIR" "$MOD_OUT" "$ALL_MODS" "$DEP_MODS" <<'PY'
+import os, re, shutil, sys
+
+cache_dir, out_dir, all_path, dep_path = sys.argv[1:5]
+def esc(path):
+    return re.sub(r"[A-Z]", lambda m: "!" + m.group(0).lower(), path)
+
+def copy_mods(list_path, exts):
+    with open(list_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            mod = line.strip()
+            if not mod or "@" not in mod:
+                continue
+            path, ver = mod.rsplit("@", 1)
+            e = esc(path)
+            src_dir = os.path.join(cache_dir, "cache", "download", e, "@v")
+            dst_dir = os.path.join(out_dir, e, "@v")
+            copied = False
+            for ext in exts:
+                src = os.path.join(src_dir, f"{ver}.{ext}")
+                if os.path.isfile(src):
+                    if not copied:
+                        os.makedirs(dst_dir, exist_ok=True)
+                        copied = True
+                    shutil.copy2(src, os.path.join(dst_dir, f"{ver}.{ext}"))
+
+copy_mods(all_path, ("info", "mod"))
+copy_mods(dep_path, ("info", "mod", "zip", "ziphash"))
+PY
         )
         mkdir -p "$(dirname "$PROXY_ENGINE_EXPORT_MODCACHE")"
         if [ "$HOST_OS" = "darwin" ]; then

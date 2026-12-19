@@ -61,7 +61,8 @@ def case_svc_07(scratch)
     after = vm_hysteria_running(scratch, fresh, fixture.fetch('tls'))
     check((before.fetch(:client_pids) & after.fetch(:client_pids)).empty?,
           'The old Hysteria2 client survived the service upgrade')
-    check(VMFaults.inspect_guest('hysteria-runtime').fetch('entries') == 1, 'Hysteria2 runtime has stale entries')
+    check(VMFaults.inspect_guest('hysteria-runtime').fetch('entries') == 0,
+          'Legacy Hysteria2 runtime directory has stale entries')
     after[:protected_https] = lifecycle_assert_denied(scratch, PROBE_HOST)
     { before: before, after: after, egress_active: true, old_hysteria_client_gone: true }
   ensure

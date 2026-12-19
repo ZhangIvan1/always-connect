@@ -281,7 +281,7 @@ def vm_hysteria_server(scratch, port, fixture, udp_port: nil, setup_status: 'blo
     outbounds << { type: 'socks', tag: 'fixture_udp', server: '127.0.0.1', server_port: fixture.fetch('proxy') }
   end
   settings = {
-    log: { level: 'info' },
+    log: { level: 'info', timestamp: true },
     inbounds: [{
       type: 'hysteria2', tag: 'hy2-in', listen: '127.0.0.1', listen_port: port,
       users: [{ password: 'vm-fixture-auth' }],

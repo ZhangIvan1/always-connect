@@ -33,9 +33,12 @@ if "$ROOT/scripts/fetch-third-party-sources.sh" "$SRC_DIR" "$@"; then
         cp "$ROOT/third_party/licenses/sing-box-GPL-3.0.txt" "$PE_DIR/LICENSE"
         cp "$ROOT/third_party/licenses/GPL-3.0.txt" "$PE_DIR/GPL-3.0.txt"
         MOD_TAR="$PE_DIR/sing-box-${UPSTREAM_VERSION}-gomod-proxy.tar.gz"
+        UPSTREAM_TAR="$PE_DIR/sing-box-${UPSTREAM_VERSION}.tar.gz"
         TMP_PE=$(mktemp -d)
+        PROXY_ENGINE_EXPORT_SOURCE="$UPSTREAM_TAR" \
         PROXY_ENGINE_EXPORT_MODCACHE="$MOD_TAR" \
             "$ROOT/scripts/bundle-proxy-engine.sh" "$TMP_PE" - >/dev/null
+        cp "$TMP_PE/README-GPL.txt" "$TMP_PE/SOURCES" "$TMP_PE/VERSIONS" "$PE_DIR/"
         rm -rf "$TMP_PE"
     fi
     # Do not record the builder account or its macOS file metadata.

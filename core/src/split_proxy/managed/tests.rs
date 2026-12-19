@@ -339,10 +339,9 @@ fn root_refuses_to_start_without_valid_nobody() {
 #[test]
 fn is_alive_never_swallows_exit_status_from_try_exited() {
     use super::process::GenerationLease;
-    let child = std::process::Command::new("/bin/sh")
-        .args(["-c", "exit 42"])
-        .spawn()
-        .expect("spawn sh");
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(["-c", "exit 42"]);
+    let child = crate::child_io::spawn(&mut cmd).expect("spawn sh");
     let lease = GenerationLease::new(1, child);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while lease.is_alive() {
@@ -378,10 +377,9 @@ fn verify_entrances_rejects_hijacked_port_without_sending_credentials() {
     });
 
     // Spawn an unrelated child that is NOT listening on decoy_port.
-    let child = std::process::Command::new("/bin/sleep")
-        .arg("5")
-        .spawn()
-        .expect("spawn sleep");
+    let mut cmd = std::process::Command::new("/bin/sleep");
+    cmd.arg("5");
+    let child = crate::child_io::spawn(&mut cmd).expect("spawn sleep");
     let lease = GenerationLease::new(2, child);
     let last_err = Mutex::new(None);
     let res = verify_entrances_ready(
