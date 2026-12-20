@@ -25,6 +25,9 @@ ssl req -newkey rsa:2048 -nodes -subj '/CN=localhost' -keyout server.key -out se
 printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > server.ext
 ssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
     -extfile server.ext -out server.pem
+printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > redirect.ext
+ssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
+    -extfile redirect.ext -out redirect.pem
 mkdir -m 700 support
 
 python3 -I - <<'PY'
@@ -37,6 +40,8 @@ import time
 
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain('server.pem', 'server.key')
+redirect_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+redirect_context.load_cert_chain('redirect.pem', 'server.key')
 mutual_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 mutual_context.load_cert_chain('server.pem', 'server.key')
 mutual_context.load_verify_locations('ca.pem')
@@ -83,16 +88,46 @@ class Silent(BaseRequestHandler):
             pass
 
 
+class RedirectTLS(BaseRequestHandler):
+    context = redirect_context
+
+    def handle(self):
+        self.request.settimeout(3)
+        try:
+            with self.context.wrap_socket(self.request, server_side=True) as stream:
+                req = stream.recv(4096).decode('latin1', errors='replace')
+                port = self.server.server_address[1]
+                if f'Host: localhost:{port}' in req:
+                    reply = (
+                        f'HTTP/1.0 302 Temporary moved\r\n'
+                        f'Location: https://127.0.0.1:{port}/\r\n'
+                        f'Content-Length: 0\r\n\r\n'
+                    )
+                else:
+                    reply = 'HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n'
+                stream.sendall(reply.encode('ascii'))
+        except (ssl.SSLError, TimeoutError, ConnectionResetError):
+            pass
+
+
+class BadCertRedirectTLS(RedirectTLS):
+    # Valid for DNS:localhost, invalid for the redirected IP:127.0.0.1 target.
+    context = context
+
+
 with (
     ThreadingTCPServer(('127.0.0.1', 0), TLS) as tls,
     ThreadingTCPServer(('127.0.0.1', 0), Silent) as stalled,
     ThreadingTCPServer(('127.0.0.1', 0), MutualTLS) as mutual,
     ThreadingTCPServer(('127.0.0.1', 0), DelayedTLS) as delayed,
+    ThreadingTCPServer(('127.0.0.1', 0), RedirectTLS) as redirect,
+    ThreadingTCPServer(('127.0.0.1', 0), BadCertRedirectTLS) as bad_redirect,
 ):
-    for server in (tls, stalled, mutual, delayed):
+    for server in (tls, stalled, mutual, delayed, redirect, bad_redirect):
         server.daemon_threads = True
         Thread(target=server.serve_forever, daemon=True).start()
     subprocess.run(['./harness', 'ca.der', str(tls.server_address[1]), str(stalled.server_address[1]),
-                    str(mutual.server_address[1]), str(delayed.server_address[1]), 'support'],
+                    str(mutual.server_address[1]), str(delayed.server_address[1]), 'support',
+                    str(redirect.server_address[1]), str(bad_redirect.server_address[1])],
                    check=True, timeout=20)
 PY

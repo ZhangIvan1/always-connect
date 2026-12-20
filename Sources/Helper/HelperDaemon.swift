@@ -982,16 +982,13 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     func updateAllowNetworks(_ networks: [String], withReply reply: @escaping (Bool) -> Void) {
         queue.async {
             let valid = networks.map { $0.trimmingCharacters(in: .whitespaces) }.filter { isValidCIDR($0) }
-            let changed = self.allowNetworks != valid
-            if NetworkGuard.shared.held?.inputs.loginPort == nil {
-                KillSwitch.shared.updateAllowNetworks(networks)
-            }
+            let changed = self.allowNetworks != valid, loginHeld = NetworkGuard.shared.held?.inputs.loginPort != nil
+            if !loginHeld { KillSwitch.shared.updateAllowNetworks(networks) }
             self.allowNetworks = valid
             guard let engine = self.engine else {
-                // Held with no engine (a refused login, §30.1): the new
-                // LAN gets through the held set too.
+                // Held with no engine (a refused login, §30.1): skip DNS flush while pre-login pf blocks port 53.
                 NetworkGuard.shared.updateHeldAllowNetworks(valid)
-                if changed { ac_reroute_drop_protection_changed() }
+                if changed && !loginHeld { ac_reroute_drop_protection_changed() }
                 reply(true)
                 return
             }
@@ -1209,9 +1206,11 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             reply(false, [], "连接请求已过期"); return
         }
         pendingLogin = nil
-        let usable = pending.cisco ? NetworkGuard.isIPAddress(candidate) : isValidIPv4(candidate)
-        let routeChanged = usable && loginDirectInterface() != pending.physical
-        let peers = usable && !routeChanged ? [candidate] : []
+        let parsed = LoginGatewayCache.parsePreparedCandidate(candidate, defaultTarget: pending.target) {
+            pending.cisco ? NetworkGuard.isIPAddress($0) : isValidIPv4($0)
+        }
+        let routeChanged = parsed != nil && loginDirectInterface() != pending.physical
+        let peers = !routeChanged ? (parsed.map { [$0.peer] } ?? []) : []
         let firewall = NetworkGuard.shared
         if let error = firewall.finishLoginDeadline(ticket, gateways: peers) {
             let notice = firewall.loginDeadlineStatus(ticket) == .timedOutBlocked ? ProtectedLoginNotice.preparationTimedOut : error
@@ -1222,7 +1221,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             Self.log("protected login paused: " + notice)
             reply(false, [], notice)
         } else {
-            preparedLogin = (pending.target, peers, pending.physical, pending.cisco)
+            preparedLogin = (parsed?.target ?? pending.target, peers, pending.physical, pending.cisco)
             Self.log("protected login verified (prepared gateway)")
             reply(true, peers, "")
         }

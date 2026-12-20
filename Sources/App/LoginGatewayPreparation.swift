@@ -13,10 +13,13 @@ final class LoginGatewayPreparation {
     private let preparation = ac_login_preparation_new()
     private var connection: NWConnection?
     private var timeout: DispatchWorkItem?
+    private var peekTimeout: DispatchWorkItem?
     private var transportDeadline: DispatchTime?
     private var request: UInt64?
     private var certificateVerified = false
     private var completion: (() -> Void)?
+    private static let maxRedirectHops = 2
+    private static let redirectPeekBudget: DispatchTimeInterval = .milliseconds(400)
 
     #if LOGIN_GATEWAY_PREPARATION_TEST
     var testAnchor: SecCertificate?
@@ -26,6 +29,7 @@ final class LoginGatewayPreparation {
 
     deinit {
         timeout?.cancel()
+        peekTimeout?.cancel()
         connection?.forceCancel()
         ac_login_preparation_free(preparation)
     }
@@ -85,14 +89,29 @@ final class LoginGatewayPreparation {
     /// Consume the matching ready result and synchronously cancel in-flight
     /// I/O. Only a completed system trust rejection sets the failure flag.
     func takeResultForIntent(_ target: GatewayAddress?) -> (address: String?, certificateRejected: Bool) {
+        let result = takeLandingForIntent(target)
+        return (result.address, result.certificateRejected)
+    }
+
+    /// Consume the matching ready result, including any TLS-verified HTTPS
+    /// redirect landing server (`host` or `host:port`) when redirected.
+    func takeLandingForIntent(_ target: GatewayAddress?) -> (address: String?, server: String?, certificateRejected: Bool) {
         queue.sync {
             stopTransport()
             var rejected = false
+            var rawServer: UnsafeMutablePointer<CChar>?
             guard let raw = ac_login_preparation_take_result_for_intent(
-                preparation, target?.host, target?.port ?? 0, &rejected
-            ) else { return (nil, rejected) }
+                preparation, target?.host, target?.port ?? 0, &rejected, &rawServer
+            ) else {
+                if let rawServer { ac_login_preparation_freeString(rawServer) }
+                return (nil, nil, rejected)
+            }
             defer { ac_login_preparation_freeString(raw) }
-            return (String(cString: raw), rejected)
+            let server = rawServer.map { pointer -> String in
+                defer { ac_login_preparation_freeString(pointer) }
+                return String(cString: pointer)
+            }
+            return (String(cString: raw), server, rejected)
         }
     }
 
@@ -100,11 +119,13 @@ final class LoginGatewayPreparation {
         _ = takeForIntent(nil)
     }
 
-    private func startTransport(_ target: GatewayAddress, ipv4Only: Bool, token: UInt64, deadline: DispatchTime) {
+    private func startTransport(_ target: GatewayAddress, ipv4Only: Bool, token: UInt64, deadline: DispatchTime,
+                                hop: Int = 0, redirected: Bool = false) {
         guard let port = NWEndpoint.Port(rawValue: target.port) else {
             finish(token)
             return
         }
+        certificateVerified = false
         let tls = NWProtocolTLS.Options()
         let options = tls.securityProtocolOptions
         let endpointHost = target.host.hasPrefix("[") && target.host.hasSuffix("]")
@@ -151,11 +172,22 @@ final class LoginGatewayPreparation {
         let stream = NWConnection(host: NWEndpoint.Host(endpointHost), port: port, using: parameters)
         connection = stream
         stream.stateUpdateHandler = { [weak self, weak stream] state in
-            guard let self, self.request == token else { return }
+            guard let self, let stream, self.request == token, self.connection === stream else { return }
             switch state {
             case .ready:
                 let peer = self.certificateVerified ? Self.remoteAddress(of: stream, port: port, ipv4Only: ipv4Only) : nil
-                self.finish(token, address: peer)
+                guard let peer else {
+                    self.finish(token)
+                    return
+                }
+                if hop < Self.maxRedirectHops, DispatchTime.now() < deadline {
+                    stream.stateUpdateHandler = nil
+                    self.probeRedirect(stream: stream, current: target, peer: peer,
+                                       ipv4Only: ipv4Only, token: token, deadline: deadline,
+                                       hop: hop, redirected: redirected)
+                } else {
+                    self.finish(token, address: peer, landing: redirected ? target : nil)
+                }
             case .failed(.dns):
                 self.finish(token, dnsFailed: true)
             case .failed, .cancelled:
@@ -166,9 +198,79 @@ final class LoginGatewayPreparation {
         }
         limitTransport(token, deadline: deadline)
         #if LOGIN_GATEWAY_PREPARATION_TEST
-        onTestStart?()
+        if hop == 0 { onTestStart?() }
         #endif
         stream.start(queue: queue)
+    }
+
+    private func probeRedirect(stream: NWConnection, current: GatewayAddress, peer: String,
+                               ipv4Only: Bool, token: UInt64, deadline: DispatchTime,
+                               hop: Int, redirected: Bool) {
+        var settled = false
+        let keepCurrent = { [weak self] in
+            guard let self, !settled, self.request == token, self.connection === stream else { return }
+            settled = true
+            self.peekTimeout?.cancel()
+            self.peekTimeout = nil
+            self.finish(token, address: peer, landing: redirected ? current : nil)
+        }
+        let peekDeadline = min(deadline, DispatchTime.now() + Self.redirectPeekBudget)
+        let peekTimer = DispatchWorkItem(block: keepCurrent)
+        peekTimeout?.cancel()
+        peekTimeout = peekTimer
+        queue.asyncAfter(deadline: peekDeadline, execute: peekTimer)
+
+        let hostHeader = current.port == 443 ? current.host : "\(current.host):\(current.port)"
+        let probe = "GET / HTTP/1.1\r\nHost: \(hostHeader)\r\nUser-Agent: AnyConnect\r\n"
+            + "X-Transcend-Version: 1\r\nX-Aggregate-Auth: 1\r\nConnection: close\r\n\r\n"
+        var response = Data()
+
+        func readMore() {
+            stream.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
+                guard let self, !settled, self.request == token, self.connection === stream else { return }
+                if let data, !data.isEmpty {
+                    response.append(data.prefix(max(0, 4096 - response.count)))
+                }
+                let hasHeaders = response.range(of: Data("\r\n\r\n".utf8)) != nil
+                    || response.range(of: Data("\n\n".utf8)) != nil
+                if !hasHeaders && !isComplete && error == nil && response.count < 4096 {
+                    readMore()
+                    return
+                }
+                settled = true
+                self.peekTimeout?.cancel()
+                self.peekTimeout = nil
+                if let next = Self.parseRedirect(response, current: current),
+                   DispatchTime.now() < deadline {
+                    self.connection?.forceCancel()
+                    self.connection = nil
+                    self.startTransport(next, ipv4Only: ipv4Only, token: token,
+                                        deadline: deadline, hop: hop + 1, redirected: true)
+                } else {
+                    self.finish(token, address: peer, landing: redirected ? current : nil)
+                }
+            }
+        }
+
+        stream.send(content: Data(probe.utf8), completion: .contentProcessed { [weak self] error in
+            guard let self, !settled, self.request == token, self.connection === stream else { return }
+            if error != nil { keepCurrent() }
+            else { readMore() }
+        })
+    }
+
+    private static func parseRedirect(_ response: Data, current: GatewayAddress) -> GatewayAddress? {
+        guard !response.isEmpty else { return nil }
+        var port: UInt32 = 0
+        let rawHost: UnsafeMutablePointer<CChar>? = response.withUnsafeBytes { bytes in
+            guard let base = bytes.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            return ac_login_preparation_parse_redirect(base, bytes.count, current.host, UInt32(current.port), &port)
+        }
+        guard let rawHost else { return nil }
+        defer { ac_login_preparation_freeString(rawHost) }
+        guard (1...65535).contains(port) else { return nil }
+        let host = String(cString: rawHost)
+        return GatewayAddress(port == 443 ? host : "\(host):\(port)")
     }
 
     private func limitTransport(_ token: UInt64, deadline: DispatchTime) {
@@ -199,7 +301,8 @@ final class LoginGatewayPreparation {
         }
     }
 
-    private func finish(_ token: UInt64, address: String? = nil, certificateRejected: Bool = false, dnsFailed: Bool = false) {
+    private func finish(_ token: UInt64, address: String? = nil, landing: GatewayAddress? = nil,
+                        certificateRejected: Bool = false, dnsFailed: Bool = false) {
         guard request == token else { return }
         let completion = self.completion
         let withinBudget = transportDeadline.map { DispatchTime.now() < $0 } ?? false
@@ -207,7 +310,8 @@ final class LoginGatewayPreparation {
         if !withinBudget || dnsFailed {
             ac_login_preparation_transport_failure(preparation, token, !withinBudget)
         } else {
-            ac_login_preparation_finish(preparation, token, address, certificateRejected)
+            ac_login_preparation_finish(preparation, token, address,
+                                        landing?.host, landing?.port ?? 0, certificateRejected)
         }
         if let completion { DispatchQueue.main.async(execute: completion) }
         #if LOGIN_GATEWAY_PREPARATION_TEST
@@ -221,6 +325,8 @@ final class LoginGatewayPreparation {
         completion = nil
         timeout?.cancel()
         timeout = nil
+        peekTimeout?.cancel()
+        peekTimeout = nil
         transportDeadline = nil
         connection?.stateUpdateHandler = nil
         connection?.forceCancel()
@@ -287,17 +393,31 @@ private func ac_login_preparation_begin(_ preparation: OpaquePointer, _ host: Un
 private func ac_login_preparation_status_c32(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>, _ port: UInt32) -> Int32
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 private func ac_login_preparation_status(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>, _ port: UInt16) -> Int32 { ac_login_preparation_status_c32(preparation, host, UInt32(port)) }
+@_silgen_name("ac_login_preparation_parse_redirect")
+private func ac_login_preparation_parse_redirect(_ bytes: UnsafePointer<UInt8>, _ len: Int,
+                                                 _ currentHost: UnsafePointer<CChar>, _ currentPort: UInt32,
+                                                 _ outPort: UnsafeMutablePointer<UInt32>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_login_preparation_finish")
-private func ac_login_preparation_finish_c32(_ preparation: OpaquePointer, _ token: UInt64, _ address: UnsafePointer<CChar>?, _ certificateRejected: UInt32)
+private func ac_login_preparation_finish_c32(_ preparation: OpaquePointer, _ token: UInt64,
+                                             _ address: UnsafePointer<CChar>?,
+                                             _ landingHost: UnsafePointer<CChar>?, _ landingPort: UInt32,
+                                             _ certificateRejected: UInt32)
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
-private func ac_login_preparation_finish(_ preparation: OpaquePointer, _ token: UInt64, _ address: UnsafePointer<CChar>?, _ certificateRejected: Bool) { ac_login_preparation_finish_c32(preparation, token, address, certificateRejected ? 1 : 0) }
+private func ac_login_preparation_finish(_ preparation: OpaquePointer, _ token: UInt64,
+                                         _ address: UnsafePointer<CChar>?,
+                                         _ landingHost: UnsafePointer<CChar>?, _ landingPort: UInt16,
+                                         _ certificateRejected: Bool) {
+    ac_login_preparation_finish_c32(preparation, token, address, landingHost, UInt32(landingPort), certificateRejected ? 1 : 0)
+}
 @_silgen_name("ac_login_preparation_take_result_for_intent")
 private func ac_login_preparation_take_result_for_intent_c32(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>?, _ port: UInt32,
-                                                            _ certificateRejected: UnsafeMutablePointer<Bool>) -> UnsafeMutablePointer<CChar>?
+                                                            _ certificateRejected: UnsafeMutablePointer<Bool>,
+                                                            _ outServer: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> UnsafeMutablePointer<CChar>?
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 private func ac_login_preparation_take_result_for_intent(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>?, _ port: UInt16,
-                                                        _ certificateRejected: UnsafeMutablePointer<Bool>) -> UnsafeMutablePointer<CChar>? {
-    ac_login_preparation_take_result_for_intent_c32(preparation, host, UInt32(port), certificateRejected)
+                                                        _ certificateRejected: UnsafeMutablePointer<Bool>,
+                                                        _ outServer: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> UnsafeMutablePointer<CChar>? {
+    ac_login_preparation_take_result_for_intent_c32(preparation, host, UInt32(port), certificateRejected, outServer)
 }
 @_silgen_name("ac_string_free")
 private func ac_login_preparation_freeString(_ text: UnsafeMutablePointer<CChar>)

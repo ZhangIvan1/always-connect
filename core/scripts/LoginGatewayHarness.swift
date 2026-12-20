@@ -47,6 +47,9 @@ enum LoginGatewayHarness {
         let mutualTLS = GatewayAddress("https://localhost:\(args[4])")!
         let delayed = GatewayAddress("https://localhost:\(args[5])")!
         let support = URL(fileURLWithPath: args[6])
+        let redirectPort = args[7]
+        let redirectEntry = GatewayAddress("https://localhost:\(redirectPort)")!
+        let badRedirectEntry = GatewayAddress("https://localhost:\(args[8])")!
 
         prepared(gateway, anchor: anchor, expected: ("127.0.0.1", false), ipv4Only: true,
                  label: "trusted hostname gives the numeric IPv4 TLS peer")
@@ -119,5 +122,30 @@ enum LoginGatewayHarness {
         check(waitFor { joinedReplies == 2 }, "replacement target completes its own preparation")
         check(passiveReplies == 0 && starts == 3 && joining.takeForIntent(gateway) == "127.0.0.1",
               "moving to a different target retires the old callback and returns its own address")
+
+        let redirectPrep = LoginGatewayPreparation()
+        let redirectDone = DispatchSemaphore(value: 0)
+        redirectPrep.onTestFinish = { redirectDone.signal() }
+        redirectPrep.testAnchor = anchor
+        redirectPrep.confirmDirect()
+        check(redirectPrep.prepareWhileDirect(redirectEntry, ipv4Only: true) == .preparing,
+              "redirect gateway starts preparing")
+        check(redirectDone.wait(timeout: .now() + 3) == .success, "redirect gateway finishes")
+        let landed = redirectPrep.takeLandingForIntent(redirectEntry)
+        check(landed.address == "127.0.0.1" && landed.server == "127.0.0.1:\(redirectPort)" && !landed.certificateRejected,
+              "trusted HTTPS 302 redirect verifies and returns the landing server and peer")
+
+        prepared(badRedirectEntry, anchor: anchor, expected: (nil, true), ipv4Only: true,
+                 label: "HTTPS 302 redirect to a host with an untrusted certificate fails closed")
+
+        let defaultTarget = GatewayAddress("https://entry.example.test:\(redirectPort)")!
+        let plainCandidate = LoginGatewayCache.parsePreparedCandidate("198.51.100.9", defaultTarget: defaultTarget) { $0 == "198.51.100.9" }
+        check(plainCandidate?.peer == "198.51.100.9" && plainCandidate?.target == defaultTarget,
+              "plain prepared candidate preserves configured target")
+        let redirectedCandidate = LoginGatewayCache.parsePreparedCandidate("198.51.100.13@node-3.example.test:\(redirectPort)", defaultTarget: defaultTarget) { $0 == "198.51.100.13" }
+        check(redirectedCandidate?.peer == "198.51.100.13" && redirectedCandidate?.target.host == "node-3.example.test",
+              "redirected prepared candidate carries the verified landing target")
+        let wrongPortCandidate = LoginGatewayCache.parsePreparedCandidate("198.51.100.13@node-3.example.test:443", defaultTarget: defaultTarget) { $0 == "198.51.100.13" }
+        check(wrongPortCandidate == nil, "redirected prepared candidate with mismatched port is rejected")
     }
 }

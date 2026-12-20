@@ -153,6 +153,10 @@ final class LoginGatewayPreparation {
         cancel()
         return result
     }
+    func takeLandingForIntent(_ target: GatewayAddress?) -> (address: String?, server: String?, certificateRejected: Bool) {
+        let result = takeResultForIntent(target)
+        return (result.address, nil, result.certificateRejected)
+    }
     func cancel() { phase = .idle; done = nil }
 }
 LOGIN_GATEWAY_READINESS
@@ -307,6 +311,7 @@ final class Client {
     var pfWarning: String?
     var oldStateNotice: String?
     var cisco: Cisco?
+    var ciscoLoginEntryOverride: String?
     var lastError: String?
     var relay: Relay? = Relay()
     var retiringRelay: Relay?

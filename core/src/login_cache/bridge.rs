@@ -108,10 +108,37 @@ extern "C" fn ac_login_preparation_status(
 }
 
 #[no_mangle]
+extern "C" fn ac_login_preparation_parse_redirect(
+    bytes: *const u8,
+    len: usize,
+    current_host: *const c_char,
+    current_port: u32,
+    out_port: *mut u32,
+) -> *mut c_char {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    if bytes.is_null() || len == 0 {
+        return std::ptr::null_mut();
+    }
+    let Some(current) = gateway(current_host, current_port as u16) else {
+        return std::ptr::null_mut();
+    };
+    let slice = unsafe { std::slice::from_raw_parts(bytes, len.min(8192)) };
+    let Some(next) = parse_https_redirect(slice, &current) else {
+        return std::ptr::null_mut();
+    };
+    if let Some(port) = unsafe { out_port.as_mut() } {
+        *port = next.port as u32;
+    }
+    into_string(next.host)
+}
+
+#[no_mangle]
 extern "C" fn ac_login_preparation_finish(
     preparation: *mut Preparation,
     request: u64,
     address: *const c_char,
+    landing_host: *const c_char,
+    landing_port: u32,
     certificate_rejected: u32,
 ) {
     // 32-bit at the Swift boundary (DESIGN.md §79.5).
@@ -122,7 +149,10 @@ extern "C" fn ac_login_preparation_finish(
         } else {
             string_ptr(address, parse_address)
                 .flatten()
-                .map(PreparedGateway::Address)
+                .map(|ip| match gateway(landing_host, landing_port as u16) {
+                    Some(landing) => PreparedGateway::Redirect { ip, landing },
+                    None => PreparedGateway::Address(ip),
+                })
         };
         preparation.finish(request, result, Instant::now());
     }
@@ -144,6 +174,7 @@ extern "C" fn ac_login_preparation_take_result_for_intent(
     host: *const c_char,
     port: u32,
     certificate_rejected: *mut bool,
+    out_server: *mut *mut c_char,
 ) -> *mut c_char {
     // 32-bit at the Swift boundary (DESIGN.md §79.5).
     let port = port as u16;
@@ -153,8 +184,15 @@ extern "C" fn ac_login_preparation_take_result_for_intent(
     if let Some(output) = unsafe { certificate_rejected.as_mut() } {
         *output = result == Some(PreparedGateway::CertificateRejected);
     }
+    if let Some(server) = unsafe { out_server.as_mut() } {
+        *server = match &result {
+            Some(PreparedGateway::Redirect { landing, .. }) => into_string(landing.server_string()),
+            _ => std::ptr::null_mut(),
+        };
+    }
     match result {
-        Some(PreparedGateway::Address(address)) => into_string(address.to_string()),
+        Some(PreparedGateway::Address(address))
+        | Some(PreparedGateway::Redirect { ip: address, .. }) => into_string(address.to_string()),
         _ => std::ptr::null_mut(),
     }
 }

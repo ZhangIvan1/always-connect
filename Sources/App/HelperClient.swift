@@ -258,6 +258,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// The gateway Cisco reported when its session came up (`vpn stats`),
     /// for the panel's network health (§一百一十二).
     var ciscoGateway: String?
+    /// TLS-verified HTTPS redirect landing server for the active Cisco session
+    /// (nil when connecting directly to `profile.server`).
+    var ciscoLoginEntryOverride: String?
 
     private override init() {
         super.init()
@@ -277,7 +280,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                   let password = self?.storedPassword(server: profile.server, username: username)
             else { return nil }
             return CiscoEngine.Credentials(
-                entry: profile.server, group: profile.group, username: username, password: password)
+                entry: self?.ciscoLoginEntryOverride ?? profile.server, group: profile.group, username: username, password: password)
         }
         // A Cisco engine still winding down after the switch to the own
         // connection must not speak for the session any more.
