@@ -114,15 +114,15 @@ fn intent_consumes_only_fresh_matching_tls_result_and_never_writes_disk() {
     prep.confirm_direct();
     let request = prep.begin(key.clone(), now).unwrap();
     let address = PreparedGateway::Address(parse_address(FIRST).unwrap());
-    prep.finish(request, Some(address), now);
-    assert_eq!(prep.take_for_intent(Some(&key), now), Some(address));
+    prep.finish(request, Some(address.clone()), now);
+    assert_eq!(prep.take_for_intent(Some(&key), now), Some(address.clone()));
     assert_eq!(prep.take_for_intent(Some(&key), now), None);
     assert!(prep.begin(key.clone(), now).is_none());
     assert!(lookup(&dir.0, HOST, 443).is_empty());
 
     prep.confirm_direct();
     let request = prep.begin(key.clone(), now).unwrap();
-    prep.finish(request, Some(address), now);
+    prep.finish(request, Some(address.clone()), now);
     let other_port = Gateway::new(HOST, 8443).unwrap();
     assert_eq!(prep.take_for_intent(Some(&other_port), now), None);
 
@@ -144,12 +144,12 @@ fn cancelled_late_timed_out_and_failed_tls_results_are_discarded() {
     let old = prep.begin(key.clone(), now).unwrap();
     assert_eq!(prep.take_for_intent(Some(&key), now), None);
     let rejected = Some(PreparedGateway::CertificateRejected);
-    prep.finish(old, rejected, now);
+    prep.finish(old, rejected.clone(), now);
     assert_eq!(prep.take_for_intent(Some(&key), now), None);
 
     prep.confirm_direct();
     let newer = prep.begin(key.clone(), now).unwrap();
-    prep.finish(old, rejected, now);
+    prep.finish(old, rejected.clone(), now);
     prep.finish(newer, None, now); // Transport failed without a trust rejection.
     assert_eq!(prep.take_for_intent(Some(&key), now), None);
 
@@ -171,7 +171,7 @@ fn trust_rejection_is_one_use_bound_to_target_and_expires() {
 
     prep.confirm_direct();
     let request = prep.begin(key.clone(), now).unwrap();
-    prep.finish(request, rejected, now);
+    prep.finish(request, rejected.clone(), now);
     assert_eq!(prep.take_for_intent(Some(&key), now), rejected);
     assert_eq!(prep.take_for_intent(Some(&key), now), None);
     assert!(lookup(&dir.0, HOST, 443).is_empty());
@@ -179,14 +179,14 @@ fn trust_rejection_is_one_use_bound_to_target_and_expires() {
     for other in [Some(&other_host), Some(&other_port), None] {
         prep.confirm_direct();
         let request = prep.begin(key.clone(), now).unwrap();
-        prep.finish(request, rejected, now);
+        prep.finish(request, rejected.clone(), now);
         assert_eq!(prep.take_for_intent(other, now), None);
         assert_eq!(prep.take_for_intent(Some(&key), now), None);
     }
 
     prep.confirm_direct();
     let request = prep.begin(key.clone(), now).unwrap();
-    prep.finish(request, rejected, now);
+    prep.finish(request, rejected.clone(), now);
     assert_eq!(
         prep.take_for_intent(Some(&key), now + PREPARATION_TTL),
         None
@@ -204,7 +204,7 @@ fn fresh_preparation_replaces_prior_trust_rejection() {
     let new = prep.begin(key.clone(), now).unwrap();
     prep.finish(old, Some(PreparedGateway::CertificateRejected), now);
     let address = PreparedGateway::Address(parse_address(FIRST).unwrap());
-    prep.finish(new, Some(address), now);
+    prep.finish(new, Some(address.clone()), now);
     assert_eq!(prep.take_for_intent(Some(&key), now), Some(address));
 }
 
@@ -221,7 +221,7 @@ fn preparation_status_observes_the_target_without_consuming_the_result() {
     assert_eq!(prep.status(&key, now), PreparationStatus::Preparing);
     assert_eq!(prep.status(&other, now), PreparationStatus::Idle);
     let address = PreparedGateway::Address(parse_address(FIRST).unwrap());
-    prep.finish(request, Some(address), now);
+    prep.finish(request, Some(address.clone()), now);
     assert_eq!(prep.status(&key, now), PreparationStatus::Ready);
     assert_eq!(
         prep.status(&key, now + PREPARATION_TTL),
@@ -259,4 +259,52 @@ fn preparation_status_distinguishes_rejection_from_unavailable() {
         prep.status(&key, now + PROBE_BUDGET),
         PreparationStatus::Idle
     );
+}
+
+#[test]
+fn parse_https_redirect_accepts_same_port_https_and_rejects_unsafe_locations() {
+    let current = Gateway::new("vpn.example.test", 443).unwrap();
+    let redirected = parse_https_redirect(
+        b"HTTP/1.0 302 Temporary moved\r\nLocation: https://node-3.example.test/\r\nContent-Length: 0\r\n\r\n",
+        &current,
+    )
+    .unwrap();
+    assert_eq!(redirected, Gateway::new("node-3.example.test", 443).unwrap());
+    assert_eq!(redirected.server_string(), "node-3.example.test");
+
+    let custom_port = Gateway::new("vpn.example.test", 8443).unwrap();
+    let same_port = parse_https_redirect(
+        b"HTTP/1.1 307 Temporary Redirect\r\nlocation: HTTPS://node-2.example.test:8443/login\r\n\r\n",
+        &custom_port,
+    )
+    .unwrap();
+    assert_eq!(same_port, Gateway::new("node-2.example.test", 8443).unwrap());
+    assert_eq!(same_port.server_string(), "node-2.example.test:8443");
+
+    for rejected in [
+        b"HTTP/1.0 404 Not Found\r\nLocation: https://node-3.example.test/\r\n\r\n".as_slice(),
+        b"HTTP/1.1 302 Found\r\nLocation: http://node-3.example.test/\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nLocation: https://node-3.example.test:8443/\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nLocation: https://vpn.example.test/login\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nLocation: /+webvpn+/index.html\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nLocation: https://user:pass@node-3.example.test/\r\n\r\n",
+    ] {
+        assert_eq!(parse_https_redirect(rejected, &current), None);
+    }
+}
+
+#[test]
+fn preparation_preserves_verified_redirect_landing_until_consumed() {
+    let now = Instant::now();
+    let entry = Gateway::new(HOST, 443).unwrap();
+    let landing = Gateway::new("node-3.example.test", 443).unwrap();
+    let ip = parse_address(FIRST).unwrap();
+    let mut prep = Preparation::default();
+    prep.confirm_direct();
+    let request = prep.begin(entry.clone(), now).unwrap();
+    let expected = PreparedGateway::Redirect { ip, landing: landing.clone() };
+    prep.finish(request, Some(expected.clone()), now);
+    assert_eq!(prep.status(&entry, now), PreparationStatus::Ready);
+    assert_eq!(prep.take_for_intent(Some(&entry), now), Some(expected));
+    assert_eq!(prep.take_for_intent(Some(&entry), now), None);
 }

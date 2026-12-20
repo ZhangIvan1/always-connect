@@ -1613,6 +1613,30 @@ expect = [
 refs = ["DESIGN §120", "I48"]
 notes = "2026-12-19 用户反馈无需手机确认的 VPN 仍弹出确认窗口且自动消不掉，同时连不上：自建连接把失败退避当成登录中每轮重弹带手机图标的气泡，Cisco 引擎在 Username: 立刻上报 awaitingApproval 且未识别旧版 AnyConnect CLI 与 Group:/横幅交互，OpenConnect 错组和额外输入被吞成「连接在隧道建立前中断」无限重试"
 
+[[case]]
+id = "OWN-09"
+feature = "cisco"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/cisco-engine-test.sh"
+timeout_sec = 300
+title = "Cisco 登录横幅含 Username: 不误触发提密，HTTPS 302 跳转型网关在登录准备期验签落地（整环模拟）"
+run = [
+  "scripts/cisco-engine-test.sh",
+  "scripts/login-gateway-test.sh",
+]
+expect = [
+  "Cisco CLI 在 Group: 之前打印含 >> Username: 的 Connection Banner 时不提前写入凭据，正确选择目标登录组并完成连接",
+  "直连准备阶段遇到 HTTPS 302 跳转网关时，验证跳转目标 TLS 证书并返回落地主机名与 IP；跳转目标证书不可信或端口越界时故障关闭拒绝",
+]
+refs = ["DESIGN §123", "I49"]
+notes = "2026-12-20 外部贡献回归：多组网关的 Connection Banner 含 >> Username: 导致 cisco.rs 提前提交凭据并报登录失败；302 负载均衡入口与登录前刷空 DNS 缓存在预登录封网下阻塞 Cisco 与自建连接。"
+
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
 [[case]]

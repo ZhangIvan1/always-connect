@@ -48,12 +48,15 @@ disconnect) echo cancel >> "$DIR/cancellations"; banner; echo Disconnected > "$D
         read -r _rest || true
         exit 0 ;;
     esac
-    if [ "$MODE" = group-banner ]; then
+    if [ "$MODE" = group-banner ] || [ "$MODE" = banner-username ]; then
+        if [ "$MODE" = banner-username ]; then
+            printf '\n  >> Connection Banner\n  >> Username:Enter your account\nPassword:Enter your password\n'
+        fi
         printf '\n  >> Please enter your username and password.\n0) Staff\n1) Normal\nGroup: [Staff] '
         read -r grp || exit 1
         echo "$grp" > "$DIR/group"
         if [ "$grp" != "Normal" ]; then
-            printf '\n  >> Login error.\nVPN> '
+            printf '\n  >> Login failed.\nVPN> '
             read -r _rest || true
             exit 0
         fi
@@ -63,6 +66,11 @@ disconnect) echo cancel >> "$DIR/cancellations"; banner; echo Disconnected > "$D
     fi
     read -r user || exit 1
     read -r pass || exit 1
+    if [ "$MODE" = banner-username ] && [ "$user" != "u" ]; then
+        printf '\n  >> Login failed.\nVPN> '
+        read -r _rest || true
+        exit 0
+    fi
     # Quick failure arrives immediately, well below the 0.5s test threshold.
     # Expiry still waits 0.3 + 1s, clearly above that same threshold.
     case "$pass" in

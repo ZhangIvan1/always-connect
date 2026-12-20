@@ -14,6 +14,7 @@ extension HelperClient {
         let retryWasPending = protectedLoginRetryPending
         cancelProtectedLoginRetry()
         resetGatewayPreparation()
+        ciscoLoginEntryOverride = nil
         if !loginIntentActive { prepareGatewayWhileDirect() }
         if (pendingProtectedStart != nil || retryWasPending) && loginIntentActive && state == .disconnected {
             pendingProtectedStart = nil
@@ -239,6 +240,7 @@ extension HelperClient {
         preparingEngine = false
         loginIntentActive = false
         resetGatewayPreparation()
+        ciscoLoginEntryOverride = nil
         gatewayTrustFailed = false
         rejectedLoginHeld = false
         loginProtectionNotice = nil
@@ -364,6 +366,7 @@ extension HelperClient {
         if switchIsOn { disconnect() }
         protection.invalidate(.modeChanged)
         resetGatewayPreparation()
+        ciscoLoginEntryOverride = nil
         var settings = ProfileStore.loadAppSettings()
         settings.connectionMode = own ? "own" : "cisco"
         ProfileStore.saveAppSettings(settings)
@@ -528,6 +531,7 @@ extension HelperClient {
         let session = protection.startSession(usesCisco: native)
         let server = CiscoProfiles.resolve(profile.server)
         let target = GatewayAddress(server)
+        ciscoLoginEntryOverride = nil
         startObservationAttempt(withHelper: !native || protectsDrops, gateway: target?.host)
         guard protectsDrops else {
             resetGatewayPreparation()
@@ -547,10 +551,12 @@ extension HelperClient {
         loginProtectionNotice = "正在确认登录前的网络保护"
         let status = target.map { loginPreparation.status(for: $0) }
         var candidate = ""
+        var landingServer: String?
         var rejected = false
         if status == .ready || status == .certificateRejected || !allowPreparation {
-            let result = loginPreparation.takeResultForIntent(target)
+            let result = loginPreparation.takeLandingForIntent(target)
             candidate = result.address ?? ""
+            landingServer = result.server
             rejected = result.certificateRejected
         }
         if rejected { showGatewayRejection() }
@@ -613,12 +619,16 @@ extension HelperClient {
                 watchLogin("held", ["retry": loginWatchRetrying])
             }
             loginWatchRetrying = false
-            _ = continueStoredConnection(profile, username: username, server: server, addresses: peers, session: session)
+            self.ciscoLoginEntryOverride = native ? landingServer : nil
+            let effectiveServer = landingServer ?? server
+            _ = continueStoredConnection(profile, username: username, server: effectiveServer,
+                                         addresses: peers, session: session)
         }
 
         typealias Opening = (ticket: UInt64, ok: Bool, peers: [String], notice: String)
+        let requestServer = landingServer ?? server
         egressRPC({ proxy, done in
-            proxy.requestProtectedLogin(server, cisco: native, candidate: candidate, rejected: rejected,
+            proxy.requestProtectedLogin(requestServer, cisco: native, candidate: candidate, rejected: rejected,
                                         allowPreparation: allowPreparation, deadline: deadline.uptimeNanoseconds) {
                 done((ticket: $0, ok: $1, peers: $2, notice: $3))
             }
@@ -633,11 +643,14 @@ extension HelperClient {
             func finish(_ readiness: LoginGatewayReadiness) {
                 guard current(), !submitted else { return }
                 submitted = true
-                let prep = self.loginPreparation.takeResultForIntent(target)
+                let prep = self.loginPreparation.takeLandingForIntent(target)
                 let failedTrust = prep.certificateRejected || readiness == .certificateRejected
                 if failedTrust { self.showGatewayRejection() }
                 let withinBudget = DispatchTime.now() < deadline
-                let peer = withinBudget && !failedTrust && readiness == .candidate ? prep.address ?? "" : ""
+                let valid = withinBudget && !failedTrust && readiness == .candidate
+                let ip = valid ? prep.address ?? "" : ""
+                landingServer = valid && !ip.isEmpty ? prep.server : nil
+                let peer = !ip.isEmpty ? (landingServer.map { "\(ip)@\($0)" } ?? ip) : ""
                 let failure: LoginGatewayReadiness
                 if failedTrust { failure = .certificateRejected }
                 else if !withinBudget { failure = .timedOut }

@@ -17,6 +17,19 @@ enum LoginGatewayCache {
     static func rememberConnected(in supportDir: URL, target: GatewayAddress, peer: String) -> Bool {
         ac_login_cache_remember(supportDir.path, target.host, target.port, peer)
     }
+
+    /// Parses a prepared candidate (`<ip>` or `<ip>@<landing-host[:port]>`).
+    /// Any redirected landing host must stay on `defaultTarget.port`.
+    static func parsePreparedCandidate(_ candidate: String, defaultTarget: GatewayAddress,
+                                       isValidPeer: (String) -> Bool) -> (peer: String, target: GatewayAddress)? {
+        let parts = candidate.split(separator: "@", maxSplits: 2, omittingEmptySubsequences: false)
+        guard let first = parts.first, parts.count <= 2 else { return nil }
+        let peer = String(first)
+        guard isValidPeer(peer) else { return nil }
+        guard parts.count == 2 else { return (peer, defaultTarget) }
+        guard let landing = GatewayAddress(String(parts[1])), landing.port == defaultTarget.port else { return nil }
+        return (peer, landing)
+    }
 }
 
 @_silgen_name("ac_login_cache_lookup")

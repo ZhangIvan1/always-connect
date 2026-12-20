@@ -22,7 +22,7 @@ const ADDRESS_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
 const PREPARATION_TTL: Duration = Duration::from_secs(60);
 
-#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Gateway {
     host: String,
     port: u16,
@@ -61,6 +61,75 @@ impl Gateway {
             port,
         })
     }
+
+    fn server_string(&self) -> String {
+        if self.port == 443 {
+            self.host.clone()
+        } else if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// Parses an HTTPS 3xx `Location` redirect from an already TLS-verified
+/// gateway response. Only accepts explicit `https://` targets on the same port
+/// as `current` (preserving the armed pre-login firewall port) and rejects
+/// self-redirects, downgrade schemes, and userinfo.
+fn parse_https_redirect(response: &[u8], current: &Gateway) -> Option<Gateway> {
+    let head = &response[..response.len().min(8192)];
+    let text = std::str::from_utf8(head).ok()?;
+    let header_block = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .map_or(text, |(headers, _)| headers);
+    let mut lines = header_block.lines();
+    let status_line = lines.next()?.trim_end_matches('\r');
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    let code: u16 = parts.next()?.parse().ok()?;
+    if !matches!(code, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = lines.find_map(|raw| {
+        let line = raw.trim_end_matches('\r');
+        let (name, value) = line.split_once(':')?;
+        name.trim().eq_ignore_ascii_case("location").then(|| value.trim())
+    })?;
+    let rest = if location.len() >= 8 && location[..8].eq_ignore_ascii_case("https://") {
+        &location[8..]
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (addr, tail) = after_open.split_once(']')?;
+        let port = if tail.is_empty() {
+            443
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (format!("[{addr}]"), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return None;
+        }
+        (h.to_string(), p.parse::<u16>().ok()?)
+    } else {
+        (authority.to_string(), 443)
+    };
+    let next = Gateway::new(&host, port)?;
+    (next.port == current.port && next != *current).then_some(next)
 }
 
 fn parse_address(text: &str) -> Option<IpAddr> {
@@ -344,9 +413,10 @@ enum PreparationState {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PreparedGateway {
     Address(IpAddr),
+    Redirect { ip: IpAddr, landing: Gateway },
     CertificateRejected,
     TimedOut,
     DnsFailed,
@@ -383,7 +453,7 @@ impl Preparation {
                 gateway: active,
                 expires,
                 verified_at,
-                result: Some(PreparedGateway::Address(_)),
+                result: Some(PreparedGateway::Address(_) | PreparedGateway::Redirect { .. }),
             } if *active == gateway && preparation_fresh(now, *expires, *verified_at) => {
                 return None
             }
@@ -435,7 +505,9 @@ impl Preparation {
                 verified_at,
             } if gateway == target && preparation_fresh(now, *expires, *verified_at) => {
                 match result {
-                    Some(PreparedGateway::Address(_)) => PreparationStatus::Ready,
+                    Some(PreparedGateway::Address(_) | PreparedGateway::Redirect { .. }) => {
+                        PreparationStatus::Ready
+                    }
                     Some(PreparedGateway::TimedOut) => PreparationStatus::TimedOut,
                     Some(PreparedGateway::DnsFailed) => PreparationStatus::DnsFailed,
                     Some(PreparedGateway::CertificateRejected) => {

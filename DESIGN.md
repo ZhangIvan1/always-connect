@@ -6968,3 +6968,31 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
 - 界面：只经编译，拖动手感需实测（L93）。
 - 常驻开销：本次不新增进程、线程、计时器或后台轮询；只在建立单条新连接做一次代理表匹配时构造短 `Vec<usize>` 候选链（元素数不超过已配置代理数）并在健康快照里多输出一个布尔字段 `skipped`。未在真机后台服务上复测 `footprint` / CPU / 每秒唤醒，随真机实测项 L93 一并复核。
 - 需实测（L93）：挡 UDP 的网络上，Hysteria2 在前、规则相同的 Trojan 在后，不设备用时网站自动改经 Trojan 打开；拖动排序；以及改后真机常驻开销复核。
+
+## 一百二十三、Cisco 登录横幅防误判、登录前不刷空 DNS 缓存与 302 跳转型集群网关支持（2026-12-20）
+
+### 123.1 起因与排查（外部贡献）
+
+在采用负载均衡 302 跳转网关、多登录组并在登录前打印含 `"Username:"` 字样 `Connection Banner` 的企业 VPN 环境下，经 Cisco 与自建连接均无法完成登录：
+
+1. **Cisco CLI 横幅中的 `"Username:"` 触发提前提交凭据**：`core/src/cisco.rs` 的 `Group:` 分支检查了 `is_prompt`，但 `Username:` 分支仅判断 `line.contains("Username:")`。网关在 `Group:` 提示之前打印 `>> Connection Banner` 及 `>> Username:…` 说明行时，引擎误判为用户名提示，立即写入 `<username>\n<password>\n` 并置位 `pushed`，导致后续真正的 `Group:` 提示被跳过、用户名被当成组名提交、网关返回 `Login failed.`。
+2. **Cisco 登录封网后立即刷空系统 DNS 缓存**：首次启动经 Cisco 连接时，App 在 `finishProtectedLogin` 安装登录前 `pf`（封禁 53 端口）后紧接着调用 `updateAllowNetworks`。后台服务 `HelperDaemon.updateAllowNetworks` 虽然在 `loginPort != nil` 时既不调 `KillSwitch.updateAllowNetworks`、`NetworkGuard.updateHeldAllowNetworks` 也会直接返回，但仍因首次初始化 `self.allowNetworks` 从空数组变更而触发 `ac_reroute_drop_protection_changed()`，向 `mDNSResponder` 发 `SIGHUP` 清空系统 DNS 缓存；紧接着 Cisco `vpnagentd` 解析网关域名时 53 端口已被封死，卡死直至 DNS 超时失败。
+3. **302 跳转型负载均衡集群网关在登录前 `pf` 下无法跟随跳转**：入口网关完成 TLS 后返回 `HTTP 302 Location: https://node-X.example.test/` 指向不同 IP 的后端节点。登录前准备阶段（`LoginGatewayPreparation`）原先只完成入口 TLS 握手并只放行入口单 IP，导致后续无论经 Cisco 还是自建连接（`--resolve` 仅绑定入口域名），在跟随 302 跳转时均因 53 端口被封且落地节点 IP 不在登录白名单而失败。
+
+### 123.2 做法
+
+- **仅在真实交互提示符上提交组名与凭据**（`core/src/cisco.rs`）：新增 `is_cli_prompt(line, is_prompt, label)`，要求 `is_prompt == true` 且行首非 `>>`（排除 Banner / notice 行）才响应 `Group:` 与 `Username:`。
+- **登录前 `pf` 持锁期间不再因未生效的 `updateAllowNetworks` 刷空 DNS 缓存**（`Sources/Helper/HelperDaemon.swift`）：当 `NetworkGuard.shared.held?.inputs.loginPort != nil` 时（`KillSwitch` 与 `NetworkGuard` 均跳过应用），不再触发无意义的 `ac_reroute_drop_protection_changed()`，保留直连准备阶段刚预热好的系统 DNS 缓存；连接建立或释放后修改放行网段仍照旧立即生效。
+- **登录前准备阶段按故障关闭原则跟随 HTTPS 3xx 跳转**（`core/src/login_cache.rs`、`core/src/login_cache/bridge.rs`、`Sources/App/LoginGatewayPreparation.swift`、`Sources/App/HelperClient.swift`、`Sources/App/HelperClient+Connection.swift`、`Sources/Helper/LoginGatewayCache.swift`、`Sources/Helper/HelperDaemon.swift`）：
+  - Rust 侧新增 `parse_https_redirect`：仅在已通过严格系统证书校验的 TLS 连接上解析 `HTTP/1.x 301/302/303/307/308` 的 `Location`，仅允许显式 `https://`、同端口、无 userinfo、非自跳转的目标（不放宽 `pf` 端口，拒绝降级 `http://`）。
+  - `LoginGatewayPreparation` 在入口 TLS 握手成功后于同一条已验签连接上发送轻探（至多 2 跳、单次窥探 400 ms 上限，不响应或非 3xx 立即回落原入口）；若命中合法 HTTPS 跳转，则对落地节点执行同样严格的 `SecTrust` 证书校验（证书不通过按故障关闭报 `certificateRejected`），校验通过后返回落地节点 IP 与落地主机名。
+  - App 与后台服务将本次连接的登录白名单、自建连接 `--server`/`--resolve`、Cisco 本次登录目标（`ciscoLoginEntryOverride`，钥匙串仍按用户配置的服务器名读取）以及连接成功后的网关缓存均绑定到已验签的落地节点，避免用动态落地 IP 污染负载均衡入口的缓存。
+
+### 123.3 验证级别与开销
+
+- Rust 单测：`cd core && cargo test`（新增 `cisco::tests::banner_lines_with_username_never_trigger_prompt_submission`、`login_cache::tests::parse_https_redirect_accepts_same_port_https_and_rejects_unsafe_locations`、`login_cache::tests::preparation_preserves_verified_redirect_landing_until_consumed`）。
+- 整环模拟（`OWN-09`）：
+  - `scripts/cisco-engine-test.sh` 新增 `banner-username` 场景：在 `Group:` 前输出含 `>> Username:` 的 `Connection Banner`，断言选中 `Normal`、不误提交凭据、成功连接且无 `terminal=2` / `awaitingApproval`。
+  - `scripts/login-gateway-test.sh` 新增真实回环 TLS 302 跳转服务器（`RedirectTLS` 与 `BadCertRedirectTLS`）与 `LoginGatewayCache.parsePreparedCandidate` 用例：验证合法 HTTPS 302 跳转返回经证书校验的落地主机与 IP，且跳转目标证书不可信时故障关闭报 `certificateRejected`，端口不一致的候选被拒绝。
+- 常驻开销：不新增常驻进程、线程或计时器；`LoginGatewayPreparation` 仅在一次直连准备的短暂 TLS 连接内复用现有串行队列做至多 2 跳 HTTPS 跳转探测，连接完成后立即释放。
+- 需实测（I49）：在采用 302 负载均衡跳转、多登录组且登录横幅含 `Username:` 的真实企业 VPN 上，分别验证经 Cisco 与自建连接首次连接及断线重连均能正常通过且登录前不泄露 DNS。
