@@ -121,3 +121,14 @@ fn run_streams_lines_and_prompts() {
     let r = run("/bin/sleep", &["10"], None, Duration::from_millis(300), &mut |_| {}, &mut |_| {});
     assert!(t.elapsed() < Duration::from_secs(3) && r.status != 0, "timed out and ended");
 }
+
+#[test]
+fn banner_lines_with_username_never_trigger_prompt_submission() {
+    assert!(!is_cli_prompt("  >> Username:Enter your account", false, "Username:"));
+    assert!(!is_cli_prompt("  >> Username: ", true, "Username:"));
+    assert!(!is_cli_prompt("Username:Enter your account", false, "Username:"));
+    assert!(!is_cli_prompt("  >> Group: [Staff] ", true, "Group:"));
+    assert!(is_cli_prompt("Group: [Staff] ", true, "Group:"));
+    assert!(is_cli_prompt("Username: [default] ", true, "Username:"));
+    assert!(is_cli_prompt("\rUsername: ", true, "Username:"));
+}

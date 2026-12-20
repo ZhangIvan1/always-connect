@@ -189,6 +189,16 @@ struct Harness {
             setMode("")
             group = ""
             engine.disconnect {}; wait(1)
+            log("STEP banner-username")
+            setMode("banner-username")
+            group = "Normal"
+            password = "fast"
+            engine.connect(); wait(2)
+            let bannerGroup = (try? String(contentsOfFile: dir + "/group", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            log("banner-group-selected=\(bannerGroup)")
+            setMode("")
+            group = ""
+            engine.disconnect {}; wait(1)
             log("STEP approval-expired")
             password = "noapprove"
             engine.connect(); wait(3)

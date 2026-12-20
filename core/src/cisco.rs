@@ -73,6 +73,12 @@ pub(crate) fn diagnostic_timeline(text: &str) -> String {
     timeline::sanitize_export(text)
 }
 
+/// Only real interactive prompts (no trailing newline, not a `>> ` banner/notice
+/// line) may trigger credential or group input.
+fn is_cli_prompt(line: &str, is_prompt: bool, label: &str) -> bool {
+    is_prompt && !line.trim_start().starts_with(">>") && line.contains(label)
+}
+
 /// Missing timing stays a rejection rather than scheduling another phone push.
 fn approval_expired_at_response(
     output: &str,
@@ -1029,11 +1035,11 @@ impl Shared {
                 if line.contains(">> ") && !line.contains("Username") {
                     (self.hooks.log)(&format!("cisco: {}", line.trim()));
                 }
-                if is_prompt && pushed.is_none() && !group_answered && line.contains("Group:") {
+                if pushed.is_none() && !group_answered && is_cli_prompt(line, is_prompt, "Group:") {
                     group_answered = true;
                     return StdinAction::Write(format!("{}\n", group_value.trim()));
                 }
-                if line.contains("Username:") {
+                if is_cli_prompt(line, is_prompt, "Username:") {
                     if pushed.is_some() {
                         // A second Username prompt after submitting credentials:
                         // close stdin so we never loop or lock the account.
