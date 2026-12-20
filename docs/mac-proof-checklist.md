@@ -626,6 +626,7 @@ K 项模拟补测：通知中心替身验证通知类别、阻断与恢复文案
 - [ ] L90（DESIGN §一百一十七）在一个挡 UDP 的网络（或在网关上只放行 TCP 的手机热点）上，给 Hysteria2 代理设一个 Trojan 备用：命中规则的网站自动改经 Trojan 打开，面板该行写「改用「备用名」」，网络恢复约一分钟后切回 Hysteria2。另测 Trojan 打开「直连不通时经 Cisco 连接」、自建连接连着且本地网络连不上服务器时：网站照常打开，面板写正经 Cisco 连接；关掉开关后同样情况打不开、不改走别的路。记录 Trojan、Hysteria2、SOCKS5 经同一服务器打开同一网站的检测延迟和常驻开销（`footprint`、CPU、每秒唤醒）。
 - [ ] L91（DESIGN §一百一十八）在 macOS 13 / 14（如 Sonoma 14.2）真机上核对界面：选用 22 字符以上的域名作为服务器名时打开菜单栏面板，服务器名截断且保留下拉箭头，总控卡两行图标与开关左右对齐，下方拦截提示、红按钮、选项卡与底部工具栏无左缘裁切和右侧留白；依次打开设置 7 页与分享/规则弹窗，单行分组表单脚注均左对齐，切换标签页不改变窗口尺寸。
 - [ ] L92（DESIGN §一百二十一、§121.6）在真实 Mac 上（含从旧版升级与全新安装，以及可选 Intel Mac）对接真实多协议服务端，逐一实测 Trojan、Hysteria2、VLESS-Reality（含非空 `sid`）、AnyTLS、SS2022、TUIC、VMess-WS/WSS（含带查询参数路径）七种托管协议的连通与出口 IP（跨语言 9 入口回环、凭据故障隔离、主备切换、安装回滚与测试服务端暂存已由 `SGP-02`–`SGP-05` 与 `TRJ-02` 覆盖）；确认多节点共享 1 个以 `nobody` 且无附属组运行的 `alwaysconnect-proxy` 进程、升级后旧 `/Library/Application Support/AlwaysConnect-hysteria-client` / `/Library/PrivilegedHelperTools/AlwaysConnect-hysteria` / `/Library/Application Support/AlwaysConnect-hysteria` 已清除，并记录未启用、仅原生 SOCKS5、单托管节点、多托管节点共享及关闭后的 `footprint`、CPU、每秒唤醒。
+- [ ] L93（DESIGN §一百二十二）分流代理里 Hysteria2 排第一、规则相同的 Trojan 排第二，都不设「连不上时改用」；到一个挡 UDP 的网络（或只放行 TCP 的手机热点）：命中规则的网站自动改经 Trojan 打开，面板 Hysteria2 那一行写「改用「后面的代理」」，网络恢复约一分钟后切回 Hysteria2。只被 Hysteria2 命中的网站照常打不开、不改走别的路。另在设置里拖动代理行调整顺序：落点有细线，放下后顺序立即保存、面板与 `alwaysconnect split status` 随之变化，`⋯` 菜单的排到前面 / 后面照常可用；并复核常驻开销（`footprint`、CPU、每秒唤醒）无回退。
 
 ## N. Intel Mac（DESIGN §七十九，全部需 Intel 真机实测）
 

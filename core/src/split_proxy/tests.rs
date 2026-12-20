@@ -1,4 +1,5 @@
 use super::*;
+use crate::dns_forwarder::SplitRules;
 
 #[test]
 fn static_proxy_networks_exclude_addresses_for_each_proxy_in_order() {
@@ -1935,3 +1936,6 @@ fn health_follows_the_saved_configuration_and_first_reply() {
     routing.record_for(0, Some((2, 1)), None);
     assert!(routing.health_json()[0]["okAt"].is_number());
 }
+
+/// Falling to the next matching proxy in the App's order (§一百二十二).
+mod order_tests;
