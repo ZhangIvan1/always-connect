@@ -745,6 +745,17 @@ extension ProxyRoute {
     }
 }
 
+extension Array where Element == ProxyRoute {
+    /// The list with the proxy at `from` placed at `to`; the ones in
+    /// between shift by one (drag to reorder, DESIGN §一百二十二).
+    func movingProxy(from: Int, to: Int) -> [ProxyRoute] {
+        guard indices.contains(from), indices.contains(to), from != to else { return self }
+        var routes = self
+        routes.insert(routes.remove(at: from), at: to)
+        return routes
+    }
+}
+
 extension AppSettings {
     var proxiesOn: Bool { proxiesPaused != true }
 

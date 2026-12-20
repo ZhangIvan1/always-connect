@@ -22,6 +22,9 @@ struct ProxySections: View {
     @State private var paused: Bool
     @State private var editing: ProxyRoute?
     @State private var note: String?
+    /// The row a dragged proxy would land on (DESIGN §一百二十二).
+    @State private var dropTarget: UUID?
+    private static let dragPrefix = "alwaysconnect-proxy:"
     private let preview: Bool
     private let visible: Bool
     private let splitOn: Bool
@@ -86,8 +89,9 @@ struct ProxySections: View {
                         .buttonStyle(.borderless)
                 }
             } footer: {
-                Footnote("命中规则的网站经你配置的代理（SOCKS5 / HTTP / Trojan / Hysteria2 / VLESS-Reality / AnyTLS / SS2022 / TUIC / VMess-WS）访问；代理不通时改经它的备用代理，没设备用就打不开，不会改走直连或 Cisco。"
-                         + (routes.count > 1 ? "几个代理都命中同一个网站时，用排在前面的。" : ""))
+                Footnote("命中规则的网站经你配置的代理（SOCKS5 / HTTP / Trojan / Hysteria2 / VLESS-Reality / AnyTLS / SS2022 / TUIC / VMess-WS）访问；代理不通时改经它的备用代理"
+                         + (routes.count > 1 ? "，再依次改走排在后面、规则也命中这个网站的代理。几个代理都命中同一个网站时先用排在前面的，拖动左边的把手调整顺序" : "")
+                         + "；都不通就打不开，不会改走直连或 Cisco。")
             }
         }
         .onReceive(ActionDispatcher.preferencesChanged) { _ in
@@ -135,9 +139,10 @@ struct ProxySections: View {
                 "geoip、网段规则：按 DNS 答复的地址判断（连着 Cisco 时问 Cisco 的 DNS，否则问本地网络的）；直接写的网段，连 IP 也走代理。",
                 "TCP 全部代理都转发；UDP（如 QUIC / HTTP/3）经 SOCKS5 及支持 UDP 的托管协议转发，HTTP 与 VMess-WS 代理的网站浏览器会自动改用 TCP。",
                 "代理服务器本身走本地网络，不经 Cisco（Hysteria2 也只能这样：Cisco 隧道的包太小，QUIC 过不去）。Trojan 可以设成本地网络连不上时经 Cisco 连服务器。",
-                "有的网络会挡 UDP，Hysteria2 就连不上：给它设一个 Trojan（走 TCP）做「连不上时改用」的备用代理，会自动切过去，恢复后切回。",
+                "有的网络会挡 UDP，Hysteria2 就连不上：在它后面放一个规则相同的 Trojan（走 TCP），或把 Trojan 设成它「连不上时改用」的备用代理，会自动切过去，恢复后切回。",
                 "Cisco 没连时代理照样生效（只开代理）：命中规则的网站走代理，其余走本地网络。",
-                "代理连不上、拒绝或密码不对：设了备用代理就改经备用，没设或备用也不通时这些网站打不开，不会改走直连或 Cisco。",
+                "按顺序降级：一个网站先走排在最前、规则命中它的代理；连不上、拒绝或密码不对时，先改经它的备用代理，再依次改走排在后面、规则也命中这个网站的代理（例外规则排除了这个网站的代理不算）。连不上的代理之后一分钟内先被跳过，过后再试。",
+                "所有命中的代理都不通时这些网站打不开，不会改走直连或 Cisco；规则没命中这个网站的代理不会被借用。",
             ], id: \.self) { line in
                 Text("• " + line).fixedSize(horizontal: false, vertical: true)
             }
@@ -163,6 +168,12 @@ struct ProxySections: View {
 
     private func row(_ route: ProxyRoute, index: Int) -> some View {
         HStack(spacing: 12) {
+            if routes.count > 1 {
+                Image(systemName: "line.3.horizontal")
+                    .foregroundStyle(.tertiary)
+                    .help("拖动调整顺序：排在前面的先用，连不上时依次改走后面的")
+                    .accessibilityHidden(true)
+            }
             IconTile(symbol: iconSymbol(for: route.kind),
                      color: route.enabled ? SettingsTone.proxy : SettingsTone.neutral)
             VStack(alignment: .leading, spacing: 2) {
@@ -210,6 +221,33 @@ struct ProxySections: View {
         .padding(.vertical, 4)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { editing = route }
+        .overlay(alignment: .top) {
+            if dropTarget == route.id {
+                Rectangle().fill(Color.accentColor).frame(height: 2).offset(y: -3)
+            }
+        }
+        .draggable(Self.dragPrefix + route.id.uuidString) {
+            Label(route.name.isEmpty ? route.kind.label : route.name, systemImage: iconSymbol(for: route.kind))
+                .padding(6)
+        }
+        .dropDestination(for: String.self) { items, _ in
+            drop(items, onto: route)
+        } isTargeted: { targeted in
+            if targeted && routes.count > 1 { dropTarget = route.id } else if dropTarget == route.id { dropTarget = nil }
+        }
+    }
+
+    /// A proxy dragged onto another row takes that row's place; the rows
+    /// in between move down or up by one (DESIGN §一百二十二).
+    private func drop(_ items: [String], onto target: ProxyRoute) -> Bool {
+        dropTarget = nil
+        guard let item = items.first, item.hasPrefix(Self.dragPrefix),
+              let id = UUID(uuidString: String(item.dropFirst(Self.dragPrefix.count))),
+              let from = routes.firstIndex(where: { $0.id == id }),
+              let to = routes.firstIndex(where: { $0.id == target.id }), from != to else { return false }
+        routes = routes.movingProxy(from: from, to: to)
+        save()
+        return true
     }
 
     private func move(_ route: ProxyRoute, by offset: Int) {

@@ -637,39 +637,50 @@ fn open_managed_or_direct(
     }
 }
 
-/// Opens `resolved` through its proxy's backup after the proxy failed:
-/// exit protection is checked again for the backup's road.
+/// Opens `resolved` through the next proxies in its chain after its proxy
+/// failed (its backup, then the later proxies whose rules match the site,
+/// §一百二十二): exit protection is checked again for each one's road, and
+/// one that is refused there is passed over without marking it down.
 fn fail_over(routing: &Arc<Routing>, resolved: &ResolvedTarget, port: u16)
     -> Option<((TcpStream, Vec<u8>), ResolvedTarget, (usize, Option<(u128, u64)>), Option<ActiveStreamGuard>)>
 {
-    let mut retry = routing.fail_over(resolved)?;
-    if routing.check_egress(&retry).is_err() { return None; }
-    let (index, health_key, managed_spec) = match &retry.via {
-        RouteVia::Proxy { index, health_key, managed_spec, .. }
-        | RouteVia::ManagedStandby { index, health_key, managed_spec } => (*index, *health_key, managed_spec.clone()),
-        RouteVia::Local => return None,
-    };
-    let (local_server, tunnel_server, guard) = match routing.acquire_stream_endpoint_checked(index, managed_spec.as_deref()) {
-        Ok(acquired) => acquired,
-        Err(reason) => {
-            routing.record_for(index, health_key, Some(&reason));
-            return None;
+    let mut current = resolved.clone();
+    let mut mark_down = true;
+    // Each step moves forward in the chain, so this ends.
+    while let Some(mut retry) = routing.advance_chain(&current, mark_down) {
+        current = retry.clone();
+        if routing.check_egress(&retry).is_err() {
+            mark_down = false;
+            continue;
         }
-    };
-    retry.via = RouteVia::Proxy {
-        server: local_server.clone(),
-        index,
-        health_key,
-        managed_spec,
-    };
-    let target = retry.dial_target();
-    match open_managed_or_direct(index, &local_server, tunnel_server.as_ref(), &target, port) {
-        Ok(opened) => Some((opened, retry, (index, health_key), guard)),
-        Err(reason) => {
-            routing.record_for(index, health_key, Some(&reason));
-            None
+        mark_down = true;
+        let (index, health_key, managed_spec) = match &retry.via {
+            RouteVia::Proxy { index, health_key, managed_spec, .. }
+            | RouteVia::ManagedStandby { index, health_key, managed_spec } => (*index, *health_key, managed_spec.clone()),
+            RouteVia::Local => return None,
+        };
+        let (local_server, tunnel_server, guard) = match routing.acquire_stream_endpoint_checked(index, managed_spec.as_deref()) {
+            Ok(acquired) => acquired,
+            Err(reason) => {
+                routing.record_for(index, health_key, Some(&reason));
+                continue;
+            }
+        };
+        retry.via = RouteVia::Proxy {
+            server: local_server.clone(),
+            index,
+            health_key,
+            managed_spec,
+        };
+        let target = retry.dial_target();
+        match open_managed_or_direct(index, &local_server, tunnel_server.as_ref(), &target, port) {
+            Ok(opened) => return Some((opened, retry, (index, health_key), guard)),
+            Err(reason) => {
+                routing.record_for(index, health_key, Some(&reason));
+            }
         }
     }
+    None
 }
 
 fn poll_sockets(fds: &mut [libc::pollfd], deadline: Option<Instant>) -> io::Result<()> {

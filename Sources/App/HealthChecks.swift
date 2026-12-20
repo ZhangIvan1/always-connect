@@ -119,6 +119,9 @@ struct ProxyTraffic: Decodable, Equatable {
     var fallback: Int?
     /// Trojan: the server is reached through the Cisco tunnel now (§4.3).
     var tunnel: Bool?
+    /// Skipped after a failed connection: its sites go to the later
+    /// proxies whose rules also match them (DESIGN §一百二十二).
+    var skipped: Bool?
 
     var latestFailed: Bool {
         guard let failedAt else { return false }
@@ -222,6 +225,10 @@ final class ProxyHealth: ObservableObject {
             if failed, let backup {
                 checks[route.id] = ProxyCheck(level: .warn, text: "连不上，正在改用「\(backup)」：" + (row.reason ?? "原因不明"),
                                               at: at, fromTraffic: true, backup: backup)
+            } else if failed, row.skipped == true {
+                checks[route.id] = ProxyCheck(level: .warn,
+                                              text: "连不上，也命中排在后面代理的网站正改走后面的代理：" + (row.reason ?? "原因不明"),
+                                              at: at, fromTraffic: true, backup: "后面的代理")
             } else if failed {
                 checks[route.id] = ProxyCheck(level: .warn, text: "最近一次经它失败：" + (row.reason ?? "原因不明"),
                                               at: at, fromTraffic: true)

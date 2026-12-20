@@ -351,6 +351,16 @@ struct ListRulesTest {
         check("the backup goes to the service as a fallback line by index",
               backupSettings.proxyLines.contains("fallback:0:1")
               && backupSettings.proxyLines.contains(where: { $0.hasPrefix("proxy:1 trojan proxy.example.net 8443 ") }))
+        let names = { (routes: [ProxyRoute]) in routes.map(\.name) }
+        check("dragging a proxy places it at the row it is dropped on",
+              names(backupSettings.proxyRoutes!.movingProxy(from: 2, to: 0)) == ["备用", "主", "闲置"]
+              && names(backupSettings.proxyRoutes!.movingProxy(from: 0, to: 2)) == ["闲置", "备用", "主"]
+              && names(backupSettings.proxyRoutes!.movingProxy(from: 1, to: 9)) == ["主", "闲置", "备用"])
+        var dragged = backupSettings
+        dragged.proxyRoutes = dragged.proxyRoutes!.movingProxy(from: 2, to: 0)
+        check("after a drag the service gets the new order, the backup still by its id",
+              dragged.proxyLines.contains(where: { $0.hasPrefix("proxy:0 trojan proxy.example.net 8443 ") })
+              && dragged.proxyLines.contains("fallback:1:0"))
         backupSettings.proxyRoutes![2].enabled = false
         check("a disabled backup sends no fallback line",
               !backupSettings.proxyLines.contains(where: { $0.hasPrefix("fallback:") }))
