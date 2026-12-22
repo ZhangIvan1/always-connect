@@ -40,6 +40,11 @@ def _editor(guest, case_id, *, valid_link=None):
     footer = "分流直连和断线保护"
     if not find(footer, contains=True):
         click({"x": x, "y": y})
+    # With a proxy on, the open panel raises the local network prompt.
+    with suppress(RuntimeError):
+        host.await_condition(8, "No local network prompt", guest.approve_local_network_prompt)
+    if not find(footer, contains=True):
+        click({"x": x, "y": y})
     panel_footer = await_row(footer, contains=True)
     # Same footer geometry as the existing Settings and diagnostics suites.
     row_y = panel_footer["y"] + 86 / 1536

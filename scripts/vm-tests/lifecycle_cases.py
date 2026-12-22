@@ -127,7 +127,7 @@ def _app_pid(guest):
 def _open_app(guest):
     guest.login()
     if _app_pid(guest) is None:
-        guest.graphical_call("/usr/bin/open", "-g", APP)
+        guest.open_app()
 
     def app_ready():
         try:
@@ -615,7 +615,8 @@ def _recover_prompt(guest, output, case_id, *, submit):
         _require(not (output / "recover-returned").is_file(),
                  "Recover returned before the required console authorization")
         return guest.approve_password_prompt(
-            lambda text: "alwaysconnect" in text and "恢复到直连" in "".join(text.split()),
+            lambda text: ("alwaysconnect" in text and "恢复到直连" in "".join(text.split())
+                          or _host().admin_access_prompt(text)),
             submit=submit,
         )
 

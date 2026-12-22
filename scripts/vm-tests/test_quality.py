@@ -41,11 +41,15 @@ class QualityObservations(unittest.TestCase):
         for shift in (-0.006, 0.006):
             moved = [row(r["text"], r["x"] + shift, r["y"]) if r["y"] == 0.5349 else r for r in screen]
             self.assertEqual(_speed_regions(moved, frame), regions)
+        # Icons read as characters, and the network card's own 代理 label.
+        icons = [row({"• 代理": "Q 代理", "直连": "入 直连"}.get(r["text"], r["text"]), r["x"], r["y"]) for r in screen]
+        self.assertEqual(_speed_regions([row("代理", 0.803, 0.478), *icons], frame), regions)
         self.assertEqual(_speed_regions(screen, (bytes([155]) * (width * height * 3), width, height)), {})
         self.assertEqual(_parse_rate("2.1 MB/s"), 2_100_000)
         self.assertEqual(_parse_rate("0 B/S"), 0)
         self.assertIsNone(_parse_rate("↑ 6 KB/s"))
         self.assertIsNone(_parse_rate("• O B/s"))
+        self.assertEqual(_parse_rate("O B/s"), 0)
         self.assertEqual(_speed_regions([r for r in screen if r["text"] != "直连"], frame), {})
 
     def test_proxy_health_is_associated_with_the_named_row(self):

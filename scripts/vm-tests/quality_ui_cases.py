@@ -80,6 +80,21 @@ class GuestUI:
                           read=lambda: self.rows(region=region) if contains else self.labels(label, region))
         self.point(row["x"], row["y"])
 
+    def click_steady(self, label, *, region):
+        """Click a panel row once two reads in a row find it in the same place."""
+        last = None
+
+        def settled(rows):
+            nonlocal last
+            row = min((row for row in rows if _normalize(row["text"]) == _normalize(label)),
+                      key=lambda row: row["y"], default=None)
+            steady = row and last and abs(row["y"] - last["y"]) < 0.003
+            last = row
+            return row if steady else None
+
+        row = self.expect(f"The panel row {label} did not settle", settled, read=lambda: self.labels(label, region))
+        self.point(row["x"], row["y"])
+
     def keys(self, macro):
         with self.screen() as screen:
             screen.macro(macro)
@@ -89,7 +104,7 @@ class GuestUI:
             self.panel()
             if via_panel_row:
                 label = via_panel_row if isinstance(via_panel_row, str) else page
-                self.click(label, region=(0.58, 0.06, 0.37, 0.70))
+                self.click_steady(label, region=(0.58, 0.06, 0.37, 0.70))
             else:
                 footer = self.expect("The menu panel toolbar was not visible",
                                      lambda rows: max(rows, key=lambda row: row["y"], default=None),
@@ -99,6 +114,16 @@ class GuestUI:
                 label = self.labels("设置", region) or self.labels("没置", region)
                 self.point(label[0]["x"] if label else x - 0.15, y)
 
+        def panel_row():
+            # The speed card grows once it has measured, which moves the rows
+            # between reading and clicking them. Look again if nothing opened.
+            for _ in range(2):
+                with suppress(RuntimeError):
+                    return _host().await_condition(4, "The panel row did not open Settings", settings_window)
+                with suppress(RuntimeError):
+                    self.click_steady(label, region=(0.58, 0.06, 0.37, 0.70))
+            return settings_window()
+
         def settings_window():
             try:
                 x, y, width, height = self.bounds("settings-window")
@@ -106,7 +131,9 @@ class GuestUI:
             except (ValueError, subprocess.SubprocessError):
                 return None
 
-        self.settings_bounds = _host().await_condition(12, "The App did not show its Settings window", settings_window)
+        opened = panel_row() if reopen and via_panel_row else None
+        self.settings_bounds = opened or _host().await_condition(
+            12, "The App did not show its Settings window", settings_window)
         x, y, width, height = self.settings_bounds
         if not via_panel_row:
             entries = ("通用", "账号", "连接", "分流", "出口保护", "流量", "诊断")
@@ -128,6 +155,16 @@ class GuestUI:
 
     def panel(self):
         return _open_panel(self.guest)
+
+    def answer_network_prompt(self, seconds=8):
+        """Answer the local network prompt before a case clicks anything.
+
+        On macOS 27 the App first asks when the open panel measures the
+        network with a proxy on, so the image cannot be baked past it.
+        """
+        self.panel()
+        with suppress(RuntimeError):
+            _host().await_condition(seconds, "No local network prompt", self.guest.approve_local_network_prompt)
 
     def scroll_to(self, label):
         x, y, width, height = self.settings_bounds
@@ -262,6 +299,7 @@ def case_cli_11(guest, output):
     host.trust_fixture_certificate(guest)
     with host.own_tunnel_fixture(guest, output, "CLI-11"), _observe_ui(guest, output, ui, prepared=True):
         _phase(guest, output, "fixture")
+        ui.answer_network_prompt()
         changes = {}
         ui.settings("分流")
         ui.click("分流代理", region=ui.settings_bounds)
@@ -379,10 +417,13 @@ def case_egr_16(guest, output):
     evidence = {}
     with _observe_ui(guest, output, ui):
         for phase, panel, settings in (
-            ("normal", r"正常·VMSOCKS5", "一切正常"),
+            # Vision reads the 一 after the status dot as a dash.
+            ("normal", r"正常·VMSOCKS5", "切正常"),
             ("blocked", r"已拦下\d+次|地址已拦截", "已拦下"),
         ):
             actual = _phase(guest, output, phase)
+            if phase == "normal":
+                ui.answer_network_prompt()
             read_panel = ui.panel()
             def exit_caption(rows):
                 for title in rows:
@@ -454,7 +495,10 @@ def case_egr_17(guest, output):
         _phase(guest, output, "exception")
         ui.scroll_to("vm-egress-other.example")
         ui.click_scrolled("加入例外…")
-        ui.text("跳过 vm-egress-other.example 的出口检查")
+        # macOS 27 wraps this title, and Vision reads the page behind between
+        # the two lines. The name and the button identify the dialog.
+        ui.text("跳过 vm-egress-other.example")
+        ui.text("继续拦着")
         ui.click("加入例外", bottom=True)
         _ack(output, "exception")
         _phase(guest, output, "persisted")
@@ -471,9 +515,10 @@ def case_egr_17(guest, output):
 
 
 def _parse_rate(text):
-    rate = re.fullmatch(r"\s*([0-9]+(?:[.,][0-9]+)?)\s*(MB|KB|B)\s*/\s*s\s*", text, re.I)
+    # Vision reads a lone zero as the letter O.
+    rate = re.fullmatch(r"\s*([0-9O]+(?:[.,][0-9O]+)?)\s*(MB|KB|B)\s*/\s*s\s*", text, re.I)
     if rate:
-        return float(rate[1].replace(",", ".")) * {"B": 1, "KB": 1_000, "MB": 1_000_000}[rate[2].upper()]
+        return float(re.sub("O", "0", rate[1], flags=re.I).replace(",", ".")) * {"B": 1, "KB": 1_000, "MB": 1_000_000}[rate[2].upper()]
     return None
 
 
@@ -496,9 +541,13 @@ def _download_start(frame, label):
 
 
 def _speed_regions(rows, frame):
-    columns = {_normalize(r["text"]).strip("●•·"): r for r in rows
-               if r["y"] > 0.2 and r["x"] > 0.5 and _normalize(r["text"]).strip("●•·") in ("代理", "直连")}
-    if len(columns) != 2 or abs(columns["代理"]["y"] - columns["直连"]["y"]) >= 0.01:
+    # Vision may read the icon in front of a label as up to two characters.
+    # The network card has its own 代理 label, so take the pair on one line.
+    found = [(match[1], r) for r in rows if r["y"] > 0.2 and r["x"] > 0.5
+             and (match := re.fullmatch(r"(?!分流).{0,2}(代理|直连)", _normalize(r["text"])))]
+    columns = next(({"代理": proxy, "直连": direct} for name, proxy in found if name == "代理"
+                    for other, direct in found if other == "直连" and abs(proxy["y"] - direct["y"]) < 0.01), None)
+    if columns is None:
         return {}
     # The labels anchor the download line. Crop out the arrows and the
     # upload line so Vision cannot read an arrow as a leading digit.
@@ -526,14 +575,22 @@ def case_trf_02(guest, output):
     ui = GuestUI(guest)
     with _observe_ui(guest, output, ui):
         _phase(guest, output, "idle-before")
+        ui.answer_network_prompt()
         ui.panel()
         idle = ui.expect("The panel did not report an idle proxy", lambda rates: (
             rates if rates and rates["代理"] == 0 else None), read=lambda: _read_speed(ui))
         _ack(output, "idle-before")
         samples = []
-        for _ in range(3):
-            sample = ui.expect("The panel did not report a proxied download", lambda rates: (
+
+        def downloading():
+            return ui.expect("The panel did not report a proxied download", lambda rates: (
                 rates if rates and rates["代理"] > 0 else None), seconds=12, read=lambda: _read_speed(ui))
+
+        # The first reading can cover only part of an interval.
+        downloading()
+        time.sleep(3)
+        for _ in range(3):
+            sample = downloading()
             samples.append(sample)
             time.sleep(3)
         actual = _phase(guest, output, "idle-after")

@@ -114,7 +114,8 @@ esac
 case "$mode" in
     network|both|flap) offline ;;
 esac
-as_user /usr/bin/open -g "$app"
+# macOS 27 can refuse to open the App for a moment after it quit (-600).
+wait_for 10 as_user /usr/bin/open -g "$app"
 wait_for 18 connecting
 case "$mode" in
     service|both|flap)

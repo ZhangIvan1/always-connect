@@ -255,7 +255,7 @@ end
 def fixture_stream(scratch, host, address)
   context = OpenSSL::SSL::SSLContext.new
   context.set_params(ca_file: File.join(scratch, 'fixture-cert.pem'))
-  tcp = Socket.tcp(address.to_s, 443, connect_timeout: 5)
+  tcp = guest_tcp(address.to_s, 443, 5)
   tls = OpenSSL::SSL::SSLSocket.new(tcp, context)
   tls.sync_close = true
   tls.hostname = host

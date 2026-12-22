@@ -24,7 +24,8 @@ def _recover_authorization(guest, *, submit, seconds):
     host = _host()
     return host.await_condition(seconds, "The guest Recover authorization dialog was not observed",
                                lambda: guest.approve_password_prompt(
-                                   lambda text: "alwaysconnect" in text and "恢复到直连" in "".join(text.split()),
+                                   lambda text: ("alwaysconnect" in text and "恢复到直连" in "".join(text.split())
+                                                 or host.admin_access_prompt(text)),
                                    submit=submit))
 
 

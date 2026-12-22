@@ -51,7 +51,7 @@ def case_prx_14(scratch)
       check(app.exitstatus == 1 && !File.exist?(File.join(CONTROL_DIR, 'control.sock')),
             'The App reopened before the closed-state checks finished')
     ensure
-      command('/usr/bin/open', '-g', APP)
+      open_app
       wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
     end
 

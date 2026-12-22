@@ -204,7 +204,7 @@ public def case_diag_12(scratch)
     ensure
       # Reopen before the fixture and the enclosing run restore the idle settings.
       if observed[:quit_requested]
-        command('/usr/bin/open', '-g', APP)
+        open_app
         wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
       end
     end

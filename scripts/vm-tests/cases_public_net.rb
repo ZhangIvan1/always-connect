@@ -577,7 +577,7 @@ rescue Timeout::Error, SystemCallError, IOError
 end
 
 def public_net_stream(host, address)
-  socket = Socket.tcp(address.to_s, PUBLIC_NET_STREAM_PORT, connect_timeout: 5)
+  socket = guest_tcp(address.to_s, PUBLIC_NET_STREAM_PORT, 5)
   return socket if public_net_stream_request(socket, host)
 
   socket.close

@@ -9,7 +9,7 @@ def case_trf_01(scratch)
     direct_ip = system_ipv4(PROBE_HOST).reject { |ip| SYNTHETIC.include?(ip) }.first
     check(direct_ip && own_tun_route(direct_ip.to_s).last == 'en0' && vm_proxy_route_tun(address),
           'The two live traffic samples do not have distinct system routes')
-    direct = Socket.tcp(direct_ip.to_s, 443, connect_timeout: 4)
+    direct = guest_tcp(direct_ip.to_s, 443, 4)
     targets = { 'proxy' => address.to_s, 'direct' => direct_ip.to_s }
     observed = wait_until(10, 'The live connections were not classified on their actual paths') do
       rows = cli_json('traffic').dig('result', 'rows')

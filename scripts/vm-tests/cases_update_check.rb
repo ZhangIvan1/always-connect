@@ -23,7 +23,7 @@ end
 def reopen_update_guest(environment)
   quit_app
   arguments = environment.flat_map { |key, value| ['--env', "#{key}=#{value}"] }
-  command('/usr/bin/open', '-g', *arguments, APP)
+  open_app(*arguments)
   wait_until(25, 'The signed App did not reopen') do
     Open3.capture3(CLI, '--json', 'status').last.success?
   end

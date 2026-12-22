@@ -122,7 +122,7 @@ def verify_prepared_guest(host, guest, entry, image_checks=None):
     # Without a match the clone trusts the certificate itself, as before.
     guest.fixture_trusted = expected if expected and host.fixture_trusted(guest) == expected else None
     guest.keep_awake()
-    guest.graphical_call("/usr/bin/open", "-g", APP)
+    guest.open_app()
 
     def ready():
         try:

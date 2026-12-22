@@ -192,7 +192,20 @@ class Console:
                 query.append(label)
             if region is not None:
                 query.extend(("--region", *map(str, region)))
-            return json.loads(subprocess.check_output(query, timeout=12))
+            return json.loads(run_ocr(query))
+
+
+def run_ocr(query):
+    """A query takes about 0.3 s. Vision sometimes never answers one (seen on
+    macOS 27.2: 45 s at 0% CPU), so start it again instead of waiting. The last
+    try allows for a first use that has to compile the model (34 s measured).
+    """
+    for limit in (6, 6):
+        try:
+            return subprocess.check_output(query, timeout=limit)
+        except subprocess.TimeoutExpired:
+            print(f"Restarting a console text query that gave no answer in {limit} s", flush=True)
+    return subprocess.check_output(query, timeout=45)
 
 
 def vnc_response(challenge, key):

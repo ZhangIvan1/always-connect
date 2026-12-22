@@ -221,7 +221,7 @@ def case_egr_11(scratch)
     vm_proxy_on
     target = address_after_rule_change(PROXY_HOST, synthetic: true)
     affected = fixture_stream(scratch, PROXY_HOST, target)
-    unchanged = Socket.tcp('127.0.0.1', fixture.fetch('http'), connect_timeout: 3)
+    unchanged = guest_tcp('127.0.0.1', fixture.fetch('http'), 3)
     vm_proxy_request(affected, PROXY_HOST)
     vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
 
@@ -560,7 +560,7 @@ def case_imm_01(scratch)
     # The direct origin lives on lo0, which DESIGN §93.2 leaves alone, so the
     # reset of an old direct connection is checked against a real server in
     # PUB-07. A separate loopback origin serves the unmatched site's control stream.
-    unchanged = Socket.tcp('127.0.0.1', fixture.fetch('http'), connect_timeout: 3)
+    unchanged = guest_tcp('127.0.0.1', fixture.fetch('http'), 3)
     vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
 
     vm_proxy_on
@@ -608,7 +608,7 @@ def case_imm_03(scratch)
   vm_case_proxy_fixture(scratch, sites: other) do |fixture|
     vm_proxy_on
     direct = vm_proxy_fixture_ip(PROXY_HOST, VM_PROXY_DIRECT_IP)
-    unchanged = Socket.tcp('127.0.0.1', fixture.fetch('http'), connect_timeout: 3)
+    unchanged = guest_tcp('127.0.0.1', fixture.fetch('http'), 3)
     rules = other + [PROXY_RULE]
     proxied, added = vm_reroute_step(scratch, 'proxy.rules', rules, direct, unchanged, synthetic: true)
     direct, removed = vm_reroute_step(scratch, 'proxy.rules', other, proxied, unchanged, synthetic: false)

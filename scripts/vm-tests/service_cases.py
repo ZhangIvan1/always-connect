@@ -133,7 +133,7 @@ def _next_signed_bundle(guest, current):
 
 
 def _open(guest):
-    guest.graphical_call("/usr/bin/open", "-g", APP)
+    guest.open_app()
 
 
 def _app_control_available(guest):

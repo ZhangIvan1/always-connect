@@ -31,7 +31,7 @@ def own_unreachable_gateway
   host = '127.0.0.1'
   port = TCPServer.open(host, 0) { |server| server.addr.fetch(1) }
   refused = begin
-    Socket.tcp(host, port, connect_timeout: 1) { false }
+    guest_tcp(host, port, 1) { false }
   rescue Errno::ECONNREFUSED
     true
   end

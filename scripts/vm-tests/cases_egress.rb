@@ -433,7 +433,7 @@ def vm_egress_wait_for_tcp_close(address)
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   outcome = begin
     Timeout.timeout(4) do
-      Socket.tcp(address, 443, connect_timeout: 4) do |peer|
+      guest_tcp(address, 443, 4) do |peer|
         # The relay starts its egress check as soon as the synthetic TCP connection opens.
         begin
           peer.readpartial(1)

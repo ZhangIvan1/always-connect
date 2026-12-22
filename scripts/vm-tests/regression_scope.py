@@ -34,7 +34,7 @@ GROUPS_BY_PREFIX = (
 FULL_PREFIXES = ("core/src/oc_engine", "Sources/Helper/HelperDaemon", "Sources/Helper/HelperMain",
                  "Sources/App/HelperClient", "Sources/App/HelperInstaller")
 VM_TESTS = "scripts/vm-tests/"
-SHARED_TEST_FILES = {"host.py", "batch.py", "faults.rb", "fixtures.rb", "guest.rb"}
+SHARED_TEST_FILES = {"host.py", "batch.py", "faults.rb", "fixtures.rb", "guest.rb", "tcp.rb"}
 # Some case entries point to a Python coordinator which calls a Ruby case.
 RUBY_CASE_GROUPS = {
     "cases_cli_extra.rb": ("cli-run", "fallback"),

@@ -113,6 +113,17 @@ def await_condition(seconds, message, predicate):
     raise RuntimeError(message)
 
 
+def admin_access_prompt(text):
+    """Recognize the administrator prompt macOS 27 shows for the App.
+
+    macOS 27 asks "Allow administrator access for “AlwaysConnect”?" and no
+    longer shows the reason the App supplies, so the wording cannot tell an
+    install from a recovery. Callers match it only while their own request waits.
+    """
+    return ("allow administrator access for" in text and "enter your password to continue" in text
+            and "alwaysconnect" in text)
+
+
 def password():
     return hashlib.sha256(b"alwaysconnect-guest-account:" + KEY.read_bytes()).hexdigest()[:24]
 
@@ -247,6 +258,19 @@ class Guest:
         return self.root("/bin/launchctl", "asuser", self.graphical_uid(),
                          "/usr/bin/sudo", "-u", "vmtest", "-H", *args, timeout=timeout)
 
+    def open_app(self):
+        """Open the App, waiting out macOS 27's refusal (-600) right after it quit."""
+        def opened():
+            try:
+                self.graphical_call("/usr/bin/open", "-g", "/Applications/AlwaysConnect.app")
+            except subprocess.CalledProcessError as error:
+                if "error -600" not in (error.stderr or ""):
+                    raise
+                return False
+            return True
+
+        await_condition(10, "LaunchServices kept refusing to open the guest App", opened)
+
     def login(self):
         submitted = False
 
@@ -344,10 +368,11 @@ class Guest:
 
     def approve_helper_prompt(self):
         return self.approve_password_prompt(lambda text: "alwaysconnect" in text and (
-            "enter your password to allow this" in text or "后台服务" in text or "恢复到直连" in text))
+            "enter your password to allow this" in text or admin_access_prompt(text)
+            or "后台服务" in text or "恢复到直连" in text))
 
     def approve_password_prompt(self, matches, *, submit=True, input_password=None,
-                                confirm_labels=("ok", "好", "update settings"), require_button=False):
+                                confirm_labels=("ok", "好", "update settings", "allow access"), require_button=False):
         connection, secret = self.console()
         with connection:
             screen = Console(connection, secret)
@@ -452,6 +477,8 @@ def verify_staged_app(app):
         path = app / component
         if not path.is_file() or not os.access(path, os.X_OK):
             raise RuntimeError(f"The candidate is missing {component}")
+        if any(item.stat().st_mode & 0o055 != 0o055 for item in (path, path.parent)):
+            raise RuntimeError(f"The signed-in guest user could not read {component}")
     for forbidden in (
         "Contents/Resources/hysteria",
         "Contents/Resources/proxy-engine/bin/sing-box-test-server",
@@ -556,7 +583,9 @@ def stage_inputs(reuse_app=False, *, output=None):
     command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/console-ocr.swift", "-o", OCR)
     cached = reusable_app_archive(sha) if reuse_app else None
     if cached is None:
-        command(REPO / "scripts/build-local.sh", cwd=REPO, stdout=output)
+        # The installer keeps the App's file modes. Build with the modes a
+        # release has, not this process's private umask.
+        command(REPO / "scripts/build-local.sh", cwd=REPO, stdout=output, umask=0o022)
     if source_sha() != sha:
         raise RuntimeError("HEAD changed while building the candidate")
     candidate = f"{sha}-{uuid.uuid4().hex[:10]}"
@@ -1360,7 +1389,7 @@ def wait_for_guest_case(guest, case_id, done, *, ready=None, timeout=None):
     next_approval = 0.0
     cstp = case_id in CSTP_KEY_CASES or case_id in ("ROUTE-01", "CLI-11")
     needs_vault = (case_id in HYSTERIA_VAULT_CASES or case_id in protection_cases.OWN_VAULT_CASES
-                   or cstp or case_id in ("PRX-07", "OBS-06", "OD-02", "DIAG-08"))
+                   or cstp or case_id in ("PRX-07", "OBS-06", "OBS-07", "OD-02", "DIAG-08"))
 
     def completed():
         nonlocal approved, next_approval
@@ -1939,7 +1968,8 @@ def ui_test(guest, output, *, diagnostics_only=False):
         rows = screen_text(screen)
         text = " ".join(row["text"] for row in rows).casefold()
         if not all(term in text for term in ("alwaysconnect", "devices on local networks")):
-            return "后台服务版本" in text
+            # The summary line stays in view however many rows the page has.
+            return re.search(r"\d+\s*项通过", text) is not None
         deny = next((row for row in rows if row["text"].strip().replace("’", "'") == "Don't Allow"), None)
         if deny is None:
             raise RuntimeError("The guest's local network permission dialog could not be dismissed")
@@ -2141,6 +2171,7 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
     kept = False
     process = None
     network = None
+    guest = None
     phase = "clone the source image"
     # Seconds per lifecycle phase, so batches can show where clone time goes.
     timings = {}
@@ -2245,6 +2276,9 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         error.add_note(f"{phase}: {detail} (runs/{name}/environment.json)")
         raise
     finally:
+        if guest is not None and guest.address and process is not None and process.poll() is None:
+            with suppress(OSError, RuntimeError, subprocess.SubprocessError):
+                info["crash_reports"] = collect_crash_reports(guest, output)
         step("stop and delete the clone")
         try:
             if process is not None and process.poll() is None:
@@ -2386,6 +2420,31 @@ def prepare_idle_checkup(guest):
     return approved
 
 
+CRASH_REPORT = re.compile(r"/[A-Za-z0-9/ ]+/DiagnosticReports/(?:AlwaysConnect|alwaysconnect|com\.alwaysconnect|JetsamEvent)"
+                          r"[A-Za-z0-9 ._-]*\.ips")
+
+
+def collect_crash_reports(guest, output):
+    """Copy the product's crash and low-memory reports out before the clone is deleted.
+
+    An App that dies in the middle of a case otherwise only shows up as a
+    closed control channel. The reports stay in the local run directory.
+    """
+    # Only reports newer than this boot: the base image can hold older ones.
+    found = guest.root("/bin/sh", "-c", "/usr/bin/find /Users/vmtest/Library/Logs/DiagnosticReports "
+                       "/Library/Logs/DiagnosticReports -name '*.ips' -mmin -$(( ($(/bin/date +%s) - "
+                       "$(/usr/sbin/sysctl -n kern.boottime | /usr/bin/sed 's/^{ sec = \\([0-9]*\\).*/\\1/')) / 60 + 1 )) "
+                       "2>/dev/null || true", timeout=10).stdout.splitlines()
+    names = []
+    for path in filter(CRASH_REPORT.fullmatch, found):
+        name = path.rsplit("/", 1)[1]
+        (output / name).write_text(guest.root("/bin/cat", path, timeout=15).stdout)
+        names.append(name)
+    if names:
+        print(f"Collected {len(names)} crash report(s) from {guest.name}: {', '.join(names)}", flush=True)
+    return names
+
+
 def provision_fault_worker(guest):
     """Install the reviewed worker only in this disposable guest."""
     if guest.prepared_candidate:
@@ -2505,10 +2564,10 @@ def run_case(guest, output, case_id, dns_control=None):
     network_permission = (prepare_idle_checkup(guest)
                           if case_id in ("DIAG-01", "DIAG-05", "DIAG-12", "OBS-01") or case_id in OWN_TUN_CASES
                           else None)
-    if case_id in ("OBS-02", "OBS-06"):
+    if case_id in ("OBS-02", "OBS-06", "OBS-07"):
         try:
             lifecycle_cases._seed_hold_account(guest)
-            if case_id == "OBS-06":
+            if case_id in ("OBS-06", "OBS-07"):
                 guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
                                      "-a", "vault", "-w", json.dumps({"vm-fixture@account": "synthetic-vm-password"}),
                                      "-T", batch.APP_EXECUTABLE)
@@ -2644,6 +2703,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
         if row["isolation"] == "fresh-base" and group != "smoke"
         or group in ("utun", "diagnostics", "fallback", "network-faults", "protection", "startup")
         and row["isolation"] == "fresh-clone"
+        # The gateway fixture brings its own DNS peer and refuses a shared one.
+        or "own_cstp" in row["requires"]
     }
     by_id = {row["id"]: row for row in rows}
     deferred = []

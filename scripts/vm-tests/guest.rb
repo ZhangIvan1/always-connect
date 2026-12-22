@@ -8,6 +8,7 @@ require 'open3'
 require 'tmpdir'
 require 'timeout'
 require_relative 'guard'
+require_relative 'tcp'
 
 require_guest
 require_relative 'proxy_checks'
@@ -118,7 +119,7 @@ def install_candidate(input)
       raise
     end
   end
-  command('/usr/bin/open', '-g', APP)
+  open_app
   wait_until(25, 'The guest App did not start') { Open3.capture3(CLI, 'version').last.success? }
 end
 
@@ -218,8 +219,23 @@ def unavailable_app_test(scratch)
   check(reply.dig('error', 'code') == 'unavailable' && !File.exist?(marker),
         'A guarded command ran with the App closed')
 ensure
-  command('/usr/bin/open', '-g', APP)
+  open_app
   wait_until(25, 'The App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
+end
+
+# macOS 27 can refuse to open an App that quit a moment ago (-600,
+# procNotFound), although its process and control socket are already gone.
+def open_app(*arguments)
+  refused = 0
+  wait_until(10, 'LaunchServices kept refusing to open the guest App') do
+    _, error, status = Open3.capture3('/usr/bin/open', '-g', *arguments, APP)
+    next true if status.success?
+    raise "open: exit #{status.exitstatus}. #{safe_error(error)}" unless error.include?('error -600')
+
+    refused += 1
+    false
+  end
+  warn "LaunchServices refused to open the App #{refused} times before it started" if refused.positive?
 end
 
 def quit_app
@@ -238,7 +254,7 @@ end
 def reopen_app
   quit_app
   yield if block_given?
-  command('/usr/bin/open', '-g', APP)
+  open_app
   wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
 end
 
@@ -599,6 +615,8 @@ when 'reopen-ui'
   reopen_app do
     command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-ui')
     command('/usr/bin/defaults', 'write', '-g', 'AppleShowScrollBars', '-string', 'Always')
+    # Two typed spaces must stay two spaces (PRX-10).
+    command('/usr/bin/defaults', 'write', '-g', 'NSAutomaticPeriodSubstitutionEnabled', '-bool', 'false')
   end
 when 'smoke'
   run_suite(ARGV.fetch(0))
