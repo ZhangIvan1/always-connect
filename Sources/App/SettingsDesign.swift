@@ -382,6 +382,10 @@ struct AlwaysTextField: View {
             .font(monospaced ? .system(.body, design: .monospaced) : .body)
             .focused($focused)
             .modifier(AlwaysInputChrome(focused: focused))
+            // In a grouped Form the field itself is only as wide as its text
+            // and stands on the right: the rest of the box took no clicks.
+            .contentShape(Rectangle())
+            .onTapGesture { focused = true }
             .onChange(of: text) { _, updated in
                 let cleaned = TextTrim.liveSingleLine(old: lastValue, new: updated)
                 if cleaned != updated {
