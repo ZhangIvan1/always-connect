@@ -164,6 +164,7 @@ struct ConnectionsUITest {
         checkEgressDomainException()
         checkTextTrim()
         checkActionDispatch()
+        checkPanelWords(HelperClient.shared)
         checkPanelLayout()
         checkWizard()
         if let output = ProcessInfo.processInfo.environment["AC_EGRESS_RENDER_DIR"] { renderEgress(to: output) }
@@ -488,6 +489,30 @@ struct ConnectionsUITest {
         check(TextTrim.liveRuleLines(old: "", new: "  example.com \n  example.org  \n") == "example.com\nexample.org",
               "liveRuleLines cleans pasted multi-line rules immediately")
         print("PASS input auto-trim cleans paste and blur without fighting normal typing")
+    }
+
+    /// One source for the panel and Settings (§94.4).
+    @MainActor private static func checkPanelWords(_ client: HelperClient) {
+        let original = ProfileStore.loadAppSettings()
+        defer {
+            ProfileStore.saveAppSettings(original, updatingEgress: true)
+            client.applyRemoteSnapshot(#"{"state":0}"#)
+        }
+        var settings = original
+        settings.dropProtection = true
+        settings.egressProtection = EgressProtection(enabled: true, groups: [
+            EgressProtection.Group(id: 1, name: "example.com", enabled: true, sites: ["example.com"], expect: ["US"])])
+        ProfileStore.saveAppSettings(settings, updatingEgress: true)
+        client.applyRemoteSnapshot(#"{"state":0,"proxyOnlyRunning":true}"#)
+        check(client.egressInactive == nil, "running exit protection has nothing to explain")
+        client.applyRemoteSnapshot(#"{"state":0,"proxyOnlyError":"示例原因"}"#)
+        check(client.egressInactive?.text == "未生效：示例原因" && client.egressInactive?.warning == true,
+              "Settings gives the panel's own reason")
+        client.applyRemoteSnapshot(#"{"state":0}"#)
+        check(client.egressInactive?.text == "未生效：后台服务没有在执行", "a stopped service is not called protection")
+        client.applyRemoteSnapshot(#"{"state":5,"networkHeld":true}"#)
+        check(client.egressInactive?.text == "掉线中，断线保护在拦截" && client.egressInactive?.warning == false, "a drop is held by drop protection")
+        print("PASS the panel and Settings say when exit protection enforces nothing")
     }
 
     /// Regression for window & panel layout (DESIGN §一百一十八):

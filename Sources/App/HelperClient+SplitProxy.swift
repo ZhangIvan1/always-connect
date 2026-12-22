@@ -408,6 +408,15 @@ extension HelperClient {
 
     // MARK: - Exit protection
 
+    /// Why exit protection that is switched on enforces nothing right now, for
+    /// the panel and Settings alike (§94.4); nil while it does. `warning`: it
+    /// should be running, unlike during a drop, when everything is held.
+    var egressInactive: (text: String, warning: Bool)? {
+        if egressActiveNow { return nil }
+        if state != .disconnected { return ("掉线中，断线保护在拦截", false) }
+        return ("未生效：" + (proxyOnlyStartupWarning ?? "后台服务没有在执行"), true)
+    }
+
     func sendEgress(_ config: EgressProtection, completion: @escaping (Bool) -> Void) {
         guard let json = config.backgroundServiceJSON, json.utf8.count <= 524_288 else {
             completion(false)

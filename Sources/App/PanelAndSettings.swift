@@ -592,12 +592,7 @@ struct PanelView: View {
             guard config.isActive else { return (config.enabled ? "关" : "已暂停", .secondary) }
             // Say 保护中 only while the service is enforcing it (§94.4): a
             // switch that is on is not proof.
-            if !manager.egressActiveNow {
-                if manager.state != .disconnected {
-                    return ("掉线中，断线保护在拦截", .secondary)
-                }
-                return ("未生效：" + (manager.proxyOnlyStartupWarning ?? "后台服务没有在执行"), .orange)
-            }
+            if let inactive = manager.egressInactive { return (inactive.text, inactive.warning ? .orange : .secondary) }
             guard let line = manager.egressLine, !manager.gatewayTrustFailed else {
                 return (activeCount > 0 ? "\(activeCount) 组保护中" : "开", .secondary)
             }
