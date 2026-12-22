@@ -441,7 +441,7 @@ struct PanelView: View {
             if manager.state == .disconnected && !red && manager.panelConnectionState == .disconnected && manager.loginProtectionNotice == nil {
                 return (manager.hasCredentials ? "Cisco 未连接" : header.subtitle, tint)
             }
-            return (header.look.headline + (header.subtitle.isEmpty ? "" : " · " + header.subtitle), tint)
+            return (StatusLook.line(header.look.headline, header.subtitle), tint)
         }()
         let serverName = servers.first { $0.target == selectedServer }?.name ?? (selectedServer.isEmpty ? "服务器" : selectedServer)
         let since = manager.connectedSince.map { "已连接 " + Self.duration(Date().timeIntervalSince($0)) }

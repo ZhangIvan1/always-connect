@@ -39,6 +39,14 @@ struct StatusLook {
         }
     }
 
+    /// The Cisco row's one line: the headline, then only what the details add.
+    /// With the network held after a crash both said the same sentence.
+    static func line(_ headline: String, _ details: String) -> String {
+        if details.hasPrefix(headline) { return details }
+        let added = details.components(separatedBy: " · ").filter { !$0.isEmpty && !headline.contains($0) }
+        return ([headline] + added).joined(separator: " · ")
+    }
+
     static func updateMenuButton(_ button: NSButton, client: HelperClient) {
         var badge = GlobeIcon.badge(for: client.panelConnectionState, held: client.networkHeld, certificateRejected: client.gatewayTrustFailed)
         if badge == .none, client.proxyOnlyRunning { badge = .proxy }

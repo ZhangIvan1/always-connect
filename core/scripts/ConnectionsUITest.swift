@@ -491,8 +491,15 @@ struct ConnectionsUITest {
         print("PASS input auto-trim cleans paste and blur without fighting normal typing")
     }
 
-    /// One source for the panel and Settings (§94.4).
+    /// One source for the panel and Settings, and no sentence twice (§94.4).
     @MainActor private static func checkPanelWords(_ client: HelperClient) {
+        check(StatusLook.line("未连接，网络仍处暂停", "未连接，网络仍处暂停（断开即恢复直连）") == "未连接，网络仍处暂停（断开即恢复直连）",
+              "a held panel after a crash says its sentence once")
+        check(StatusLook.line("Cisco 断了，正在重连", "网络已拦截 · 正在重连") == "Cisco 断了，正在重连 · 网络已拦截",
+              "details repeat nothing of the headline")
+        check(StatusLook.line("正在连接…", "") == "正在连接…" && StatusLook.line("正在连接…", "正在连 VPN 网关…") == "正在连接… · 正在连 VPN 网关…",
+              "other details stay")
+
         let original = ProfileStore.loadAppSettings()
         defer {
             ProfileStore.saveAppSettings(original, updatingEgress: true)
@@ -512,7 +519,7 @@ struct ConnectionsUITest {
         check(client.egressInactive?.text == "未生效：后台服务没有在执行", "a stopped service is not called protection")
         client.applyRemoteSnapshot(#"{"state":5,"networkHeld":true}"#)
         check(client.egressInactive?.text == "掉线中，断线保护在拦截" && client.egressInactive?.warning == false, "a drop is held by drop protection")
-        print("PASS the panel and Settings say when exit protection enforces nothing")
+        print("PASS exit protection and the held panel say what is true, once")
     }
 
     /// Regression for window & panel layout (DESIGN §一百一十八):
