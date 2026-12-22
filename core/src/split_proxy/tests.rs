@@ -1461,7 +1461,7 @@ fn interop_with_managed_proxy_engine() {
 
         if *udp_supported {
             let (_ctrl, udp_sock) = udp_associate(&local_socks)
-                .unwrap_or_else(|e| panic!("UDP ASSOCIATE via {label} failed: {e}"));
+                .unwrap_or_else(|e| panic!("UDP ASSOCIATE via {label} failed: {}", e.reason));
             udp_sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let payload = format!("udp-{label}");
             let wrapped = udp_wrap(&Target::Ip(Ipv4Addr::LOCALHOST), udp_origin.port(), payload.as_bytes()).unwrap();
@@ -1939,3 +1939,5 @@ fn health_follows_the_saved_configuration_and_first_reply() {
 
 /// Falling to the next matching proxy in the App's order (§一百二十二).
 mod order_tests;
+/// A proxy server out of reach leaves a network snapshot (§98.2).
+mod incident_tests;

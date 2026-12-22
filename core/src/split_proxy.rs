@@ -49,7 +49,7 @@ use table::parse_health_key;
 pub use probe::{probe, site_and_dns, site_from_rules, Level, Probe};
 pub use protocol::{
     http_connect, open_through, open_through_classified, socks5_connect, udp_associate, udp_unwrap,
-    udp_wrap, RetryClass,
+    udp_wrap, Failure, RetryClass,
 };
 pub use redirect::RedirectSession;
 pub use relay::{Listener, Proto};
@@ -393,8 +393,13 @@ impl Leg {
 }
 
 #[derive(Default, Clone)]
-struct Health { key: Option<u128>, ok: Option<f64>, failed: Option<(f64, String)> }
-
+struct Health {
+    key: Option<u128>,
+    ok: Option<f64>,
+    failed: Option<(f64, String)>,
+    /// Nothing worked since the server was first out of reach.
+    unreachable: bool,
+}
 
 pub(crate) type Refusal = (String, String);
 
@@ -1107,16 +1112,20 @@ impl Routing {
         table.health_keys.get(&n).map(|key| (*key, self.health_generation.load(Ordering::Acquire)))
     }
 
-    fn record_for(&self, n: usize, tag: Option<(u128, u64)>, failure: Option<&str>) {
+    /// False for a result from before the configuration or network changed.
+    fn record_for(&self, n: usize, tag: Option<(u128, u64)>, failure: Option<&str>) -> bool {
         let mut health = self.health.lock().unwrap();
         let table = self.table.read().unwrap();
-        if self.health_tag(&table, n) != tag { return; }
+        if self.health_tag(&table, n) != tag { return false; }
         let key = tag.map(|(key, _)| key);
         let now = crate::proxy_health::ac_proxy_health_now();
         let entry = health.entry(n).or_default();
         if entry.key != key { *entry = Health { key, ..Health::default() }; }
         match failure {
-            None => entry.ok = Some(now),
+            None => {
+                entry.ok = Some(now);
+                entry.unreachable = false;
+            }
             Some(reason) => {
                 if entry.failed.as_ref().is_none_or(|(when, _)| entry.ok.is_some_and(|at| at > *when)) {
                     crate::event_history::record(crate::event_history::Code::ProxyUnreachable,
@@ -1125,6 +1134,16 @@ impl Routing {
                 entry.failed = Some((now, reason.to_owned()));
             }
         }
+        true
+    }
+
+    /// A connection through proxy `n` did not open. The network around a
+    /// server that just went out of reach is kept for diagnosis (§98.2).
+    fn record_failure(&self, n: usize, tag: Option<(u128, u64)>, failure: &Failure) {
+        if !self.record_for(n, tag, Some(&failure.reason)) || !failure.server_unreachable { return; }
+        let first = self.health.lock().unwrap().get_mut(&n)
+            .is_some_and(|entry| !std::mem::replace(&mut entry.unreachable, true));
+        if first { crate::network_snapshot::request(crate::network_snapshot::Reason::ProxyUnreachable); }
     }
 
     /// Each proxy's recent results, for the panel: seconds since the last

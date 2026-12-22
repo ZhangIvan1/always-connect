@@ -1,7 +1,7 @@
 //! Proxy receiver for the TUN packet path.
 
 use super::managed::ActiveStreamGuard;
-use super::protocol::{close_when_delivered, no_sigpipe, open_through_classified, udp_associate, udp_unwrap, udp_wrap, RetryClass, DELIVERY_WAIT};
+use super::protocol::{close_when_delivered, no_sigpipe, open_through_classified, udp_associate, udp_unwrap, udp_wrap, Failure, RetryClass, DELIVERY_WAIT};
 use super::tun_packet::{self, Flow as PacketFlow, Packet, TcpRewrite};
 use super::{Kind, Leg, ResolvedTarget, RouteVia, Routing, Server, Target};
 use std::collections::HashMap;
@@ -490,8 +490,8 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         let res = match resolved.pin.or_else(|| routing.passthrough(&resolved.target)) {
             Some(ip) => crate::child_io::tcp_connect(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
                 .map(|stream| { no_sigpipe(&stream); (stream, Vec::new()) })
-                .map_err(|e| format!("本机代理自己的连接没能接通（{e}）")),
-            None => Err("本机代理自己的连接没有可用的真实地址".to_owned()),
+                .map_err(|e| Failure::from(format!("本机代理自己的连接没能接通（{e}）"))),
+            None => Err("本机代理自己的连接没有可用的真实地址".into()),
         };
         (res, None)
     } else {
@@ -506,7 +506,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
                         // Re-check that this stream was not evicted by a concurrent
                         // reroute while waiting for cold/post-idle startup.
                         if !open.lock().unwrap().streams.contains_key(&id) {
-                            Err("代理规则已更改，连接已取消".to_owned())
+                            Err("代理规则已更改，连接已取消".into())
                         } else {
                             resolved_via_update = Some(RouteVia::Proxy {
                                 server: local_server.clone(),
@@ -517,7 +517,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
                             open_managed_or_direct(*index, &local_server, tunnel_server.as_ref(), &target, port)
                         }
                     }
-                    Err(reason) => Err(reason),
+                    Err(reason) => Err(reason.into()),
                 };
                 (opened, Some((*index, *health_key)))
             }
@@ -525,8 +525,8 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
                 let res = match local_ip {
                     Some(ip) => crate::child_io::tcp_connect(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
                         .map(|stream| { no_sigpipe(&stream); let _ = stream.set_nodelay(true); (stream, Vec::new()) })
-                        .map_err(|e| format!("经本地网络直连失败（{e}）")),
-                    None => Err("本地网络没有可用的真实地址".to_owned()),
+                        .map_err(|e| Failure::from(format!("经本地网络直连失败（{e}）"))),
+                    None => Err("本地网络没有可用的真实地址".into()),
                 };
                 (res, None)
             }
@@ -535,8 +535,8 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
     let mut proxy_index = proxy_index;
     let (upstream, early) = match opened {
         Ok(opened) => opened,
-        Err(reason) => {
-            if let Some((n, key)) = proxy_index { routing.record_for(n, key, Some(&reason)); }
+        Err(failure) => {
+            if let Some((n, key)) = proxy_index { routing.record_failure(n, key, &failure); }
             // Release primary stream guard before failing over to backup.
             drop(stream_guard.take());
             resolved_via_update = None;
@@ -549,7 +549,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
                     opened
                 }
                 None => {
-                    routing.failed(&resolved.target.label(), &reason);
+                    routing.failed(&resolved.target.label(), &failure.reason);
                     reset(&client);
                     forget();
                     return;
@@ -604,9 +604,9 @@ fn open_managed_or_direct(
     tunnel: Option<&Server>,
     target: &Target,
     port: u16,
-) -> Result<(TcpStream, Vec<u8>), String> {
+) -> Result<(TcpStream, Vec<u8>), Failure> {
     let Some(tunnel) = tunnel else {
-        return open_through_classified(local, target, port).map_err(|(_, msg)| msg);
+        return open_through_classified(local, target, port).map_err(|(_, failure)| failure);
     };
     let prefer_tunnel = super::managed::shared().prefer_tunnel(index);
     if prefer_tunnel {
@@ -617,9 +617,9 @@ fn open_managed_or_direct(
             }
             Err((RetryClass::Unreachable, _)) => {
                 super::managed::shared().clear_tunnel_preference(index);
-                return open_through_classified(local, target, port).map_err(|(_, msg)| msg);
+                return open_through_classified(local, target, port).map_err(|(_, failure)| failure);
             }
-            Err((_, msg)) => return Err(msg),
+            Err((_, failure)) => return Err(failure),
         }
     }
     match open_through_classified(local, target, port) {
@@ -633,7 +633,7 @@ fn open_managed_or_direct(
                 Err((_, _)) => Err(local_err),
             }
         }
-        Err((_, msg)) => Err(msg),
+        Err((_, failure)) => Err(failure),
     }
 }
 
@@ -662,7 +662,7 @@ fn fail_over(routing: &Arc<Routing>, resolved: &ResolvedTarget, port: u16)
         let (local_server, tunnel_server, guard) = match routing.acquire_stream_endpoint_checked(index, managed_spec.as_deref()) {
             Ok(acquired) => acquired,
             Err(reason) => {
-                routing.record_for(index, health_key, Some(&reason));
+                routing.record_failure(index, health_key, &reason.into());
                 continue;
             }
         };
@@ -675,9 +675,7 @@ fn fail_over(routing: &Arc<Routing>, resolved: &ResolvedTarget, port: u16)
         let target = retry.dial_target();
         match open_managed_or_direct(index, &local_server, tunnel_server.as_ref(), &target, port) {
             Ok(opened) => return Some((opened, retry, (index, health_key), guard)),
-            Err(reason) => {
-                routing.record_for(index, health_key, Some(&reason));
-            }
+            Err(failure) => routing.record_failure(index, health_key, &failure),
         }
     }
     None
@@ -891,9 +889,10 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
                 .and_then(|ip| crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
                     .and_then(|s| s.connect((ip, destination.port())).map(|_| s))
                     .map_err(|e| format!("本机代理自己的 UDP 没能接通（{e}）")))
+                .map_err(Failure::from)
                 .map(|socket| (None, socket))
         } else {
-            routing.acquire_stream_endpoint_checked(n, managed_spec.as_deref()).and_then(|(server, _, guard)| {
+            routing.acquire_stream_endpoint_checked(n, managed_spec.as_deref()).map_err(Failure::from).and_then(|(server, _, guard)| {
                 udp_guard = guard;
                 concrete_via = Some(RouteVia::Proxy {
                     server: server.clone(),
@@ -906,9 +905,9 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
         };
         let (control, relay) = match opened {
             Ok(opened) => opened,
-            Err(reason) => {
-                if !raw { routing.record_for(n, health_key, Some(&reason)); }
-                routing.failed(&target.label(), &reason);
+            Err(failure) => {
+                if !raw { routing.record_failure(n, health_key, &failure); }
+                routing.failed(&target.label(), &failure.reason);
                 if let Some(flow) = flows.lock().unwrap().get_mut(&key).filter(|flow| Arc::ptr_eq(&flow.generation, &generation)) {
                     flow.state = FlowState::Refused(Instant::now() + UDP_RETRY);
                 }
