@@ -296,7 +296,10 @@ check_app() { # app
     min=$(plist "$app" LSMinimumSystemVersion)
     os=$(sw_vers -productVersion)
     if [ -n "$min" ] && ! version_le "$min" "$os"; then
-        die "这个版本需要 macOS $min 或更新，本机是 $os"
+        if [ -e "$DEST" ]; then
+            die "这个版本需要 macOS $min 或更新，本机是 ${os}，已不受支持。现有的 AlwaysConnect 没有改动，升级 macOS 后再更新"
+        fi
+        die "这个版本需要 macOS $min 或更新，本机是 ${os}，不受支持。请先升级 macOS 再安装"
     fi
 }
 

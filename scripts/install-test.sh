@@ -58,13 +58,13 @@ publish() { # version min-os [bundle-id] [bad-sum] [signing identity]
         fi
     done
 }
-publish 0.1.0 13.0
-publish 0.2.0 13.0
-publish 0.3.0-beta.1 13.0
+publish 0.1.0 15.0
+publish 0.2.0 15.0
+publish 0.3.0-beta.1 15.0
 publish 0.4.0 99.0
-publish 0.5.0 13.0 com.example.other
-publish 0.6.0 13.0 "" bad
-publish 0.8.0 13.0 "" "" -
+publish 0.5.0 15.0 com.example.other
+publish 0.6.0 15.0 "" bad
+publish 0.8.0 15.0 "" "" -
 
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 BASE="http://127.0.0.1:$PORT"
@@ -115,7 +115,7 @@ run releases.json --version v0.1.0
 if [ "$ST" != 0 ] && echo "$OUT" | grep -q "拒绝降级" && [ "$(version_of "$DEST")" = 0.3.0-beta.1 ]; then
     pass downgrade-refused
 else fail "downgrade-refused ($ST) $OUT"; fi
-make_app "$WORK/stable" 0.3.0 13.0
+make_app "$WORK/stable" 0.3.0 15.0
 ditto "$WORK/stable/AlwaysConnect.app" "$DEST"
 run releases.json --version v0.3.0-beta.1
 if [ "$ST" != 0 ] && echo "$OUT" | grep -q "拒绝降级"; then pass prerelease-downgrade-refused
@@ -143,6 +143,16 @@ check_refused() { # name expected-text
 }
 run releases.json --version v0.6.0; check_refused bad-checksum "校验不一致"
 run releases.json --version v0.4.0; check_refused too-new-macos "需要 macOS 99.0"
+# What a user on an older system reads (DESIGN.md §124): not supported, and
+# the copy they have still works. The App shows this line under 更新.
+if echo "$OUT" | grep -q "^错误：.*已不受支持。现有的 AlwaysConnect 没有改动"; then pass too-old-system-keeps-app
+else fail "too-old-system-keeps-app $OUT"; fi
+SAVED=$DEST; DEST="$WORK/Empty/AlwaysConnect.app"; mkdir -p "$WORK/Empty"
+run releases.json --version v0.4.0
+if [ "$ST" != 0 ] && echo "$OUT" | grep -q "^错误：.*需要 macOS 99.0.*请先升级 macOS 再安装" && [ -z "$(ls -A "$WORK/Empty")" ]; then
+    pass too-old-system-first-install
+else fail "too-old-system-first-install ($ST) $OUT"; fi
+DEST=$SAVED
 run releases.json --version v0.5.0; check_refused foreign-bundle "不是 AlwaysConnect"
 run releases.json --version v0.7.0; check_refused foreign-download "不在 GitHub 上"
 run releases.json --version v8.8.8; check_refused unknown-version "找不到版本"
@@ -260,7 +270,7 @@ else fail "app-update-installed-after-quit ($ST) $OUT $(cat "$WORK/update.log" 2
 
 # Copy-time replacement by an ad-hoc signed App must fail final signer
 # validation and restore the old App. Only the harness's ditto is wrapped.
-make_app "$WORK/swap" 0.2.0 13.0 "" -
+make_app "$WORK/swap" 0.2.0 15.0 "" -
 mkdir -p "$WORK/stubs"
 cat >"$WORK/stubs/ditto" <<'STUB'
 #!/bin/bash
@@ -279,7 +289,7 @@ if [ "$ST" != 0 ] && echo "$OUT" | grep -q "复制后校验不通过" && [ "$(ve
     && codesign --verify --strict -R="certificate leaf = H\"$TEST_SIGN_SHA1\"" "$DEST" 2>/dev/null; then
     pass final-copy-signer-refused-and-rollback
 else fail "final-copy-signer-refused-and-rollback ($ST) $OUT"; fi
-make_app "$WORK/swap-old" 0.1.0 13.0
+make_app "$WORK/swap-old" 0.1.0 15.0
 PATH="$WORK/stubs:$PATH" AC_SWAP_DEST="$DEST" AC_SWAP_APP="$WORK/swap-old/AlwaysConnect.app" \
     run releases.json --version v0.2.0
 if [ "$ST" != 0 ] && echo "$OUT" | grep -q "复制后校验不通过" && [ "$(version_of "$DEST")" = 0.2.0 ]; then

@@ -34,7 +34,7 @@ STUB
 <?xml version="1.0"?><plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>com.alwaysconnect.app</string>
 <key>CFBundleShortVersionString</key><string>$2</string>
-<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
 </dict></plist>
 PLIST
 }

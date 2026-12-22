@@ -3,7 +3,7 @@
 name: AlwaysConnect
 options:
   deploymentTarget:
-    macOS: "13.0"
+    macOS: "15.0"
   createIntermediateGroups: true
 targets:
   AlwaysConnect:
