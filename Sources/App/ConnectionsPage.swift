@@ -67,7 +67,6 @@ struct ConnectionsPage: View {
     @State private var protectedOwners: [EgressProtection.Target: UInt32] = [:]
     @State private var protectionStatus: EgressProtection.Status?
     @State private var selected = Set<Row.ID>()
-    @State private var showEgressTip = false
     /// Totals since the previous refresh; nil until there are two samples.
     @State private var totals: (vpn: [Int], direct: [Int])?
     @State private var sortOrder: [KeyPathComparator<Row>] = []
@@ -121,10 +120,6 @@ struct ConnectionsPage: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 320)
-            if showEgressTip && filter == .vpn {
-                Text("点行尾的「操作」→「保护这个网站的出口…」。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
             Table(shown, selection: $selected, sortOrder: $sortOrder) {
                 TableColumn("程序") { row in
                     Text(row.process).lineLimit(1).help(row.process)
@@ -222,13 +217,11 @@ struct ConnectionsPage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             egressVisible = true
-            consumeVPNFilter()
             let settings = ProfileStore.loadAppSettings()
             if preview == nil { sites = DirectSites.sites(settings) }
             refreshEgressState()
             refresh()
         }
-        .onChange(of: settingsWindow.vpnConnectionsRequested) { consumeVPNFilter() }
         .onChange(of: preview) { if let sample = $1 { update(sample) } }
         .onReceive(timer) { _ in if preview == nil && egressVisible { refresh(); refreshEgressState() } }
         .onDisappear {
@@ -365,13 +358,6 @@ struct ConnectionsPage: View {
         let action = EgressAction(change: change, text: "撤销刚才的出口保护修改")
         if change.needsReconnect(connected: manager.showsConnected) { egressPending = action }
         else { applyEgress(action, showNotice: false) }
-    }
-
-    private func consumeVPNFilter() {
-        guard egressVisible, settingsWindow.vpnConnectionsRequested else { return }
-        settingsWindow.vpnConnectionsRequested = false
-        filter = .vpn
-        showEgressTip = true
     }
 
     private func refreshEgressState() {

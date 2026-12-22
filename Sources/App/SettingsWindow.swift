@@ -28,12 +28,6 @@ final class SettingsWindow: NSObject, NSWindowDelegate, ObservableObject {
         if visible != contentVisible { contentVisible = visible }
     }
     @Published var egressRuleToOpen: UInt32?
-    @Published var vpnConnectionsRequested = false
-
-    func showVPNConnections() {
-        vpnConnectionsRequested = true
-        show(tab: "traffic")
-    }
 
     private override init() {}
 

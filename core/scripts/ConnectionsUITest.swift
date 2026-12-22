@@ -286,10 +286,11 @@ struct ConnectionsUITest {
         fixture.rows = [direct, Fixture.row(2)]
         settle()
         check(table.numberOfRows == 2, "ordinary Connections entry shows all routes")
-        SettingsWindow.shared.vpnConnectionsRequested = true
+        guard let segments = findSegments(in: root) else { fail("the page has no way filter") }
+        segments.selectedSegment = ConnectionsPage.Filter.allCases.firstIndex(of: .vpn)!
+        check(segments.sendAction(segments.action, to: segments.target), "the way filter takes a click")
         settle()
-        check(table.numberOfRows == 1 && !SettingsWindow.shared.vpnConnectionsRequested,
-              "the empty-state shortcut shows VPN connections and is consumed once")
+        check(table.numberOfRows == 1, "choosing 走 Cisco lists only the connections through it")
         defaults.set("general", forKey: "settingsTab")
         settle()
         check(findTable(in: root) == nil, "a hidden page leaves the settings window")
@@ -750,6 +751,12 @@ struct ConnectionsUITest {
     private static func findTable(in view: NSView) -> NSTableView? {
         if let table = view as? NSTableView { return table }
         return view.subviews.lazy.compactMap(findTable).first
+    }
+
+    private static func findSegments(in view: NSView) -> NSSegmentedControl? {
+        if let segments = view as? NSSegmentedControl,
+           segments.segmentCount == ConnectionsPage.Filter.allCases.count { return segments }
+        return view.subviews.lazy.compactMap(findSegments).first
     }
 
     private struct MeasuredButton {
