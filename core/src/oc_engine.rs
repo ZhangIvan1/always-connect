@@ -166,6 +166,13 @@ const LOGIN_CLIENT_CERT_REQUIRED: &str = "VPN 网关需要客户端证书，请�
 const LOGIN_EXTRA_INPUT: &str = "网关要求额外验证输入（如动态口令或特定登录组），AlwaysConnect 暂不支持";
 const LOGIN_REJECTED_OR_EXTRA: &str = "登录未通过（可能是账号密码错误，或网关要求额外验证）";
 
+/// Whom to connect to after an attempt that never reached the tunnel, and
+/// whether that is the gateway. With no gateway address known, connecting to
+/// the router still makes the kernel ask for the router's address.
+fn path_probe_target(gateway: Option<Ipv4Addr>, router: Option<Ipv4Addr>) -> Option<(Ipv4Addr, bool)> {
+    gateway.map(|ip| (ip, true)).or(router.map(|ip| (ip, false)))
+}
+
 /// What an attempt that ended before the tunnel tells the user (§116): a
 /// lost router first, then the transport error openconnect printed.
 fn login_exit_detail(router_lost: bool, transport: Option<&'static str>) -> &'static str {
@@ -222,8 +229,9 @@ enum Event {
     Release,
     Egress(crate::egress_control::EgressConfig),
     EgressGateLost(u64),
-    /// The gateway probe over the physical interface (§81).
-    PathProbe { token: u64, reachable: bool, router_lost: bool },
+    /// The gateway probe over the physical interface (§81). `reachable` is
+    /// None when no gateway address was known and only the router was asked.
+    PathProbe { token: u64, reachable: Option<bool>, router_lost: bool },
 }
 
 // MARK: - Helpers (pure)

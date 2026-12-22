@@ -351,33 +351,37 @@ impl Shared {
 
     /// After attempts that never reached the connect hook: does the gateway
     /// answer over the physical interface at all? Off the engine thread.
+    /// Without drop protection and a login certificate no gateway address is
+    /// known here; the router is asked then, so that a lost one is still named.
     pub(super) fn probe_gateway_path(self: &Arc<Self>, c: &mut Core) {
         if c.path_probe.is_some() || c.physical_gateway.is_none() || !self.routes.kernel_live() { return; }
-        let Some(gateway) = c.critical_paths().into_iter().find(|(role, _)| *role == crate::route_health::Role::Gateway).map(|(_, ip)| ip) else { return; };
+        let gateway = c.critical_paths().into_iter().find(|(role, _)| *role == crate::route_health::Role::Gateway).map(|(_, ip)| ip);
+        let router = c.physical_gateway.as_deref().and_then(|r| r.parse::<std::net::Ipv4Addr>().ok());
+        let Some((target, is_gateway)) = path_probe_target(gateway, router) else { return; };
         let port = c.config.login_port.unwrap_or(443);
         let interface = c.config.physical_if.clone();
-        let router = c.physical_gateway.as_deref().and_then(|r| r.parse::<std::net::Ipv4Addr>().ok());
         let token = self.timer_seq.fetch_add(1, Ordering::SeqCst) + 1;
         c.path_probe = Some(token);
         let weak = Arc::downgrade(self);
         let _ = std::thread::Builder::new().name("ac-path-probe".into()).stack_size(64 * 1024).spawn(move || {
-            let reachable = crate::route_health::probe(gateway, port, &interface, Duration::from_secs(3));
+            let reachable = crate::route_health::probe(target, port, &interface, Duration::from_secs(3));
             // The probe just asked the kernel for the router: an entry still
             // unresolved means the login cannot leave this Mac (§116).
             let router_lost = !reachable && router.is_some_and(|r| crate::network_snapshot::router_unresolved(&interface, r));
-            if !reachable {
+            if !reachable && is_gateway {
                 use crate::event_history::{record, Code, Detail};
                 record(Code::GatewayUnreachable, Some(Detail::VpnGateway), None);
                 crate::network_snapshot::request(crate::network_snapshot::Reason::GatewayProbe);
             }
+            // A router that refuses the connection is there all the same.
+            let reachable = is_gateway.then_some(reachable);
             if let Some(me) = weak.upgrade() { me.send(Event::PathProbe { token, reachable, router_lost }); }
         });
     }
 
-    pub(super) fn path_probed(&self, c: &mut Core, token: u64, reachable: bool, router_lost: bool) {
+    pub(super) fn path_probed(&self, c: &mut Core, token: u64, reachable: Option<bool>, router_lost: bool) {
         if c.path_probe != Some(token) { return; }
         c.path_probe = None;
-        let changed = c.last_probe_reachable.replace(reachable) != Some(reachable);
         let was_lost = std::mem::replace(&mut c.router_lost, router_lost && !c.hook_fired);
         if c.router_lost != was_lost {
             network_guard::log(if c.router_lost {
@@ -392,6 +396,8 @@ impl Shared {
             c.last_error = Some(LOGIN_NO_ROUTER.to_owned());
             self.report(c, LOGIN_NO_ROUTER);
         }
+        let Some(reachable) = reachable else { return; };
+        let changed = c.last_probe_reachable.replace(reachable) != Some(reachable);
         if reachable {
             if changed { network_guard::log("path check (网关探测): 经物理网卡能连上 VPN 网关，失败不是本机路由造成的"); }
             return;
