@@ -9,7 +9,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 LIB="$ROOT/core/target/release/libalwaysconnect_core.a"
-[ -f "$LIB" ] || (cd "$ROOT/core" && cargo build --release --quiet)
+(cd "$ROOT/core" && cargo build --release --quiet)
 cd "$WORK"
 swiftc -D EGRESS_PROBE_TEST -O -parse-as-library \
     "$ROOT/Sources/Helper/EgressProbe.swift" \

@@ -9,7 +9,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 LIB="$ROOT/core/target/release/libalwaysconnect_core.a"
-[ -f "$LIB" ] || (cd "$ROOT/core" && cargo build --release --quiet)
+(cd "$ROOT/core" && cargo build --release --quiet)
 SOURCES=()
 for f in "$ROOT"/Sources/Helper/*.swift; do
     [ "$(basename "$f")" = HelperMain.swift ] || SOURCES+=("$f")
