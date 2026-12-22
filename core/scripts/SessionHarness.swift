@@ -338,6 +338,19 @@ struct SessionHarness {
             check(setDrop(false) == true, "service accepts switch-off")
             check(apply() == false, "egress cannot be enabled without drop protection")
             check(setDrop(true) == true && apply() == true, "group accepted after restoring drop protection")
+        case "egress-on-while-connected":
+            // §125.11: switching exit protection on starts the same login
+            // over. Until the new tunnel is up nothing enforces the rules, so
+            // "saved" must not come while the state still says connected.
+            // The stand-in has no gate for that tunnel: it ends there.
+            let group = EgressProtection.Group(id: 1, name: "Fixture", enabled: true,
+                sites: ["site.example"], expect: ["ZZ"])
+            check(prepareRelay(session, gateway: "198.51.100.7"), "relay prepared")
+            check(connect(session) == true && waitFor(10) { status(session) == 4 }, "own tunnel up")
+            let json = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: true, groups: [group])), as: UTF8.self)
+            check(sync { reply in session.setEgressProtection(json, withReply: reply) } == true, "exit protection saved")
+            check(status(session) == 1, "the login starts over before the save is confirmed")
+            check(disconnect(session), "disconnect replied")
         case "proxy-only-egress-lifecycle":
             // §71: proxy-only session carries exit protection while Cisco is off,
             // disables it when drop protection turns off, and stops immediately
