@@ -4,9 +4,8 @@ import Foundation
 /// "Quit leaves nothing of ours running" (DESIGN.md §23.11): the App
 /// and the background service each end every process they started
 /// before they exit. A child process does not die with its parent on
-/// macOS — a Cisco CLI login still waiting for the phone, or an
-/// openconnect still logging out, would otherwise be re-parented to
-/// launchd and keep running.
+/// macOS — an openconnect still waiting for the phone or logging out
+/// would otherwise be re-parented to launchd and keep running.
 enum ProcessSweep {
     /// Every live descendant of `pid` (children first, then theirs).
     static func descendants(of pid: pid_t = getpid()) -> [pid_t] {

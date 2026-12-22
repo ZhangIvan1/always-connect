@@ -125,19 +125,6 @@ enum ActionDispatcher {
                                          "detached": report.detached.count, "found": report.found]
             if source == .ui { result["report"] = encodedSetting(report) }
             finish(.success(result))
-        case "mode.set":
-            guard let mode = args["mode"] as? String, ["cisco", "own"].contains(mode) else {
-                finish(.failure("usage", "连接方式应为 cisco 或 own。"))
-                return
-            }
-            guard !client.splitSwitchPending else {
-                finish(.failure("busy", "正在切换连接方式。"))
-                return
-            }
-            client.setSplit(on: mode == "own") { ok in
-                notifyPreferencesChanged()
-                finish(ok ? .success(["accepted": true]) : .failure("failed", "没有切换连接方式。"))
-            }
         case "split.direct.set", "split.proxy.set", "drop-protection.set":
             guard let on = bool(args["on"]) else {
                 finish(.failure("usage", "请输入 on 或 off。"))
@@ -439,8 +426,7 @@ enum ActionDispatcher {
 
     static func applySplitSettings() {
         DirectList.pushNetworks()
-        let client = HelperClient.shared
-        if !client.usesCisco || client.state == .disconnected { client.pushDirectDomains() }
+        HelperClient.shared.pushDirectDomains()
     }
 }
 

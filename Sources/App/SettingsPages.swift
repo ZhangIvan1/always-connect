@@ -36,7 +36,7 @@ struct SettingsView: View {
         .frame(minWidth: SettingsWindow.minimumSize.width, maxWidth: .infinity,
                minHeight: SettingsWindow.minimumSize.height, maxHeight: .infinity)
         .onAppear(perform: openLegacyTab)
-        .onChange(of: tab) { _ in openLegacyTab() }
+        .onChange(of: tab) { openLegacyTab() }
     }
 
     @ViewBuilder private func content(for tag: String) -> some View {
@@ -72,7 +72,7 @@ private struct SettingsPageContainer: NSViewControllerRepresentable {
         controller.transitionOptions = []
         for page in pages {
             let child = NSHostingController(rootView: page)
-            // Keep NSWindow in charge of min/current size across tab switches on macOS 13–14.
+            // Keep NSWindow in charge of min/current size across tab switches.
             child.sizingOptions = []
             controller.addChild(child)
         }
@@ -91,8 +91,8 @@ private struct SettingsPageContainer: NSViewControllerRepresentable {
 }
 
 /// A card footer: one or two short lines, secondary.
-/// Full-width leading alignment avoids macOS 13–14 grouped Form trailing-aligning
-/// single-line section footers (DESIGN §一百一十八).
+/// Full-width leading alignment: a grouped Form may trailing-align a
+/// single-line section footer (DESIGN §一百一十八).
 struct Footnote: View {
     var text: String
     init(_ text: String) { self.text = text }

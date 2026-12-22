@@ -44,7 +44,7 @@ pub struct Request {
     pub rssi: Option<i32>,
     /// The VPN gateway "a.b.c.d:port", while a VPN is connected.
     pub gateway: Option<String>,
-    /// A VPN (Cisco or the own connection) carries the default route.
+    /// The connection carries the default route.
     pub vpn: bool,
     pub hosts: Vec<String>,
     pub proxy: Option<ProxyIn>,

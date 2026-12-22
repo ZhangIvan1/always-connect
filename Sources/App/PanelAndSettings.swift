@@ -32,7 +32,8 @@ struct PanelView: View {
     @State private var egressStopConfirmation: UInt32?
     @State private var egressRechecking = false
     @State private var showConfirmQuit = false
-    /// The split switch flipped while connected: reconnect first (§26.12).
+    /// The way of connecting changed under this user (§124), until closed.
+    @AppStorage(ProfileStore.connectionMovedNoteKey) private var connectionMoved = false
     @State private var siteCount = DirectSites.sites(ProfileStore.loadAppSettings()).count
     /// Other VPNs / proxies seen at panel open (§27.2).
     @State private var neighbors: [NeighborNotice] = []
@@ -66,6 +67,16 @@ struct PanelView: View {
                     .font(.caption)
                     .foregroundStyle(change.isWarning ? Color.orange : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if connectionMoved, preview == nil || preview?.connectionMoved == true {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("不再支持经 Cisco Secure Client 连接，现在由 AlwaysConnect 直接连。第一次连接请允许使用钥匙串证书，并在手机上确认登录。原来由公司名单直连的网站现在也走 Cisco。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("知道了") { connectionMoved = false }
+                        .controlSize(.small)
+                }
             }
             if primaryButtonNeeded { primaryButton }
             options
@@ -184,7 +195,7 @@ struct PanelView: View {
                 HStack {
                     Text(manager.helperUpdateWaiting ? "等这次登录完成后再更新…"
                          : manager.helperUpdatePending ? "正在更新后台服务…"
-                         : manager.switchIsOn && !manager.usesCisco ? "后台服务有新版本（更新时连接会断几秒，自动接上）" : "后台服务有新版本")
+                         : manager.switchIsOn ? "后台服务有新版本（更新时连接会断几秒，自动接上）" : "后台服务有新版本")
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -270,13 +281,10 @@ struct PanelView: View {
             quality.load(qualityInput)
             checkHealth()
             let active = manager.state != .disconnected
-            let cisco = manager.usesCisco
-            let split = manager.ownConnection
             let proxyOnlyManagesDNS = manager.proxyOnlyRunning || manager.proxyOnlyWanted
             DispatchQueue.global(qos: .userInitiated).async {
                 let found = NetworkNeighbors.notices(NetworkNeighbors.observe(
-                    oursActive: active && !cisco, ciscoTunnel: active && cisco, splitOn: split,
-                    proxyOnlyManagesDNS: proxyOnlyManagesDNS))
+                    oursActive: active, proxyOnlyManagesDNS: proxyOnlyManagesDNS))
                 DispatchQueue.main.async { neighbors = found }
             }
         }
@@ -294,14 +302,14 @@ struct PanelView: View {
         }
         .onReceive(activityTimer) { _ in manager.expireGatewayPreparation() }
         .onReceive(healthTimer) { _ in if preview == nil { checkHealth() } }
-        .onChange(of: manager.showsConnected) { _ in quality.reset(); checkHealth() }
+        .onChange(of: manager.showsConnected) { quality.reset(); checkHealth() }
         .onDisappear { speed.stop() }
     }
 
     /// The 代理 column: proxies are on for this connection, or (a change
     /// the service has not applied yet) proxied bytes are still moving.
     private var proxyColumnShown: Bool {
-        (!settings.activeProxyRoutes.isEmpty && (manager.ownConnection || manager.proxyOnlyRunning))
+        !settings.activeProxyRoutes.isEmpty
             || (speed.totals?.proxy.map { $0 != [0, 0] } ?? false)
     }
 
@@ -380,10 +388,9 @@ struct PanelView: View {
     /// 断线保护 rest while Cisco is off.
     private var options: some View {
         let ciscoOn = manager.switchIsOn
-        let egressResting = manager.usesCisco && manager.state != .disconnected
         return VStack(alignment: .leading, spacing: 5) {
             VStack(spacing: 0) {
-                egressRow(resting: egressResting)
+                egressRow
                 Divider().padding(.leading, 41)
                 directRow(resting: !ciscoOn)
                 Divider().padding(.leading, 41)
@@ -495,10 +502,8 @@ struct PanelView: View {
         let (caption, tint): (String, Color) = {
             if all.isEmpty { return ((settings.proxyRoutes ?? []).isEmpty ? "未添加，点这里添加" : "未启用", .secondary) }
             if !settings.proxiesOn { return ("关", .secondary) }
-            if manager.usesCisco && manager.state != .disconnected { return ("Cisco 连着时由 Cisco 管，断开后恢复", .secondary) }
             if let error = manager.proxyOnlyStartupWarning { return (error, .orange) }
-            let ownSplit = !manager.usesCisco && manager.showsConnected
-            guard manager.proxyOnlyRunning || ownSplit else {
+            guard manager.proxyOnlyRunning || manager.showsConnected else {
                 return (manager.state == .disconnected ? "正在启用…" : "Cisco 连上后接着用", .secondary)
             }
             let summary = proxyHealth.summary(all, millis: false)
@@ -554,11 +559,9 @@ struct PanelView: View {
 
     /// 分流直连: the 不走 Cisco list on or resting, live (§69.9).
     private func directRow(resting: Bool) -> some View {
-        let own = manager.ownConnection
-        let on = own && settings.directOn
+        let on = settings.directOn
         let (caption, tint): (String, Color) = {
-            if !own { return ("要开按网站分流", .secondary) }
-            if !settings.directOn { return ("关 · 都走 Cisco", .secondary) }
+            if !on { return ("关 · 都走 Cisco", .secondary) }
             if siteCount == 0 { return ("名单是空的", .secondary) }
             if manager.showsConnected, let activity = manager.splitActivity, !activity.entries.isEmpty {
                 return ("\(activity.entries.count) 个网站正在直连", .green)
@@ -566,7 +569,7 @@ struct PanelView: View {
             return ("\(siteCount) 条不走 Cisco", .secondary)
         }()
         return PanelOptionRow(symbol: "arrow.turn.up.right", title: "分流直连", caption: caption, tint: tint, isOn: on,
-                              enabled: own, resting: resting, help: splitHelp) { turnOn in
+                              resting: resting, help: splitHelp) { turnOn in
             ActionDispatcher.ui("split.direct.set", ["on": turnOn])
         } open: { onOpenSettings("split") }
     }
@@ -579,19 +582,18 @@ struct PanelView: View {
         }.joined(separator: "\n")
     }
 
-    private func egressRow(resting: Bool) -> some View {
+    private var egressRow: some View {
         let config = settings.egressProtection ?? EgressProtection()
-        let available = protectionOn && (!manager.usesCisco || manager.state == .disconnected)
+        let available = protectionOn
         let activeCount = config.groups.filter(\.enabled).count
         let (caption, tint): (String, Color) = {
             if config.groups.isEmpty { return ("未设置", .secondary) }
-            if manager.usesCisco && manager.state != .disconnected { return ("经 Cisco 客户端时暂不可用", .secondary) }
             if !protectionOn { return ("要先开断线保护", .secondary) }
             guard config.isActive else { return (config.enabled ? "关" : "已暂停", .secondary) }
             // Say 保护中 only while the service is enforcing it (§94.4): a
             // switch that is on is not proof.
             if !manager.egressActiveNow {
-                if !manager.usesCisco, manager.state != .disconnected {
+                if manager.state != .disconnected {
                     return ("掉线中，断线保护在拦截", .secondary)
                 }
                 return ("未生效：" + (manager.proxyOnlyStartupWarning ?? "后台服务没有在执行"), .orange)
@@ -608,7 +610,7 @@ struct PanelView: View {
         return PanelOptionRow(symbol: "checkmark.shield.fill", title: "出口保护", caption: caption, tint: tint,
                               activeColor: SettingsTone.shield,
                               isOn: config.isActive && available, enabled: available || config.groups.isEmpty,
-                              resting: resting, help: (manager.egressLine ?? "Cisco 关闭时也保护")) { on in
+                              help: (manager.egressLine ?? "Cisco 关闭时也保护")) { on in
             if config.groups.isEmpty { onOpenSettings("egress"); return }
             setEgress(on: on)
         } open: { onOpenSettings("egress") }
@@ -630,7 +632,7 @@ struct PanelView: View {
     /// once it closes.
     private func checkHealth() {
         if manager.showsConnected || manager.proxyOnlyRunning { quality.checkIfDue(qualityInput) }
-        let proxiesActive = manager.proxyOnlyRunning || (manager.showsConnected && manager.ownConnection)
+        let proxiesActive = manager.proxyOnlyRunning || manager.showsConnected
         if proxiesActive, settings.proxiesOn {
             proxyHealth.check(settings.activeProxyRoutes)
         }
@@ -716,7 +718,7 @@ struct PanelView: View {
             Text(egressActionError).font(.caption).foregroundStyle(.secondary)
         }
         if egressDisabledWithDrop {
-            Text("出口保护已关闭。自建连接需要重新连接一次才能生效。")
+            Text("出口保护已关闭。Cisco 需要重新连接一次才能生效。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -986,6 +988,7 @@ final class PanelController: NSObject, NSWindowDelegate {
 struct PanelPreview {
     var speed: PanelSpeed.Totals
     var quality: NetVerdict?
+    var connectionMoved = false
 }
 
 /// One of Cisco's options in the panel's list (design C): icon, name, the

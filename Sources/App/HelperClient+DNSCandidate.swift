@@ -6,7 +6,7 @@ extension HelperClient {
             SettingsLink.shared.send("dnsCandidate", request, done: completion)
             return
         }
-        guard (ownConnection && showsConnected) || proxyOnlyRunning else { completion(nil); return }
+        guard showsConnected || proxyOnlyRunning else { completion(nil); return }
         egressRPC({ proxy, reply in proxy.sampleDNSCandidate(request, withReply: reply) }, completion: completion)
     }
 }

@@ -94,15 +94,6 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
     /// Both methods are authenticated by the regular Helper XPC listener.
     func armNetworkFallback(_ deadline: Int64, withReply reply: @escaping (Bool, String) -> Void)
     func disarmNetworkFallback(withReply reply: @escaping (Bool, String) -> Void)
-    /// Kill switch for a tunnel the Helper does not run (Cisco engine,
-    /// DESIGN.md §二十一). mode: 0 = off (manual disconnect: unload
-    /// pf), 1 = connected (tunnel up: connected set; the Helper also
-    /// blocks by itself if tunnelIf disappears), 2 = blocking (tunnel
-    /// lost: blocking set + DNS so the session can be re-established).
-    /// Empty tunnelIf/gatewayIps keep the last known values.
-    /// Reply: (applied, message for the panel's red pf line).
-    func setKillSwitch(_ mode: Int, tunnelIf: String, gatewayIps: [String],
-                       withReply reply: @escaping (Bool, String) -> Void)
     /// Own-connection engine (DESIGN.md §二十三): the next connect goes
     /// through the App's certificate relay on 127.0.0.1. gatewayIp is
     /// the gateway IPv4 the relay pinned, serverPin the relay's
@@ -119,17 +110,17 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
     func hasVerifiedRelayTunnel(_ serverPin: String, incident: UInt64, withReply reply: @escaping (Bool) -> Void)
     func gatewayCertificateRejected(_ serverPin: String, withReply reply: @escaping (Bool) -> Void)
     /// True if this server already has a usable peer from an authenticated session.
-    func hasTrustedLoginGateway(_ server: String, cisco: Bool, withReply reply: @escaping (Bool) -> Void)
+    func hasTrustedLoginGateway(_ server: String, withReply reply: @escaping (Bool) -> Void)
     /// 1 = usable peer, 0 = confirmed miss, -1 = unreadable or invalid.
-    func getLoginGatewayReadiness(_ server: String, cisco: Bool, withReply reply: @escaping (Int) -> Void)
+    func getLoginGatewayReadiness(_ server: String, withReply reply: @escaping (Int) -> Void)
     /// Deadline is monotonic and includes time spent waiting for the service.
     /// A nonzero ticket permits one bounded TLS preparation. A zero ticket returns the protection result.
-    func requestProtectedLogin(_ server: String, cisco: Bool, candidate: String, rejected: Bool,
+    func requestProtectedLogin(_ server: String, candidate: String, rejected: Bool,
                                allowPreparation: Bool, deadline: UInt64,
                                withReply reply: @escaping (UInt64, Bool, [String], String) -> Void)
     func finishProtectedLogin(_ ticket: UInt64, candidate: String,
                               withReply reply: @escaping (Bool, [String], String) -> Void)
-    func beginProtectedLogin(_ server: String, cisco: Bool, candidate: String,
+    func beginProtectedLogin(_ server: String, candidate: String,
                              withReply reply: @escaping (Bool, [String], String) -> Void)
     func prepareRelay(gatewayIp: String, serverPin: String,
                       withReply reply: @escaping (String) -> Void)
@@ -192,8 +183,7 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
     /// 断线保护 for the own connection (DESIGN.md §26.19): false = the
     /// engine loads no pf set and a drop gives the local network back
     /// while it retries. In force at once in a running session, else
-    /// from the next connect. The Cisco engine's switch stays App-side
-    /// (setKillSwitch mode 0). Reply: true.
+    /// from the next connect. Reply: true.
     func setDropProtection(_ on: Bool, withReply reply: @escaping (Bool) -> Void)
     /// Why the network gate last let go on its own (DESIGN.md §25.2):
     /// "app-gone" (no App came back within the grace period after a
@@ -204,7 +194,7 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
 
 /// Upgrade safety for the additive methods above (evaluateRule,
 /// getStats, runLeakCheck, updateAllowNetworks, getSessionInfo,
-/// getNetworkHeld, setKillSwitch, prepareRelay, getLastRelease,
+/// getNetworkHeld, prepareRelay, getLastRelease,
 /// setDirectDomains, setDirectRuleText, getSplitActivity, setDropProtection, getConnections, resolveGatewayIPv4):
 /// the Helper is installed independently of the App, so a new App
 /// may talk to an old Helper that never replies to them. The App

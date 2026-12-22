@@ -8,12 +8,12 @@ config.export	read	none	config-share	config export <path> [--snapshot]
 config.get	read	none	config-share	config get [<key>]
 config.import	write	none	config-share	config import <path> [--snapshot] [--replace-dns]
 config.set	write	none	config-share	config set <key> <value>
-connect	write	phone	cisco	connect [--server <server>]
-connections	read	none	cisco	connections
+connect	write	phone	own-connection	connect [--server <server>]
+connections	read	none	own-connection	connections
 diag.export	read	none	diagnostics	diag export <path>
 diag.incidents	read	none	network-incidents	diag incidents [<id>] [--last <last>] [--redact]
 diag.snapshot	read	none	network-incidents	diag snapshot [--redact]
-disconnect	write	none	cisco	disconnect
+disconnect	write	none	own-connection	disconnect
 drop-protection.set	write	none	drop-protection	drop-protection <on|off>
 drops	read	none	sleep-drop-history	drops
 drops.clear	write	none	sleep-drop-history	drops clear
@@ -25,12 +25,11 @@ egress.status	read	none	egress	egress status
 geo.update	write	none	site-lists	geo update
 helper.install	write	admin	background-service	helper install
 logs	read	none	network-incidents	logs [--since <since>] [--source <helper|relay|app>] [--redact]
-mode.set	write	phone	own-connection	mode set <cisco|own>
 recover	write	admin	network-recovery	recover
 retry-login	write	phone	phone-approval	retry-login
 run	write	none	cli-control	run [--max-offline 150] [--probe https://www.apple.com] [--timeout 300] -- <命令…>
-server.select	write	none	cisco	server select <name>
-server.switch	write	phone	cisco	server switch <name>
+server.select	write	none	own-connection	server select <name>
+server.switch	write	phone	own-connection	server switch <name>
 server.sync	write	none	cisco-import	server sync
 split.direct.set	write	none	split-direct	split direct <on|off>
 split.proxy.set	write	none	split-proxy	split proxy <on|off>

@@ -870,7 +870,7 @@ impl Forwarder {
                 })
             };
             if let Some(policy) = &rules.tunnel_policy {
-                jobs.push(tunnel_job("自建连接".to_owned(), policy.clone()));
+                jobs.push(tunnel_job("Cisco".to_owned(), policy.clone()));
             }
             if let Some(sites) = &rules.protected {
                 jobs.extend(sites.dns_policies().map(|(index, policy)|

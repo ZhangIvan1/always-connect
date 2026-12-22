@@ -20,11 +20,11 @@ struct ServerEntry: Codable, Equatable, Identifiable {
     var name: String
     var address: String
     /// Entries imported from the local Cisco profile keep Cisco's entry
-    /// name and connect by it, so Cisco applies its own per-host
-    /// settings; editing the address turns the entry into a plain one.
+    /// name, so an address changed there is followed (§三十八);
+    /// editing the address turns the entry into a plain one.
     var ciscoName: String?
 
-    /// What the engine connects to.
+    /// How the entry is selected; CiscoProfiles.resolve gives its address.
     var target: String { ciscoName ?? address }
 }
 

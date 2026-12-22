@@ -4,7 +4,7 @@ import Foundation
 /// alone (DESIGN.md §29.1, §120). Foundation only, so the contract runs
 /// in scripts/approval-prompt-test.sh without AppKit or a Helper.
 ///
-/// - approval: either engine confirmed a login is waiting on the phone
+/// - approval: the engine confirmed a login is waiting on the phone
 ///   (password sent and the gateway stayed silent past the quiet window,
 ///   §30.9, §120). Only this (or an expired phone approval) opens a card.
 /// - ownLogin: generic authenticating status before phone approval; never
@@ -75,7 +75,7 @@ struct ApprovalPromptTracker {
         }
     }
 
-    /// Both engines report an expired approval as
+    /// The engine reports an expired approval as
     /// "手机上的批准已超时，N 秒后…" or "…，N 分钟后…" (§21.19, §30.9).
     static let expiredPrefix = "手机上的批准已超时"
 

@@ -455,7 +455,7 @@ fn dns(data: &Value, out: &mut String) {
     .unwrap();
     dns_line(
         out,
-        "自建连接",
+        "Cisco",
         &data["tunnelDNS"],
         health.get("tunnel").copied(),
     );
@@ -653,7 +653,6 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
         "egress.state",
         "dns.custom",
         "dns.company",
-        "dns.cisco",
         "dns.forwarder",
         "probe.control",
         "probe.dns",
@@ -679,7 +678,7 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
             .unwrap_or("unknown");
     }
     // Older services supply only an item label. Match complete fixed labels
-    // from both connection modes without returning the label itself.
+    // from both kinds of checks without returning the label itself.
     match legacy_item.as_str() {
         Some("当前 VPN 路径") => "connection.tunnel",
         Some("默认路由指向隧道" | "默认路由指向当前隧道") => {
@@ -691,7 +690,6 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
         }
         Some("pf 已开启") => "protection.pf",
         Some("网关经物理口直连" | "网关经当前物理口直连") => "connection.gateway",
-        Some("隧道 DNS 已生效") => "dns.cisco",
         Some("公司 DNS 配置与绑定路径") => "dns.company",
         Some("已有防火墙状态不影响外部拦截") => "protection.states",
         Some("实际防火墙配置与当前策略一致" | "断线保护") => "protection.rules",
@@ -750,16 +748,6 @@ fn drops(data: &Value, out: &mut String) {
         )
         .unwrap();
     }
-    let timeline = data["timeline"].as_str().unwrap_or("");
-    // The exporter can return a placeholder when there is no Cisco engine or reply.
-    let has_timeline = !matches!(
-        timeline.trim(),
-        "" | "Cisco 引擎尚未启动" | "Cisco 引擎不可用" | "未收到菜单栏 App 的时间线回复"
-    );
-    if data["connection"]["engine"] == "cisco" || has_timeline {
-        out.push_str("Cisco 引擎时间线：\n");
-        out.push_str(&crate::cisco::diagnostic_timeline(timeline));
-    }
 }
 
 fn list(value: &Value) -> &[Value] {
@@ -808,8 +796,9 @@ pub(crate) fn version(value: &Value) -> String {
 
 fn engine(value: &Value) -> &'static str {
     match value.as_str() {
-        Some("cisco") => "经 Cisco",
-        Some("own") => "自建连接",
+        // Drops recorded before the native engine was removed (§124).
+        Some("cisco") => "经 Cisco 客户端（旧版）",
+        Some("own") => "Cisco",
         None if value.is_null() => "未记录连接方式",
         _ => "连接方式未知",
     }
@@ -820,8 +809,20 @@ pub(crate) fn detail(value: &Value) -> &'static str {
         Some("等待网络恢复") => "等待网络恢复",
         other => {
             let text = other.unwrap_or("");
-            crate::oc_engine::login_failure_detail(text).unwrap_or_else(|| crate::cisco::diagnostic_detail(text))
+            crate::oc_engine::login_failure_detail(text).unwrap_or_else(|| other_detail(text))
         }
+    }
+}
+
+/// Free-form reasons never leave this Mac: only their class does.
+fn other_detail(text: &str) -> &'static str {
+    let lower = text.to_ascii_lowercase();
+    if text.is_empty() {
+        "未记录"
+    } else if lower.contains("no response") || lower.contains("timed out") {
+        "未收到应答或连接超时"
+    } else {
+        "其他详情已省略"
     }
 }
 
@@ -872,25 +873,13 @@ mod tests {
     }
 
     #[test]
-    fn only_cisco_or_a_supplied_timeline_has_a_timeline_section() {
-        let mut data = json!({"connection": {"engine": "own"}});
-        for placeholder in [
-            "", "Cisco 引擎尚未启动\n", "Cisco 引擎不可用\n", "未收到菜单栏 App 的时间线回复\n",
-        ] {
-            data["timeline"] = json!(placeholder);
-            let text = report(&data.to_string()).unwrap();
-            assert!(!text.contains("Cisco 引擎时间线"));
-        }
-        data["timeline"] = json!("arbitrary input");
-        let text = report(&data.to_string()).unwrap();
-        assert!(text.contains("Cisco 引擎时间线：\n时间线不可用或格式未知（已省略）"));
-        let timeline = "最近至多 200 条 / 2 小时；时间为距导出的墙钟秒数（含休眠）；仅白名单分类\n\
-                        last-tick-state=Connected dwell-within-window=2.000s\n";
-        data["timeline"] = json!(timeline);
-        assert!(report(&data.to_string()).unwrap().contains(&format!("Cisco 引擎时间线：\n{timeline}")));
-        data["connection"]["engine"] = json!("cisco");
-        data["timeline"] = json!("Cisco 引擎尚未启动\n");
-        assert!(report(&data.to_string()).unwrap().contains("Cisco 引擎时间线"));
+    fn records_of_the_retired_native_engine_stay_readable() {
+        let text = report(&json!({"connection": {"engine": "own"}, "timeline": "last-tick-state=Connected\n",
+            "drops": [{"engine": "cisco", "outcome": "failed", "retries": 2, "reason": ">> error: secret host timed out"}]})
+            .to_string()).unwrap();
+        assert!(text.contains("未恢复，经 Cisco 客户端（旧版），连接重试 2 轮"));
+        assert!(text.contains("原因：未收到应答或连接超时"));
+        assert!(!text.contains("secret host") && !text.contains("last-tick-state"));
     }
 
     fn login_event() -> crate::event_history::Entry {

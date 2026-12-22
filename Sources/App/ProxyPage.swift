@@ -4,10 +4,9 @@ import SwiftUI
 /// of the 分流 page (§69.9).
 struct ProxyPage: View {
     var previewRoutes: [ProxyRoute]? = nil
-    var previewSplitOn = true
 
     var body: some View {
-        Form { ProxySections(splitOn: previewSplitOn, previewRoutes: previewRoutes) }
+        Form { ProxySections(previewRoutes: previewRoutes) }
             .formStyle(.grouped)
     }
 }
@@ -27,18 +26,16 @@ struct ProxySections: View {
     private static let dragPrefix = "alwaysconnect-proxy:"
     private let preview: Bool
     private let visible: Bool
-    private let splitOn: Bool
     private let onSave: (AppSettings) -> Void
     /// Read once (it hashes two binaries): an older service ignores proxies.
     @State private var serviceTooOld: Bool
 
-    init(splitOn: Bool, previewRoutes: [ProxyRoute]? = nil, visible: Bool = true, onSave: @escaping (AppSettings) -> Void = { _ in }) {
+    init(previewRoutes: [ProxyRoute]? = nil, visible: Bool = true, onSave: @escaping (AppSettings) -> Void = { _ in }) {
         let settings = previewRoutes == nil ? ProfileStore.loadAppSettings() : AppSettings()
         _routes = State(initialValue: previewRoutes ?? settings.proxyRoutes ?? [])
         preview = previewRoutes != nil
         _paused = State(initialValue: previewRoutes == nil && !settings.proxiesOn)
         self.visible = visible
-        self.splitOn = splitOn
         self.onSave = onSave
         _serviceTooOld = State(initialValue: previewRoutes == nil && HelperInstaller.installedHelperOutdated)
     }
@@ -47,11 +44,6 @@ struct ProxySections: View {
     var body: some View {
         Group {
             Section {
-                if !splitOn {
-                    EgressCallout(icon: "info.circle.fill", tint: .blue,
-                                  text: "经 Cisco 客户端连接时，连着的期间由 Cisco 决定流量去向，代理暂停。",
-                                  caption: "Cisco 断开后代理照常生效：命中规则的网站走代理，其余走本地网络。") { EmptyView() }
-                }
                 if paused {
                     EgressCallout(icon: "pause.circle.fill", tint: .orange,
                                   text: "分流代理已在菜单栏面板上关闭。",
@@ -384,7 +376,7 @@ struct ProxyEditor: View {
         guard let l = parsed.link, l.kind == .hysteria2, l.obfs != nil else { return false }
         return l.obfsPassword == nil && !keepsObfsPassword
     }
-    /// A proxy server not yet going around Cisco while the own connection
+    /// A proxy server not yet going around Cisco while the connection
     /// is up (§69.21): a check now would take the tunnel, not the way the
     /// proxy will use (for Hysteria2 it cannot even fit, §70.6). 完成 saves
     /// first (the server then goes the local network) and the list checks
@@ -392,8 +384,7 @@ struct ProxyEditor: View {
     private var savesBeforeChecking: Bool {
         if let forced = previewSavesFirst { return forced }
         guard let l = parsed.link else { return false }
-        let manager = HelperClient.shared
-        guard !manager.usesCisco && manager.state != .disconnected else { return false }
+        guard HelperClient.shared.state != .disconnected else { return false }
         return ProxyLink.serverStillThroughCisco(host: l.host, settings: ProfileStore.loadAppSettings())
     }
     private var checkKey: String { link + "\u{0}" + rules + "\u{0}" + exceptions }
@@ -576,7 +567,7 @@ struct ProxyEditor: View {
         if parsed.link?.kind == .trojan {
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("直连不通时经 Cisco 连接", isOn: $viaCisco)
-                Text("本地网络连不上这台服务器时，改经公司 VPN 连它，恢复后改回本地网络。公司能看到你在连这台服务器，看不到内容。只在自建连接连着时生效。")
+                Text("本地网络连不上这台服务器时，改经公司 VPN 连它，恢复后改回本地网络。公司能看到你在连这台服务器，看不到内容。只在 Cisco 连着时生效。")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

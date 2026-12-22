@@ -94,7 +94,7 @@ struct PanelPathCard: View {
         case "proxy":
             openProxySettings()
         default:
-            // System Settings' own panes (macOS 13+).
+            // System Settings' own panes.
             let pane = action.kind == "wifi" ? "com.apple.wifi-settings-extension" : "com.apple.Network-Settings.extension"
             if let url = URL(string: "x-apple.systempreferences:" + pane) { NSWorkspace.shared.open(url) }
         }

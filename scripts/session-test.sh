@@ -1,6 +1,6 @@
 #!/bin/bash
 # Background-service lifecycle harness (DESIGN.md §二十五): HelperSession,
-# the Cisco kill switch and the openconnect engine driven directly, with
+# the network gate and the openconnect engine driven directly, with
 # a logging pfctl stand-in and core/scripts/fake-openconnect.sh under a
 # scratch ALWAYSCONNECT_TEST_ROOT. Never touches real pf, routes or VPN.
 # Usage: scripts/session-test.sh [scenario ...]   (default: all)
@@ -20,13 +20,13 @@ swiftc -O -parse-as-library -module-name SessionHarness "${SOURCES[@]}" \
 [ -x "$WORK/harness" ] || { echo "FAIL build"; exit 1; }
 
 SCENARIOS=("$@")
-[ ${#SCENARIOS[@]} -gt 0 ] || SCENARIOS=(cold-protected-login cached-protected-login own-split-rules-keep-allowlist bounded-gateway-lookup cisco-disconnect protection-off own-disconnect own-then-cisco
+[ ${#SCENARIOS[@]} -gt 0 ] || SCENARIOS=(cold-protected-login cached-protected-login own-split-rules-keep-allowlist bounded-gateway-lookup own-disconnect
     held-login-network-update preconnect-stop preconnect-error
     own-protection-off own-protection-toggle own-reconnect-cause egress-drop-dependency proxy-only-egress-lifecycle
     proxy-only-warning-lifecycle own-disconnect-proxy-handover
     grace-expiry grace-cancelled quit-no-relaunch restart-same-boot restart-other-boot legacy-pf-state
     own-lan-direct own-replace orphan-sweep journal-at-start direct-routes-journal
-    takeover-adopted takeover-replace protection-off-adopted held-allow-update
+    takeover-adopted takeover-replace old-cisco-hold-takeover protection-off-adopted held-allow-update
     direct-table direct-before-hold direct-adopt old-record)
 # Each scenario has its own scratch root, stubs and harness process, so
 # they run in parallel (SESSION_JOBS at a time); reports print in order.

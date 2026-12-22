@@ -206,6 +206,23 @@ enum ProfileStore {
         saveAppSettings(settings)
     }
 
+    /// Set once for people whose last version logged in through Cisco
+    /// Secure Client, until they close the panel's note (§124).
+    static let connectionMovedNoteKey = "AlwaysConnectConnectionMovedNote"
+
+    /// Every launch of the App: settings from the retired connection method
+    /// become the App's own connection (§124). True when somebody who had
+    /// been connecting the old way has to be told.
+    static func retireCiscoConnection(clientPresent: Bool = CiscoProfiles.isPresent) -> Bool {
+        let settings = loadAppSettings()
+        let moved = settings.movedToOwnConnection()
+        guard moved != settings else { return false }
+        saveAppSettings(moved)
+        guard clientPresent, loadUsername()?.isEmpty == false else { return false }
+        UserDefaults.standard.set(true, forKey: connectionMovedNoteKey)
+        return true
+    }
+
     static func saveAppSettings(_ settings: AppSettings, updatingEgress: Bool = false) {
         var settings = settings
         if !updatingEgress { settings.egressProtection = loadAppSettings().egressProtection }
@@ -263,16 +280,15 @@ struct AppSettings: Codable, Equatable {
     /// VPN is down until it is back or the user disconnects. Optional
     /// so settings saved before it decode; nil means on (the default).
     var dropProtection: Bool?
-    /// Connection method (DESIGN.md §二十三): nil or "cisco" = through
-    /// Cisco Secure Client, the default; "own" = AlwaysConnect's own
-    /// openconnect connection with the certificate relay. Since §26.12
-    /// the user sees one switch, 按网站分流: on = "own", off = "cisco".
+    /// Superseded (§124): up to 0.7.23, nil or "cisco" logged in through
+    /// Cisco Secure Client. Read once by movedToOwnConnection, which leaves
+    /// "own" so that an older version put back keeps connecting the same way.
     var connectionMode: String?
-    /// Own connection: the keychain certificate to present. nil = the
+    /// The keychain certificate to present. nil = the
     /// only client certificate when there is exactly one, else none;
     /// "none" = never; otherwise that certificate's SHA-256.
     var clientCertificate: String?
-    /// Own connection's domain split (DESIGN.md §26.5): the ready-made
+    /// The domain split (DESIGN.md §26.5): the ready-made
     /// groups switched on (DirectSites ids) and the user's own names.
     /// Superseded by directSites (§26.12); read once to migrate.
     var directGroups: [String]?
@@ -323,7 +339,15 @@ struct AppSettings: Codable, Equatable {
     var isDropProtectionOn: Bool { dropProtection ?? true }
     var isApprovalCardOn: Bool { approvalCard ?? true }
     var isWizardCompleted: Bool { wizardCompleted == true }
-    var usesOwnConnection: Bool { connectionMode == "own" }
-    /// 按网站分流 is on (the same switch as the own connection, §26.12).
-    var splitOn: Bool { usesOwnConnection }
+
+    /// §124. The direct list did not apply under the retired connection
+    /// method: it stays paused, so an update never sends sites around the
+    /// VPN on its own. An empty list has nothing to pause.
+    func movedToOwnConnection() -> AppSettings {
+        guard connectionMode != "own" else { return self }
+        var next = self
+        next.connectionMode = "own"
+        if !DirectSites.sites(self).isEmpty { next.directPaused = true }
+        return next
+    }
 }

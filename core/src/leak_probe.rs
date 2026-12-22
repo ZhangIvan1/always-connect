@@ -16,7 +16,7 @@ pub const EXTERNAL_V6: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0,
 const NAME: &str = "example.com";
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Mode { #[default] Tunnel, Cisco, ProxyOnly }
+pub enum Mode { #[default] Tunnel, Idle, ProxyOnly }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -173,11 +173,9 @@ pub fn probe(plan: &Plan) -> Report {
         direct.push(Box::new(move || tcp_open(SocketAddr::new(first, tcp_port), physical, timeout)));
     }
     let mut v6_jobs: Vec<Job> = Vec::new();
-    if ipv6_global && plan.mode != Mode::ProxyOnly {
+    if ipv6_global && plan.mode == Mode::Tunnel {
         v6_jobs.push(Box::new(move || tcp_open(SocketAddr::new(v6, tcp_port), None, timeout)));
-        if plan.mode == Mode::Tunnel {
-            v6_jobs.push(Box::new(move || dns_udp(SocketAddr::new(v6, dns_port), None, timeout, 0x4170)));
-        }
+        v6_jobs.push(Box::new(move || dns_udp(SocketAddr::new(v6, dns_port), None, timeout, 0x4170)));
     }
     let control_targets: Vec<SocketAddr> = v4.iter().map(|ip| SocketAddr::new(*ip, tcp_port)).collect();
     std::thread::scope(|scope| {
@@ -249,20 +247,16 @@ pub fn items(report: Option<&Report>, protection: bool) -> Vec<Item> {
     out
 }
 
-/// Cisco's allowed routes are managed by Cisco. Only exercise its normal
-/// path, and show IPv6 reachability without treating policy as a leak.
+/// Without a tunnel there is nothing to leak from: only exercise the
+/// system's normal path and say so.
 pub(crate) fn mode_items(mode: Mode, report: Option<&Report>, protection: bool) -> Vec<Item> {
     if mode == Mode::Tunnel || report.is_none() { return items(report, protection); }
     let Some(report) = report.filter(|r| r.uid != 0) else { return items(None, protection) };
     let mut out = vec![Item::new("probe.control", "普通程序访问外网", report.control,
         if report.control { "经系统正常路径连通" } else { "经系统正常路径未能连通" })];
     match mode {
-        Mode::Cisco => {
-            let detail = if !report.ipv6_global { "物理网卡未发现公网 IPv6" }
-                else if leaked(&report.ipv6) { "正常路径有 IPv6 应答，流量按 Cisco 策略处理" }
-                else { "正常路径未收到 IPv6 应答" };
-            out.push(Item::new("probe.ipv6", "公网 IPv6", false, detail).info());
-        }
+        Mode::Idle => out.push(Item::new("connection.tunnel", "VPN 防漏", false,
+            "Cisco 没有连接，所有网站经本地网络访问").info()),
         Mode::ProxyOnly => out.push(Item::new("connection.tunnel", "VPN 防漏", false,
             "只开代理时，名单外网站经本地网络访问").info()),
         Mode::Tunnel => {}

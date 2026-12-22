@@ -53,7 +53,7 @@ fn runs_the_production_guard_through_the_fake_pf_and_restoration() {
     guard.owner_attached();
     let holder = guard.new_own_holder();
     let start = uptime();
-    let ticket = guard.arm_login_deadline(&holder, "en0", 443, false, start + 2_500_000_000);
+    let ticket = guard.arm_login_deadline(&holder, "en0", 443, start + 2_500_000_000);
     assert_ne!(ticket, 0);
     assert!(anchor(pfctl, "rules").unwrap().is_empty());
 

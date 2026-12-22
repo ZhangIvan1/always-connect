@@ -272,7 +272,7 @@ pub(super) fn parse_with_policy(text: &str, reject_unknown_fields: bool) -> Resu
             check_dns_fields(tunnel.get("dns"), "tunnel_dns")?;
         }
         match tunnel.get("dns").and_then(parse_dns) {
-            None => f.skip("自建连接的 DNS 无效，已跳过".into()),
+            None => f.skip("Cisco 的 DNS 无效，已跳过".into()),
             Some(dns) => {
                 let (value, normalize): (_, fn(&str) -> Option<String>) = match tunnel.get("rules") {
                     Some(value) => (Some(value), crate::rule_dns::company_rule),

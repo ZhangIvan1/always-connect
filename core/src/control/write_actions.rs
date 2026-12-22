@@ -35,7 +35,7 @@ pub const ACTIONS: &[Action] = &[
             values: &[],
         }],
         "phone",
-        "cisco",
+        "own-connection",
         "发起连接，可指定已配置的服务器",
     ),
     write(
@@ -43,7 +43,7 @@ pub const ACTIONS: &[Action] = &[
         &["disconnect"],
         &[],
         "none",
-        "cisco",
+        "own-connection",
         "断开连接",
     ),
     write(
@@ -59,7 +59,7 @@ pub const ACTIONS: &[Action] = &[
         &["server", "switch"],
         NAME,
         "phone",
-        "cisco",
+        "own-connection",
         "切换服务器，已有连接时重新连接",
     ),
     write(
@@ -67,7 +67,7 @@ pub const ACTIONS: &[Action] = &[
         &["server", "select"],
         NAME,
         "none",
-        "cisco",
+        "own-connection",
         "选择下一次连接使用的服务器",
     ),
     write(
@@ -77,17 +77,6 @@ pub const ACTIONS: &[Action] = &[
         "none",
         "cisco-import",
         "从本机 Cisco 重新导入服务器列表",
-    ),
-    write(
-        "mode.set",
-        &["mode", "set"],
-        &[Arg {
-            values: &["cisco", "own"],
-            ..Arg::positional("mode", "enum", true)
-        }],
-        "phone",
-        "own-connection",
-        "切换 Cisco 或自建连接",
     ),
     write(
         "split.direct.set",
@@ -288,7 +277,7 @@ mod tests {
     fn rejects_unregistered_actions_missing_fields_and_invalid_values() {
         for request in [
             r#"{"v":1,"action":"split.direct.set","args":{"on":1}}"#,
-            r#"{"v":1,"action":"mode.set","args":{"mode":"auto"}}"#,
+            r#"{"v":1,"action":"mode.set","args":{"mode":"own"}}"#,
             r#"{"v":1,"action":"egress.recheck","args":{}}"#,
             r#"{"v":1,"action":"connect","args":{"password":"placeholder"}}"#,
             r#"{"v":1,"action":"config.import","args":{"path":""}}"#,

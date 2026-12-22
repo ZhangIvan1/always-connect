@@ -73,8 +73,8 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
     }
 
     /// Quitting the App means nothing of ours keeps running (DESIGN.md
-    /// §21.5, §23.11): with no App attached, no tunnel, no kill switch
-    /// and no held network, the daemon exits cleanly. launchd starts
+    /// §21.5, §23.11): with no App attached, no tunnel and no
+    /// held network, the daemon exits cleanly. launchd starts
     /// it again on demand (MachServices) and restarts it only after a
     /// crash (KeepAlive Crashed = true, DESIGN.md §25.6).
     ///
@@ -105,7 +105,7 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
     }
 
     private var isFullyIdle: Bool {
-        session.isIdle && KillSwitch.shared.isOff && !CLIOrchestrator.localNetworkHeld()
+        session.isIdle && !CLIOrchestrator.localNetworkHeld()
     }
 
     /// Exposed for the grace path; idempotent while a check runs.
@@ -210,8 +210,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     private var allowNetworks: [String] = []
     /// 断线保护 for the own connection (DESIGN.md §26.19), from the App.
     private var requiresLoginPreparation = !TestSeam.isActive
-    private var preparedLogin: (target: GatewayAddress, gateways: [String], physical: String, cisco: Bool)?
-    private var pendingLogin: (ticket: UInt64, target: GatewayAddress, physical: String, cisco: Bool)?
+    private var preparedLogin: (target: GatewayAddress, gateways: [String], physical: String)?
+    private var pendingLogin: (ticket: UInt64, target: GatewayAddress, physical: String)?
     private var dropProtection = true
     private var egress = EgressProtection()
     private var egressJSON = ""
@@ -379,12 +379,10 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
 
     /// On `queue`. Starts or stops the proxy-only session to match what the
     /// App wants and who owns the proxies now (the rule is the core's):
-    /// the own connection's split runs them itself, and Cisco's client
-    /// decides while its kill switch is armed.
+    /// a connection's split runs them itself.
     private func reconcileProxyOnly() {
         let engineActive = engine != nil || stoppingEngine != nil
-        let ciscoActive = !KillSwitch.shared.isOff
-        let run = ProxyOnlySession.shouldRun(wanted: proxyOnlyWanted, engineActive: engineActive, ciscoActive: ciscoActive)
+        let run = ProxyOnlySession.shouldRun(wanted: proxyOnlyWanted, engineActive: engineActive)
         if run, proxyOnly == nil {
             guard !CLIOrchestrator.localNetworkHeld() else {
                 cancelProxyOnlyRetry()
@@ -582,12 +580,12 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         // The non-root session harness exercises legacy starts with its private firewall.
         let login = preparedLogin
         if dropProtection && requiresLoginPreparation {
-            guard let login, !login.cisco, login.target == GatewayAddress(server),
+            guard let login, login.target == GatewayAddress(server),
                   relay.map({ login.gateways.contains($0.gatewayIp) }) ?? true else {
                 let firewall = NetworkGuard.shared
                 let holder = firewall.newOwnHolder()
                 _ = firewall.installLogin(holder: holder, physical: "", gateways: [],
-                                          port: GatewayAddress(server)?.port ?? 443, cisco: false, verify: false)
+                                          port: GatewayAddress(server)?.port ?? 443, verify: false)
                 Self.log("protected login paused: missing current preparation")
                 reply(false); return
             }
@@ -658,8 +656,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             self.queue.async {
                 guard self.engine === engine else { return }
                 // A finished engine is gone: keeping the object made the
-                // next disconnect (in Cisco mode) call its no-op stop()
-                // instead of releasing the kill switch (§25.1, F1).
+                // next disconnect call its no-op stop() instead of
+                // releasing the network (§25.1, F1).
                 self.engine = nil
                 self.activeParameters = nil
                 switch reason {
@@ -724,9 +722,6 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         relay = nil
         if reason == NetworkGuard.Reason.user { userReleased = true }
         NetworkGuard.shared.release(holder: nil, reason: reason)
-        // The Cisco kill switch, always: an own-connection engine
-        // object must never stand in for it.
-        KillSwitch.shared.disarm()
         if let engine, activeParameters != nil {
             // A running own connection restores routes itself once
             // openconnect has logged out.
@@ -744,8 +739,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         } else {
             engine = nil
             activeParameters = nil
-            // No engine running: a Cisco session, or a service
-            // restarted under a held set (DESIGN.md §20.4, §二十一).
+            // No engine running: a service restarted under a held set
+            // (DESIGN.md §20.4).
             CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: reason, proxyOnlyActive: proxyOnly != nil)
             publishManualStop()
         }
@@ -795,7 +790,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             }
             if let engine = self.engine {
                 engine.updateDropProtection(on)
-            } else if !on, let held = NetworkGuard.shared.held, held.holder != NetworkGuard.ciscoHolder {
+            } else if !on, NetworkGuard.shared.isHolding {
                 // Switched off with no engine to ask: a set a restarted
                 // service adopted or a refused login left (§30.1) goes
                 // now, as the switch promises.
@@ -966,15 +961,13 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     func getConnections(withReply reply: @escaping (String) -> Void) {
         queue.async {
             let engine = self.engine
-            let fallback = KillSwitch.shared.snapshot?.gatewayIps ?? []
-            let proxyJob = engine == nil ? self.proxyOnly?.connectionsJob(gateways: fallback) : nil
+            let proxyJob = engine == nil ? self.proxyOnly?.connectionsJob() : nil
             DispatchQueue.global(qos: .userInitiated).async {
                 if let proxyJob {
                     reply(NetworkGuard.take(ac_proxy_only_connections_run(proxyJob)) ?? "[]")
                     return
                 }
-                reply(engine?.connectionsJSON(fallbackGateways: fallback)
-                      ?? CLIOrchestrator.connectionsJSONWithoutEngine(gateways: fallback))
+                reply(engine?.connectionsJSON() ?? CLIOrchestrator.connectionsJSONWithoutEngine())
             }
         }
     }
@@ -983,7 +976,6 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         queue.async {
             let valid = networks.map { $0.trimmingCharacters(in: .whitespaces) }.filter { isValidCIDR($0) }
             let changed = self.allowNetworks != valid, loginHeld = NetworkGuard.shared.held?.inputs.loginPort != nil
-            if !loginHeld { KillSwitch.shared.updateAllowNetworks(networks) }
             self.allowNetworks = valid
             guard let engine = self.engine else {
                 // Held with no engine (a refused login, §30.1): skip DNS flush while pre-login pf blocks port 53.
@@ -1074,32 +1066,29 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         }
     }
 
-    private func loginAddresses(for target: GatewayAddress, cisco: Bool, candidate: String = "") -> [String] {
+    private func loginAddresses(for target: GatewayAddress, candidate: String = "") -> [String] {
         var addresses = LoginGatewayCache.lookup(in: CLIOrchestrator.defaultSupportDir, target: target)
-        if NetworkGuard.isIPAddress(candidate), !addresses.contains(candidate) {
-            addresses.insert(candidate, at: 0)
-        }
-        if !cisco { addresses = addresses.filter(isValidIPv4) }
-        return Array(addresses.prefix(8))
+        if !addresses.contains(candidate) { addresses.insert(candidate, at: 0) }
+        return Array(addresses.filter(isValidIPv4).prefix(8))
     }
 
-    func hasTrustedLoginGateway(_ server: String, cisco: Bool, withReply reply: @escaping (Bool) -> Void) {
-        getLoginGatewayReadiness(server, cisco: cisco) { reply($0 == 1) }
+    func hasTrustedLoginGateway(_ server: String, withReply reply: @escaping (Bool) -> Void) {
+        getLoginGatewayReadiness(server) { reply($0 == 1) }
     }
 
-    private func savedGatewayReadiness(_ target: GatewayAddress, cisco: Bool) -> Int {
+    private func savedGatewayReadiness(_ target: GatewayAddress) -> Int {
         guard let peers = LoginGatewayCache.read(in: CLIOrchestrator.defaultSupportDir, target: target) else { return -1 }
-        return peers.contains(where: { cisco || isValidIPv4($0) }) ? 1 : 0
+        return peers.contains(where: isValidIPv4) ? 1 : 0
     }
 
-    func getLoginGatewayReadiness(_ server: String, cisco: Bool, withReply reply: @escaping (Int) -> Void) {
+    func getLoginGatewayReadiness(_ server: String, withReply reply: @escaping (Int) -> Void) {
         queue.async {
             guard let target = GatewayAddress(server) else { reply(-1); return }
-            reply(self.savedGatewayReadiness(target, cisco: cisco))
+            reply(self.savedGatewayReadiness(target))
         }
     }
 
-    private func startLoginHolder(cisco: Bool) -> String {
+    private func startLoginHolder() -> String {
         self.requiresLoginPreparation = true
         self.preparedLogin = nil
         self.pendingLogin = nil
@@ -1108,7 +1097,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         self.dropProtection = true
         let firewall = NetworkGuard.shared
         firewall.supersedeOwnHolders()
-        return cisco ? NetworkGuard.ciscoHolder : firewall.newOwnHolder()
+        return firewall.newOwnHolder()
     }
 
     private func loginPhysicalInterface() -> String? {
@@ -1119,7 +1108,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         TestSeam.isActive ? "en0" : NetworkGuard.take(ac_login_direct_interface())
     }
 
-    private func installProtectedLogin(target: GatewayAddress?, holder: String, cisco: Bool, candidate: String,
+    private func installProtectedLogin(target: GatewayAddress?, holder: String, candidate: String,
                                        blockOnly: Bool = false, emptyNotice: String = ProtectedLoginNotice.noTrustedAddress,
                                        reply: (Bool, [String], String) -> Void) {
         func reject(_ message: String) {
@@ -1128,32 +1117,32 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         }
         let firewall = NetworkGuard.shared
         let port = target?.port ?? 443
-        if let error = firewall.installLogin(holder: holder, physical: "", gateways: [], port: port, cisco: cisco, verify: false) {
+        if let error = firewall.installLogin(holder: holder, physical: "", gateways: [], port: port, verify: false) {
             reject(error); return
         }
         guard let target else { reject("网关不可用，登录已暂停"); return }
         guard let physical = loginPhysicalInterface() else { reject(ProtectedLoginNotice.physicalNetworkUnavailable); return }
-        let addresses = blockOnly ? [] : loginAddresses(for: target, cisco: cisco, candidate: candidate)
+        let addresses = blockOnly ? [] : loginAddresses(for: target, candidate: candidate)
         if let error = firewall.installLogin(holder: holder, physical: physical, gateways: addresses,
-                                             port: port, cisco: cisco, verify: true) {
-            _ = firewall.installLogin(holder: holder, physical: physical, gateways: [], port: port, cisco: cisco, verify: false)
+                                             port: port, verify: true) {
+            _ = firewall.installLogin(holder: holder, physical: physical, gateways: [], port: port, verify: false)
             reject(error); return
         }
         guard !addresses.isEmpty else { reject(emptyNotice); return }
-        preparedLogin = (target, addresses, physical, cisco)
+        preparedLogin = (target, addresses, physical)
         Self.log(candidate.isEmpty ? "protected login verified (cache only)" : "protected login verified")
         reply(true, addresses, "")
     }
 
-    func beginProtectedLogin(_ server: String, cisco: Bool, candidate: String,
+    func beginProtectedLogin(_ server: String, candidate: String,
                              withReply reply: @escaping (Bool, [String], String) -> Void) {
         queue.async {
-            self.installProtectedLogin(target: GatewayAddress(server), holder: self.startLoginHolder(cisco: cisco),
-                                       cisco: cisco, candidate: candidate, reply: reply)
+            self.installProtectedLogin(target: GatewayAddress(server), holder: self.startLoginHolder(),
+                                       candidate: candidate, reply: reply)
         }
     }
 
-    func requestProtectedLogin(_ server: String, cisco: Bool, candidate: String, rejected: Bool,
+    func requestProtectedLogin(_ server: String, candidate: String, rejected: Bool,
                                allowPreparation: Bool, deadline: UInt64,
                                withReply reply: @escaping (UInt64, Bool, [String], String) -> Void) {
         queue.async {
@@ -1162,15 +1151,15 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             let canPrepare = allowPreparation && !rejected && candidate.isEmpty && self.pendingLogin == nil
                 && self.activeParameters == nil && !firewall.isHolding
             let target = GatewayAddress(server)
-            let holder = self.startLoginHolder(cisco: cisco)
+            let holder = self.startLoginHolder()
             func protect(blockOnly: Bool, notice: String = ProtectedLoginNotice.noTrustedAddress) {
-                self.installProtectedLogin(target: target, holder: holder, cisco: cisco, candidate: candidate,
+                self.installProtectedLogin(target: target, holder: holder, candidate: candidate,
                                            blockOnly: blockOnly, emptyNotice: notice) { reply(0, $0, $1, $2) }
             }
             guard canPrepare, let target else {
                 protect(blockOnly: rejected); return
             }
-            switch self.savedGatewayReadiness(target, cisco: cisco) {
+            switch self.savedGatewayReadiness(target) {
             case 0: break
             case 1: protect(blockOnly: false); return
             default: protect(blockOnly: true, notice: "网络已拦截。后台服务无法核实已保存的网关地址。"); return
@@ -1182,13 +1171,13 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 protect(blockOnly: true, notice: ProtectedLoginNotice.preparationUnavailable); return
             }
             let ticket = firewall.armLoginDeadline(holder: holder, physical: physical, port: target.port,
-                                                   cisco: cisco, deadline: deadline)
+                                                   deadline: deadline)
             guard ticket != 0 else {
                 let notice = DispatchTime.now().uptimeNanoseconds >= deadline
                     ? ProtectedLoginNotice.preparationTimedOut : ProtectedLoginNotice.preparationUnavailable
                 protect(blockOnly: true, notice: notice); return
             }
-            self.pendingLogin = (ticket, target, physical, cisco)
+            self.pendingLogin = (ticket, target, physical)
             // The anchor audit may have consumed the remainder of the budget.
             guard DispatchTime.now().uptimeNanoseconds < deadline, !firewall.isHolding else {
                 self.finishPendingLogin(ticket, candidate: "", emptyNotice: ProtectedLoginNotice.preparationUnavailable) {
@@ -1206,9 +1195,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             reply(false, [], "连接请求已过期"); return
         }
         pendingLogin = nil
-        let parsed = LoginGatewayCache.parsePreparedCandidate(candidate, defaultTarget: pending.target) {
-            pending.cisco ? NetworkGuard.isIPAddress($0) : isValidIPv4($0)
-        }
+        let parsed = LoginGatewayCache.parsePreparedCandidate(candidate, defaultTarget: pending.target,
+                                                             isValidPeer: isValidIPv4)
         let routeChanged = parsed != nil && loginDirectInterface() != pending.physical
         let peers = !routeChanged ? (parsed.map { [$0.peer] } ?? []) : []
         let firewall = NetworkGuard.shared
@@ -1221,7 +1209,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             Self.log("protected login paused: " + notice)
             reply(false, [], notice)
         } else {
-            preparedLogin = (parsed?.target ?? pending.target, peers, pending.physical, pending.cisco)
+            preparedLogin = (parsed?.target ?? pending.target, peers, pending.physical)
             Self.log("protected login verified (prepared gateway)")
             reply(true, peers, "")
         }
@@ -1255,32 +1243,6 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 certificatePath: files.certificatePath, keyPath: files.keyPath)
             Self.log("prepareRelay ok")
             reply(files.certificatePEM)
-        }
-    }
-
-    func setKillSwitch(_ mode: Int, tunnelIf: String, gatewayIps: [String],
-                       withReply reply: @escaping (Bool, String) -> Void) {
-        guard let parsed = KillSwitch.Mode(rawValue: mode) else {
-            reply(false, "unknown kill switch mode")
-            return
-        }
-        // Serialize the system effect too, not just userReleased: an older
-        // queued disconnect must never unload a new session's protection.
-        queue.async {
-            if parsed != .off { self.userReleased = false }
-            let login = self.preparedLogin
-            KillSwitch.shared.set(mode: parsed, tunnelIf: tunnelIf, gatewayIps: gatewayIps) { ok, message in
-                if ok, parsed == .connected, let login, login.cisco, gatewayIps.count == 1,
-                   login.gateways.contains(gatewayIps[0]) {
-                    if !LoginGatewayCache.rememberConnected(in: CLIOrchestrator.defaultSupportDir,
-                                                           target: login.target, peer: gatewayIps[0]) {
-                        Self.log("gateway cache write failed")
-                    }
-                }
-                reply(ok, message)
-                // Cisco's client owns the traffic while it is armed (§69.20).
-                self.queue.async { self.reconcileProxyOnly() }
-            }
         }
     }
 

@@ -662,7 +662,7 @@ impl Shared {
                         "dnsdomains" => c.tunnel_dns_domains = dns_domains(v),
                         "lanex" => {
                             c.gateway_lan_excludes =
-                                v.split(',').filter(|x| crate::kill_switch::is_cidr(x)).map(str::to_string).collect()
+                                v.split(',').filter(|x| crate::network_guard::is_cidr(x)).map(str::to_string).collect()
                         }
                         "physgw" if is_ipv4(v) => {
                             let previous = c.physical_gateway.replace(v.to_string());
@@ -822,7 +822,7 @@ impl Shared {
         let connected=c.last_allow_direct_egress&&!own_dns&&!c.recovery_suspended();
         let mut tunnel_dns_servers = c.tunnel_dns.clone();
         if let Some(forwarder) = &c.forwarder { tunnel_dns_servers.extend(forwarder.plain_tunnel_dns()); }
-        let inputs=Inputs {tunnel_if:tun,gateway_ips,physical_if:c.config.physical_if.clone(),allow_networks:c.direct_networks(),allow_dns:false,local_dns_servers:c.local_dns.clone(),tunnel_dns_servers,direct_table:split,strict_dns:own_dns,block_direct:split,login_port:c.config.login_port,..Inputs::default()};
+        let inputs=Inputs {tunnel_if:tun,gateway_ips,physical_if:c.config.physical_if.clone(),allow_networks:c.direct_networks(),local_dns_servers:c.local_dns.clone(),tunnel_dns_servers,direct_table:split,strict_dns:own_dns,block_direct:split,login_port:c.config.login_port,..Inputs::default()};
         // The base guard is mandatory. Optional routing, journaling and table
         // failures may disable bypasses, never the physical blocking policy.
         if let Some(error)=self.guard.apply(&self.holder,connected,&inputs) {c.pf_error=Some(error.clone());self.report(c,&error);return false;}

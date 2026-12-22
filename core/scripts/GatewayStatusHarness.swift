@@ -144,17 +144,6 @@ struct GatewayStatusHarness {
         check(c.certificateProtectionText.contains("断线保护已关闭"), "protection disabled")
         status(c, rejected: true)
 
-        let native = HelperClient()
-        native.usesCisco = true
-        native.updateCiscoTrust(rejected: true, state: .reconnecting)
-        native.updateCiscoTrust(rejected: false, state: .authenticating)
-        status(native, rejected: true, render: true)
-        native.awaitingCiscoStart = true
-        native.updateCiscoTrust(rejected: false, state: .connected)
-        status(native, rejected: true)
-        native.awaitingCiscoStart = false
-        native.updateCiscoTrust(rejected: false, state: .connected)
-        status(native, rejected: false)
-        print("PASS relay and Cisco failure presentation, rendered header, menu image, tooltip, stale replies and verified recovery")
+        print("PASS gateway certificate failure presentation, rendered header, menu image, tooltip, stale replies and verified recovery")
     }
 }

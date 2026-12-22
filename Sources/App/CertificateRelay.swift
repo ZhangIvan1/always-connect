@@ -77,7 +77,6 @@ final class CertificateRelay {
     private var silentHandshakes = 0
 
     enum RelayError: LocalizedError {
-        case unsupportedSystem
         case noIdentity
         case badAddress
         case unresolved
@@ -86,7 +85,6 @@ final class CertificateRelay {
 
         var errorDescription: String? {
             switch self {
-            case .unsupportedSystem: return "自建连接需要 macOS 15 或更新"
             case .noIdentity: return "钥匙串里没有可用的公司证书，请在设置里选择证书"
             case .badAddress: return "服务器地址无效"
             case .unresolved: return "解析不到网关地址，请检查网络"
@@ -227,7 +225,6 @@ final class CertificateRelay {
     /// addresses seen before) stands in when the name does not resolve
     /// right now (DNS points into a dead tunnel during a drop).
     func prepare(prefer: String? = nil, avoid: String? = nil, known: [String] = [], resolved: [String]? = nil) throws -> Prepared {
-        guard #available(macOS 15.0, *) else { throw RelayError.unsupportedSystem }
         let (identity, pin) = try Self.makeListenerIdentity()
         let resolved = resolved ?? Self.resolveAllIPv4(host, port: upstreamPort)
         guard let ip = Self.pick(resolved.isEmpty ? known : resolved, prefer: prefer, avoid: avoid)
@@ -315,12 +312,7 @@ final class CertificateRelay {
     private func watchNetwork() {
         // The physical network only: our own tunnel coming and going is
         // not a change of network (the relay itself needs macOS 15).
-        let monitor: NWPathMonitor
-        if #available(macOS 14.0, *) {
-            monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
-        } else {
-            monitor = NWPathMonitor()
-        }
+        let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
         monitor.pathUpdateHandler = { [weak self, weak monitor] _ in
             guard let self, let path = monitor?.currentPath, path.status == .satisfied else { return }
             let route = Pair.physicalRoute(path)
@@ -424,7 +416,6 @@ final class CertificateRelay {
     /// by the system's openssl, imported into memory only (never the
     /// keychain), files removed at once. Returns the openconnect pin
     /// (pin-sha256 of the public key).
-    @available(macOS 15.0, *)
     static func makeListenerIdentity() throws -> (sec_identity_t, String) {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("ac-relay-\(UUID().uuidString)")

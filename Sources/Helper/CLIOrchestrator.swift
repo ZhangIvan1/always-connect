@@ -277,15 +277,10 @@ final class CLIOrchestrator {
     func hasVerifiedTunnel(_ incident: UInt64) -> Bool { ac_oc_verified_tunnel(handle, incident) }
     func splitStatusJSON() -> String { NetworkGuard.take(ac_oc_split_status(handle)) ?? "{}" }
 
-    /// The connections page for this session (§28.7); `fallbackGateways`
-    /// when the session has none (a Cisco session).
-    func connectionsJSON(fallbackGateways: [String]) -> String {
-        NetworkGuard.take(ac_oc_connections_json(handle, fallbackGateways.joined(separator: ","))) ?? "[]"
-    }
+    /// The connections page for this session (§28.7).
+    func connectionsJSON() -> String { NetworkGuard.take(ac_oc_connections_json(handle)) ?? "[]" }
 
-    static func connectionsJSONWithoutEngine(gateways: [String]) -> String {
-        NetworkGuard.take(ac_oc_connections_json(nil, gateways.joined(separator: ","))) ?? "[]"
-    }
+    static func connectionsJSONWithoutEngine() -> String { NetworkGuard.take(ac_oc_connections_json(nil)) ?? "[]" }
 
     // MARK: - Without an engine
 
@@ -365,7 +360,7 @@ func ac_egress_config_valid(_ json: UnsafePointer<CChar>) -> Bool
 @_silgen_name("ac_oc_split_status") func ac_oc_split_status(_ e: OpaquePointer) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_oc_info") func ac_oc_info(_ e: OpaquePointer) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_oc_connections_json")
-func ac_oc_connections_json(_ e: OpaquePointer?, _ fallback: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+func ac_oc_connections_json(_ e: OpaquePointer?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_oc_redact") func ac_oc_redact(_ line: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_oc_local_network_held")
 private func ac_oc_local_network_held(_ support: UnsafePointer<CChar>) -> Bool

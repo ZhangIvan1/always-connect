@@ -218,7 +218,7 @@ fn tunnel_dns_import_fills_or_replaces_and_keeps_local_rules() {
 fn tunnel_dns_bad_parts_are_skipped_and_limits_hold() {
     let base = "[file]\nkind = \"alwaysconnect-share\"\nformat = 2\n[tunnel_dns]\n";
     let f = parse(&format!("{base}dns = {{ primary = \"not a server\", doh = false }}\n")).unwrap();
-    assert!(f.tunnel_dns.is_none() && f.skipped.iter().any(|s| s.contains("自建连接的 DNS")));
+    assert!(f.tunnel_dns.is_none() && f.skipped.iter().any(|s| s.contains("Cisco 的 DNS")));
     let f = parse(&format!("{base}dns = {{ primary = \"192.0.2.53\", doh = false }}\ncompany_domains = [\"ok.example\", \".Internal.\", \"bad domain\", \"192.0.2.1\", 3]\n")).unwrap();
     assert_eq!(f.tunnel_dns.unwrap().rules, vec!["ok.example", "domain:internal"]);
     assert_eq!(f.skipped.len(), 3);

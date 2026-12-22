@@ -100,7 +100,7 @@ struct EgressRuleDetail: View {
                     RouteDNSFields(draft: $dns, automatic: "隧道 DNS")
                 } footer: {
                     if !dns.automatic {
-                        Footnote("通过自建连接查询。网站走代理时使用对应代理的 DNS。")
+                        Footnote("经 Cisco 查询。网站走代理时使用对应代理的 DNS。")
                     }
                 }
 
@@ -169,7 +169,7 @@ struct EgressRuleDetail: View {
         .frame(width: 600, height: 560)
         .disabled(saving)
         .interactiveDismissDisabled(saving)
-        .onChange(of: input) { _ in
+        .onChange(of: input) {
             issues = []
             saveError = nil
         }

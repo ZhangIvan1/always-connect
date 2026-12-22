@@ -155,13 +155,9 @@ final class NetworkQuality: ObservableObject {
 
 extension HelperClient {
     /// The connected VPN's gateway "ip:port" (§一百一十二): the address the
-    /// relay pinned for the own connection, the one Cisco reported for Cisco.
+    /// relay pinned.
     func vpnGatewayEndpoint(server: String) -> String? {
         let target = GatewayAddress(CiscoProfiles.resolve(server))
-        if usesCisco {
-            guard let ip = ciscoGateway else { return nil }
-            return "\(ip):\(target?.port ?? 443)"
-        }
         if let live = relay?.gatewayEndpoint { return live }
         // The settings process has no relay: the address the session
         // pinned and remembered (§30.6).

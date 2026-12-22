@@ -163,7 +163,6 @@ const AT_MOST: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct State {
     uid: Option<u32>,
-    cisco_tunnel: String,
     pending: Option<Pending>,
     running: bool,
     next_owner: u64,
@@ -201,15 +200,6 @@ pub(crate) fn enable_for_user(uid: u32) {
     if uid != 0 && unsafe { libc::geteuid() } == 0 {
         state().lock().unwrap().uid.get_or_insert(uid);
     }
-}
-
-pub(crate) fn cisco_path(tunnel: &str) {
-    {
-        let mut state = state().lock().unwrap();
-        if state.cisco_tunnel == tunnel { return; }
-        state.cisco_tunnel = tunnel.to_owned();
-    }
-    request(CONNECTION);
 }
 
 /// Registers a split session's rules; the registration ends with the

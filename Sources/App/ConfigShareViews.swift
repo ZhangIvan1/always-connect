@@ -252,7 +252,7 @@ struct ShareExportSheet: View {
                     .toggleStyle(.checkbox)
                     .disabled(local.cisco.servers.isEmpty)
                 Toggle("通用开关 · 5 项", isOn: $general).toggleStyle(.checkbox)
-                Toggle("自建连接的 DNS", isOn: $tunnelDNS).toggleStyle(.checkbox)
+                Toggle("Cisco 的 DNS", isOn: $tunnelDNS).toggleStyle(.checkbox)
                     .disabled(local.tunnel_dns == nil)
             }
             Section {
@@ -418,7 +418,7 @@ struct ShareImportSheet: View {
         return part("direct", title: "分流直连", subtitle: added == 0 ? "文件里的你都有了" : sample,
                     symbol: "arrow.triangle.branch", color: SettingsTone.direct,
                     badge: badge.isEmpty ? "已都有" : badge.joined(separator: "  "), on: $direct, enabled: added > 0) {
-            RuleBox(title: "规则 · 命中的网站不走 Cisco（按网站分流时）", items: d.rules)
+            RuleBox(title: "规则 · 命中的网站不走 Cisco", items: d.rules)
             ForEach(d.groups, id: \.self) { g in RuleBox(title: "分组「\(g.name)」", items: g.rules) }
             if !d.exceptions.isEmpty { RuleBox(title: "例外 · 命中的照常走 Cisco", items: d.exceptions) }
         }
@@ -440,7 +440,7 @@ struct ShareImportSheet: View {
     }
 
     private func tunnelRow(_ dns: ConfigShare.Preview.Tunnel) -> some View {
-        part("tunnelDNS", title: "自建连接的 DNS", subtitle: dns.dns, symbol: "network",
+        part("tunnelDNS", title: "Cisco 的 DNS", subtitle: dns.dns, symbol: "network",
              color: SettingsTone.vpn, badge: dns.same ? "无需更改" : (dns.replaces ? "替换" : "设置"),
              on: $tunnelDNS, enabled: !dns.same) {
             Footnote("文件里的 DNS：\(dns.dns)")

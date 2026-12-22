@@ -3,7 +3,7 @@
 use super::{c_list, c_str, owned};
 use crate::direct_routes::{self, DirectRoutes};
 use crate::pf::{PfError, PfInput};
-use crate::{kill_switch, network_guard};
+use crate::network_guard;
 use std::ffi::{c_char, CString};
 use std::os::raw::c_int;
 use std::time::Duration;
@@ -90,7 +90,6 @@ pub extern "C" fn ac_pf_generate(
         gateway_ips: split_csv(&gateway_ips_csv),
         allow_networks: split_csv(&allow_networks_csv),
         allow_direct_egress: flags & 1 != 0,
-        allow_dns: flags & 2 != 0,
         dns_servers: split_csv(&dns_servers_csv),
         tunnel_dns_servers: Vec::new(),
         direct_table: flags & 4 != 0,
@@ -208,7 +207,7 @@ pub extern "C" fn ac_routes_networks_to_route(networks: *const c_char, attached:
     csv_out(&direct_routes::networks_to_route(&c_list(networks, ','), &ranges))
 }
 
-// MARK: - Network gate and Cisco kill switch (DESIGN.md §25.2, §32.12)
+// MARK: - Network gate (DESIGN.md §25.2, §32.12)
 
 fn guard() -> Option<std::sync::Arc<network_guard::Guard>> {
     network_guard::shared()
@@ -249,25 +248,23 @@ pub extern "C" fn ac_guard_new_own_holder() -> *mut c_char {
 /// Synchronous protected login using the cached or prepared gateway list.
 #[no_mangle]
 pub extern "C" fn ac_guard_login(holder: *const c_char, physical: *const c_char,
-    gateways: *const c_char, port: u32, cisco: u32, verify: u32) -> *mut c_char {
+    gateways: *const c_char, port: u32, verify: u32) -> *mut c_char {
     // 32-bit at the Swift boundary (DESIGN.md §79.5).
     let port = port as u16;
-    let cisco = cisco != 0;
     let verify = verify != 0;
     let (Some(guard), Some(holder)) = (guard(), c_str(holder)) else { return owned("后台服务尚未就绪".into()); };
-    let inputs = network_guard::Inputs::login(&c_str(physical).unwrap_or_default(), c_list(gateways, ','), port, cisco);
+    let inputs = network_guard::Inputs::login(&c_str(physical).unwrap_or_default(), c_list(gateways, ','), port);
     let result = guard.install_login(&holder, &inputs).and_then(|()| if verify { guard.verify_login(&holder) } else { Ok(()) });
     result.err().map(owned).unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
 pub extern "C" fn ac_guard_arm_login_deadline(holder: *const c_char, physical: *const c_char,
-    port: u32, cisco: u32, deadline: u64) -> u64 {
+    port: u32, deadline: u64) -> u64 {
     // 32-bit at the Swift boundary (DESIGN.md §79.5).
     let port = port as u16;
-    let cisco = cisco != 0;
     let (Some(guard), Some(holder), Some(physical)) = (guard(), c_str(holder), c_str(physical)) else { return 0; };
-    guard.arm_login_deadline(&holder, &physical, port, cisco, deadline)
+    guard.arm_login_deadline(&holder, &physical, port, deadline)
 }
 
 #[no_mangle]
@@ -430,25 +427,6 @@ pub extern "C" fn ac_guard_text(connected: u32, inputs: *const c_char) -> *mut c
         .unwrap_or(std::ptr::null_mut())
 }
 
-fn kill_switch() -> Option<std::sync::Arc<kill_switch::KillSwitch>> {
-    guard().map(kill_switch::shared)
-}
-
-/// The Cisco kill switch: mode 0 off, 1 connected, 2 blocking. Empty
-/// string = applied; else the panel's red pf line.
-#[no_mangle]
-pub extern "C" fn ac_ks_set(mode: c_int, tunnel_if: *const c_char, gateways: *const c_char, ok: *mut bool) -> *mut c_char {
-    let Some(ks) = kill_switch() else { return owned("pf 兜底未生效".into()) };
-    let tunnel = c_str(tunnel_if).unwrap_or_default();
-    let (applied, message) = ks.set(mode, &tunnel, &c_list(gateways, ','));
-    // The App still reports the real tunnel when its guard is disabled.
-    crate::reroute::cisco_path(&tunnel);
-    if !ok.is_null() {
-        unsafe { *ok = applied };
-    }
-    owned(message)
-}
-
 #[no_mangle]
 pub extern "C" fn ac_reroute_enable(uid: u32) {
     crate::reroute::enable_for_user(uid);
@@ -462,35 +440,6 @@ pub extern "C" fn ac_reroute_drop_protection_changed() {
 #[no_mangle]
 pub extern "C" fn ac_reroute_status() -> *mut c_char {
     owned(serde_json::json!({ "reroute": crate::reroute::status_value() }).to_string())
-}
-
-#[no_mangle]
-pub extern "C" fn ac_ks_refresh_allow_networks() {
-    if let Some(ks) = kill_switch() {
-        ks.refresh_allow_networks();
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn ac_ks_is_off() -> bool {
-    kill_switch().map_or(true, |k| k.is_off())
-}
-
-/// "tunnel|gw,gw|physical" while armed, else null.
-#[no_mangle]
-pub extern "C" fn ac_ks_snapshot() -> *mut c_char {
-    kill_switch()
-        .and_then(|k| k.snapshot())
-        .map(|(t, g, p)| owned(format!("{}|{}|{}", t, g.join(","), p)))
-        .unwrap_or(std::ptr::null_mut())
-}
-
-#[no_mangle]
-pub extern "C" fn ac_ks_disarm() {
-    if let Some(k) = kill_switch() {
-        k.disarm();
-    }
-    crate::reroute::cisco_path("");
 }
 
 #[no_mangle]

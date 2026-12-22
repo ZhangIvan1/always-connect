@@ -96,7 +96,7 @@ pub fn export(req: &ExportRequest) -> ExportResult {
     }
 
     if let Some(tunnel) = tunnel {
-        t.push_str("\n# 自建连接的 DNS（设置 → 连接）：rules 匹配的网站使用隧道 DNS\n[tunnel_dns]\n");
+        t.push_str("\n# Cisco 的 DNS（设置 → 连接）：rules 匹配的网站使用隧道 DNS\n[tunnel_dns]\n");
         write_dns(&mut t, Some(&tunnel.dns));
         t.push_str(&format!("rules = {}\n", array(&tunnel.rules)));
     }
@@ -105,7 +105,7 @@ pub fn export(req: &ExportRequest) -> ExportResult {
         let (plain, groups): (Vec<&Site>, Vec<&Site>) =
             local.direct_sites.iter().partition(|s| s.domains.len() == 1 && s.domains[0] == s.name);
         let rules: Vec<String> = plain.iter().map(|s| s.name.clone()).collect();
-        t.push_str("\n# 分流直连（按网站分流时）：rules 命中的网站不走 Cisco；exceptions 是例外，命中的照常走 Cisco。\n");
+        t.push_str("\n# 分流直连：rules 命中的网站不走 Cisco；exceptions 是例外，命中的照常走 Cisco。\n");
         t.push_str("# 三类名单的规则写法都和 App 里的规则框相同。\n[split.direct]\n");
         t.push_str(&format!("rules = {}\n", array(&rules)));
         t.push_str(&format!("exceptions = {}\n", array(&local.direct_exceptions)));

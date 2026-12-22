@@ -147,14 +147,10 @@ impl Engine {
     }
 
     /// The connections page for this session (§28.7).
-    pub fn connections_json(&self, fallback_gateways: &[String]) -> String {
+    pub fn connections_json(&self) -> String {
         let c = self.shared.core.lock().unwrap();
-        let mut gateways = c.last_pf.as_ref().map(|p| p.1.clone()).unwrap_or_default();
-        if gateways.is_empty() {
-            gateways = fallback_gateways.to_vec();
-        }
         let context = crate::connections::Context {
-            gateway_ips: gateways,
+            gateway_ips: c.last_pf.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
             direct_addresses: self.shared.routes.addresses(),
             direct_networks: c.direct_networks(),
             names: c.forwarder.as_ref(),

@@ -1,8 +1,8 @@
 //! The network gate (DESIGN.md §25.2, §25.8, §30.1; moved from Swift to
 //! Rust in §32.12): the only code that writes pf.
 //!
-//! - Holders (the Cisco kill switch, an own-connection engine) only ask:
-//!   `apply` a set, or `release` theirs. A replaced engine is stale: its
+//! - Holders (one per connection engine) only ask: `apply` a set, or
+//!   `release` theirs. A replaced engine is stale: its
 //!   late applies and releases are ignored (holder "own:<generation>").
 //! - One record on disk (guard.json): this boot's session id, the pf
 //!   enable token, the holder and the inputs. A restart in the same boot
@@ -38,7 +38,6 @@ pub const ANCHOR: &str = "com.apple/300.AlwaysConnect";
 /// Budget for the whole-table fallback of the pre-login cleanup (§94.2).
 const OLD_STATE_FLUSH_LIMIT: Duration = Duration::from_secs(3);
 pub const DIRECT_TABLE: &str = "ac_direct";
-pub const CISCO_HOLDER: &str = "cisco";
 
 pub mod reason {
     pub const USER: &str = "user";
@@ -54,8 +53,6 @@ pub struct Inputs {
     pub gateway_ips: Vec<String>,
     pub physical_if: String,
     pub allow_networks: Vec<String>,
-    #[serde(rename = "allowDNS")]
-    pub allow_dns: bool,
     /// Port 53 passes to these only (plan v2, §25.8).
     #[serde(rename = "localDNSServers", default)]
     pub local_dns_servers: Vec<String>,
@@ -70,8 +67,6 @@ pub struct Inputs {
     pub block_direct: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_port: Option<u16>,
-    #[serde(rename = "loginUDP", default)]
-    pub login_udp: bool,
     /// Valid only for a live socket. Crash recovery starts with the ordinary login policy.
     #[serde(skip)]
     pub negotiated_flow: Option<crate::relay::DatagramFlow>,
@@ -80,9 +75,9 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    pub fn login(physical: &str, gateways: Vec<String>, port: u16, udp: bool) -> Self {
+    pub fn login(physical: &str, gateways: Vec<String>, port: u16) -> Self {
         Self { physical_if: physical.to_owned(), gateway_ips: gateways, allow_networks: login_networks(physical, &[]),
-            login_port: Some(port), login_udp: udp, strict_dns: true, ..Self::default() }
+            login_port: Some(port), strict_dns: true, ..Self::default() }
     }
 }
 
@@ -129,7 +124,7 @@ pub struct Record {
 
 impl Record {
     pub(crate) fn blocks_own(&self) -> bool {
-        self.holder != CISCO_HOLDER && !self.connected
+        !self.connected
     }
 }
 
@@ -162,11 +157,21 @@ pub fn is_ip(s: &str) -> bool {
     s.parse::<std::net::IpAddr>().is_ok()
 }
 
+/// IPv4 "a.b.c.d/n" (as the App's isValidCIDR: four numbers 0-255, n 0-32).
+pub fn is_cidr(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.len() != 2 || !parts[1].parse::<u32>().is_ok_and(|b| b <= 32) {
+        return false;
+    }
+    let octets: Vec<&str> = parts[0].split('.').collect();
+    octets.len() == 4 && octets.iter().all(|o| o.parse::<u32>().is_ok_and(|n| n <= 255))
+}
+
 /// The anchor text for a set (core/src/pf.rs), or None when refused.
 pub fn text(connected: bool, i: &Inputs) -> Option<String> {
     let proxy = crate::split_proxy::tunnel::active_name();
     if let Some(port) = i.login_port.filter(|_| !connected && i.tunnel_if.is_empty()) {
-        return pf::login_rules_with_proxy(&i.physical_if, &i.gateway_ips, port, i.login_udp, &i.allow_networks, i.negotiated_flow.as_ref(), proxy.as_deref());
+        return pf::login_rules_with_proxy(&i.physical_if, &i.gateway_ips, port, &i.allow_networks, i.negotiated_flow.as_ref(), proxy.as_deref());
     }
     // As the comma-separated C call did: entries trimmed, empty ones dropped.
     let clean = |v: &Vec<String>| -> Vec<String> {
@@ -178,7 +183,6 @@ pub fn text(connected: bool, i: &Inputs) -> Option<String> {
         gateway_ips: clean(&i.gateway_ips),
         allow_networks: clean(&i.allow_networks),
         allow_direct_egress: connected,
-        allow_dns: i.allow_dns,
         dns_servers: clean(&i.local_dns_servers),
         tunnel_dns_servers: clean(&i.tunnel_dns_servers),
         direct_table: i.direct_table,
@@ -474,9 +478,7 @@ impl Guard {
         if Self::is_stale(&state, holder) { return Err("连接请求已过期".into()); }
         self.clear_login_deadline(&mut state);
         let mut next = inputs.clone();
-        if holder != CISCO_HOLDER {
-            next.allow_networks = login_networks(&inputs.physical_if, &state.login_networks);
-        }
+        next.allow_networks = login_networks(&inputs.physical_if, &state.login_networks);
         next.login_generation = state.own_generation;
         if let Some(error) = self.apply_locked(&mut state, holder, false, &next) { return Err(error); }
         Ok(())
@@ -486,7 +488,7 @@ impl Guard {
     pub(crate) fn update_login_networks(self: &Arc<Self>, rules: &str) -> Option<String> {
         let networks = static_login_networks(rules);
         let mut state = self.state.lock().unwrap();
-        if let Some(task) = state.login_deadline.as_mut().filter(|task| task.holder != CISCO_HOLDER) {
+        if let Some(task) = state.login_deadline.as_mut() {
             task.update_networks(&networks);
         }
         state.login_networks = networks;
@@ -494,8 +496,7 @@ impl Guard {
         // login allowlist. A split connection's tunnel set also blocks and
         // keeps its login port; its allowlist comes from the engine (§115).
         let Some(record) = state.record.as_ref().filter(|record| {
-            !record.connected && record.holder != CISCO_HOLDER && record.inputs.login_port.is_some()
-                && record.inputs.tunnel_if.is_empty()
+            !record.connected && record.inputs.login_port.is_some() && record.inputs.tunnel_if.is_empty()
         }) else { return None };
         let allow_networks = login_networks(&record.inputs.physical_if, &state.login_networks);
         if record.inputs.allow_networks == allow_networks { return None; }
@@ -510,7 +511,7 @@ impl Guard {
             // still allowed by the new policy and never flush them all here.
             let deadline = Instant::now() + Duration::from_secs(2);
             let policy = crate::pf_verify::BlockingPolicy::new(&next.physical_if, &next.gateway_ips,
-                next.login_port.unwrap(), next.login_udp, &next.allow_networks);
+                next.login_port.unwrap(), &next.allow_networks);
             policy.and_then(|policy| crate::pf_verify::clear_states(&policy, |args| state.pf.audit(args, deadline)))
                 .err().map(|_| "放行规则已更新，旧连接清理未确认".to_owned())
         } else { None };
@@ -539,7 +540,7 @@ impl Guard {
         let mut state = self.state.lock().unwrap();
         let Some(record) = state.record.as_ref() else { return false; };
         if !state.owner_present || record.holder != holder || Self::is_stale(&state, holder) || record.connected ||
-            !record.inputs.tunnel_if.is_empty() || record.inputs.login_port.is_none() || record.inputs.login_udp {
+            !record.inputs.tunnel_if.is_empty() || record.inputs.login_port.is_none() {
             return false;
         }
         if record.inputs.negotiated_flow.as_ref() == Some(flow) { return true; }
@@ -589,7 +590,7 @@ impl Guard {
         crate::pf_verify::verify_rule_chain(|args| state.pf.audit(args, deadline))
             .map_err(|_| "防火墙调用顺序未确认，已停止登录")?;
         let policy = crate::pf_verify::BlockingPolicy::new(&inputs.physical_if, &inputs.gateway_ips,
-            inputs.login_port.unwrap(), inputs.login_udp, &inputs.allow_networks).map_err(|_| "登录保护规则无效")?;
+            inputs.login_port.unwrap(), &inputs.allow_networks).map_err(|_| "登录保护规则无效")?;
         // Exact cleanup first: it keeps allowed LAN and gateway states. When
         // it cannot finish (unfamiliar rows such as a VM's NAT, ambiguous
         // address pairs, a short deadline), clear the whole table outside
@@ -624,17 +625,6 @@ impl Guard {
 
     fn clear_old_state_notice(&self) {
         *self.old_state_notice.lock().unwrap() = None;
-    }
-
-    pub fn apply_cisco_if_held(self: &Arc<Self>, expected: &Inputs, connected: bool, inputs: &Inputs) -> Result<(), String> {
-        let mut state = self.state.lock().unwrap();
-        if self.deadline_owns_rules(&state) || !state.record.as_ref().is_some_and(|r| r.holder == CISCO_HOLDER && r.inputs == *expected) {
-            return Err("连接请求已过期".into());
-        }
-        let mut next = inputs.clone();
-        next.login_generation = expected.login_generation;
-        if let Some(error) = self.apply_locked(&mut state, CISCO_HOLDER, connected, &next) { return Err(error); }
-        Ok(())
     }
 
     /// Load the connected or blocking set for `holder`. None on success
@@ -757,11 +747,11 @@ impl Guard {
             .then(||current.inputs.clone())
     }
 
-    /// The App's networks changed while a non-Cisco set is held.
+    /// The App's networks changed while a set is held.
     pub fn update_held_allow_networks(self:&Arc<Self>, networks: &[String]) {
         let mut s = self.state.lock().unwrap();
         let Some(mut current) = s.record.clone() else { return };
-        if current.holder == CISCO_HOLDER || current.inputs.login_port.is_some() || current.inputs.allow_networks == networks {
+        if current.inputs.login_port.is_some() || current.inputs.allow_networks == networks {
             return;
         }
         current.inputs.allow_networks = networks.to_vec();
@@ -770,11 +760,11 @@ impl Guard {
 
     /// The gateway resolver runs before a replacement engine exists. Refresh
     /// only its root DNS whitelist from current physical system facts; never
-    /// relax the blocking policy or change Cisco's configuration.
+    /// relax the blocking policy.
     pub fn refresh_bootstrap_dns(self:&Arc<Self>, physical: &str, servers: &[String]) -> bool {
         let mut s = self.state.lock().unwrap();
         let Some(mut current) = s.record.clone() else { return true };
-        if current.holder == CISCO_HOLDER || current.inputs.login_port.is_some() || !(current.inputs.strict_dns || current.inputs.direct_table) { return true; }
+        if current.inputs.login_port.is_some() || !(current.inputs.strict_dns || current.inputs.direct_table) { return true; }
         if s.active_own.as_deref()==Some(current.holder.as_str())&&!Self::is_stale(&s,&current.holder) {
             return current.inputs.physical_if==physical&&current.inputs.local_dns_servers==servers;
         }
@@ -926,7 +916,7 @@ impl Guard {
         // No owner yet and the tunnel's fate unknown: fail closed.
         if let Some(port) = saved.inputs.login_port {
             s.own_generation = s.own_generation.max(saved.inputs.login_generation);
-            saved.inputs = Inputs::login(&saved.inputs.physical_if, saved.inputs.gateway_ips.clone(), port, saved.inputs.login_udp);
+            saved.inputs = Inputs::login(&saved.inputs.physical_if, saved.inputs.gateway_ips.clone(), port);
             saved.inputs.login_generation = s.own_generation;
             saved.connected = false;
             saved.direct = None;
@@ -1119,7 +1109,7 @@ esac
         let rules = || std::fs::read_to_string(dir.path().join("rules")).unwrap();
         assert_eq!(guard.update_login_networks("directnet:198.51.100.0/24"), None);
         let holder = guard.new_own_holder();
-        let inputs = Inputs::login("en0", vec!["192.0.2.1".into()], 443, false);
+        let inputs = Inputs::login("en0", vec!["192.0.2.1".into()], 443);
         guard.install_login(&holder, &inputs).unwrap();
         let original = guard.held_record().unwrap();
         assert!(rules().contains("to 198.51.100.0/24 no state"));
@@ -1140,13 +1130,6 @@ esac
         assert_eq!(guard.update_login_networks(""), None);
         assert!(!rules().contains("to 203.0.113."));
         assert_eq!(count(), 3);
-
-        let cisco = Inputs::login("en0", inputs.gateway_ips, 443, true);
-        guard.install_login(CISCO_HOLDER, &cisco).unwrap();
-        let original = guard.held_record().unwrap();
-        assert_eq!(guard.update_login_networks(updated), None);
-        assert_eq!(guard.held_record(), Some(original));
-        assert_eq!(count(), 4);
     }
 
     #[test]
@@ -1193,7 +1176,7 @@ if [ -f "$d/fail" ] && [ "$*" = '-a com.apple/301.AlwaysConnectProxy -F rules' ]
         let guard = Arc::new(Guard::new(Settings { support_dir: dir.clone(), boot: Some("B1".into()),
             grace: Duration::from_secs(120), pfctl: Some(tool.to_string_lossy().into()) }));
         let inputs = Inputs { tunnel_if: "utun5".into(), gateway_ips: vec!["198.51.100.1".into()],
-            physical_if: "en0".into(), allow_networks: vec![], allow_dns: false, local_dns_servers: vec![], tunnel_dns_servers:vec![], direct_table: true, strict_dns: false, block_direct: false, ..Inputs::default() };
+            physical_if: "en0".into(), allow_networks: vec![], local_dns_servers: vec![], tunnel_dns_servers:vec![], direct_table: true, strict_dns: false, block_direct: false, ..Inputs::default() };
         let holder = guard.new_own_holder();
         assert!(guard.apply(&holder, false, &inputs).is_none());
         assert!(guard.add_direct(&["203.0.113.9".into()]));
@@ -1219,13 +1202,58 @@ if [ -f "$d/fail" ] && [ "$*" = '-a com.apple/301.AlwaysConnectProxy -F rules' ]
         std::fs::set_permissions(&tool,std::fs::Permissions::from_mode(0o700)).unwrap();
         let settings=||Settings{support_dir:dir.clone(),boot:Some("B1".into()),grace:Duration::from_secs(120),pfctl:Some(tool.to_string_lossy().into())};
         let guard=Arc::new(Guard::new(settings()));guard.owner_attached();let holder=guard.new_own_holder();
-        let inputs=Inputs{tunnel_if:"utun5".into(),gateway_ips:vec!["198.51.100.1".into()],physical_if:"en0".into(),allow_networks:vec![],allow_dns:false,local_dns_servers:vec![],tunnel_dns_servers:vec![],direct_table:true,strict_dns:true,block_direct:false,..Inputs::default()};
+        let inputs=Inputs{tunnel_if:"utun5".into(),gateway_ips:vec!["198.51.100.1".into()],physical_if:"en0".into(),allow_networks:vec![],local_dns_servers:vec![],tunnel_dns_servers:vec![],direct_table:true,strict_dns:true,block_direct:false,..Inputs::default()};
         assert!(guard.apply(&holder,false,&inputs).is_none());assert!(guard.add_direct(&["203.0.113.9".into()]));
         let recovered=Arc::new(Guard::new(settings()));recovered.adopt_at_start();recovered.owner_attached();
         assert!(recovered.is_holding());assert!(recovered.held().unwrap().1.block_direct);
         assert!(!recovered.expected_rules().unwrap().contains("pass out quick to <ac_direct>"));
         assert_eq!(recovered.direct_addresses(),vec!["203.0.113.9"]);
         recovered.release(None,reason::USER);std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_hold_left_by_the_retired_native_engine_is_adopted_and_can_always_be_released() {
+        // Versions before §124 held the network as "cisco" (a kill switch for
+        // Cisco's own client) and wrote two fields that no longer exist.
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("pfctl-stub");
+        std::fs::write(&tool, r#"#!/bin/sh
+d=$(dirname "$0")
+case "$*" in
+    -E) echo "Token: 42" >&2 ;;
+    *" -f -") cat > "$d/rules" ;;
+    *"-F rules") : > "$d/rules" ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let rules = || std::fs::read_to_string(dir.path().join("rules")).unwrap();
+        let start = || {
+            std::fs::write(dir.path().join("guard.json"), r#"{"bootSession":"B1","token":"7","holder":"cisco","connected":true,
+                "inputs":{"tunnelIf":"utun9","gatewayIps":["198.51.100.7"],"physicalIf":"en0","allowNetworks":[],"allowDNS":true,
+                "loginPort":443,"loginUDP":true,"loginGeneration":3}}"#).unwrap();
+            let guard = Arc::new(Guard::new(Settings { support_dir: dir.path().to_owned(), boot: Some("B1".into()),
+                grace: Duration::from_secs(120), pfctl: Some(tool.to_string_lossy().into_owned()) }));
+            guard.adopt_at_start();
+            guard.owner_attached();
+            guard
+        };
+        // Fail closed first: no tunnel of the old client, no open DNS, TCP to the gateway only.
+        let guard = start();
+        assert!(guard.is_holding() && guard.is_blocking_own());
+        assert!(rules().contains("proto tcp to 198.51.100.7 port 443 no state"));
+        assert!(rules().ends_with("block drop out quick all\n") && !rules().contains("utun9"));
+        // The user's "restore the direct network" lets go of it.
+        guard.release(None, reason::USER);
+        assert!(!guard.is_holding() && rules().is_empty());
+        assert!(!dir.path().join("guard.json").exists());
+        // A new connection takes it over and can release it as its own.
+        let guard = start();
+        let holder = guard.new_own_holder();
+        guard.install_login(&holder, &Inputs::login("en0", vec!["192.0.2.1".into()], 443)).unwrap();
+        assert_eq!(guard.holder().as_deref(), Some(holder.as_str()));
+        assert!(!rules().contains("198.51.100.7"));
+        guard.release(Some(&holder), reason::USER);
+        assert!(!guard.is_holding() && rules().is_empty());
     }
 
     #[test]
@@ -1236,7 +1264,7 @@ if [ -f "$d/fail" ] && [ "$*" = '-a com.apple/301.AlwaysConnectProxy -F rules' ]
         assert_eq!(r.inputs.local_dns_servers, Vec::<String>::new());
         assert!(!r.inputs.direct_table && r.direct.is_none() && r.token.as_deref() == Some("10088"));
         let json = serde_json::to_string(&r).unwrap();
-        assert!(json.contains("\"allowDNS\":true") && json.contains("\"localDNSServers\":[]") && json.contains("\"bootSession\":\"B\""));
+        assert!(!json.contains("allowDNS") && json.contains("\"localDNSServers\":[]") && json.contains("\"bootSession\":\"B\""));
         assert_eq!(Pfctl::parse_token("No ALTQ support in kernel\nToken : 10093\n").as_deref(), Some("10093"));
         assert!(is_ip("2001:db8::5") && is_ip("203.0.113.1") && !is_ip("not-an-ip"));
     }

@@ -439,7 +439,7 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
         // The DNS barrier precedes the tunnel passes: other tunnels keep their
         // ordinary traffic, not their port-53 DNS (§61.2). Say so.
         let dns_barrier=expected.rules.as_deref().is_some_and(|r|r.contains("block drop out quick proto { udp tcp } to any port 53"));
-        let detail=if dns_barrier {"其他隧道的普通流量保留兼容放行，但它们的 DNS（53 端口）被按网站分流的 DNS 保护拦截；本项目不接管其他 VPN，不承诺整机唯一出口"}
+        let detail=if dns_barrier {"其他隧道的普通流量保留兼容放行，但它们的 DNS（53 端口）被分流的 DNS 保护拦截；本项目不接管其他 VPN，不承诺整机唯一出口"}
             else {"保留其他隧道的兼容放行；本项目不接管其他 VPN，不承诺整机唯一出口"};
         let mut compatibility=Item::new("protection.peer_tunnels", "其他 VPN 隧道兼容", pf.ok && !other_tunnel, detail);
         compatibility.informational=true;result.push(compatibility);
@@ -518,18 +518,6 @@ pub fn run(expected: &Expected) -> Vec<Item> {
     })
 }
 
-pub(crate) fn cisco_expected(inputs: &crate::network_guard::Inputs) -> Expected {
-    Expected {
-        tunnel: (!inputs.tunnel_if.is_empty()).then(|| inputs.tunnel_if.clone()),
-        physical: inputs.physical_if.clone(),
-        vpn_gateways: inputs.gateway_ips.iter().take(1).cloned().collect(),
-        rules: crate::network_guard::text(!inputs.tunnel_if.is_empty(), inputs),
-        protection: true,
-        epoch: inputs.login_generation,
-        ..Expected::default()
-    }
-}
-
 pub(crate) fn held_own_expected(record: &crate::network_guard::Record) -> Option<Expected> {
     if !record.blocks_own() {
         return None;
@@ -547,76 +535,11 @@ pub(crate) fn held_own_expected(record: &crate::network_guard::Record) -> Option
     })
 }
 
-fn run_cisco_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Output) -> Vec<Item> {
-    if expected.tunnel.is_none() && expected.protection {
-        return run_with(expected, exec);
-    }
-    let mut get = |path: &str, args: &[&str]| exec(path, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-    let mut rows = Vec::new();
-    if let Some(tunnel) = expected.tunnel.as_deref() {
-        let default = get("/sbin/route", &["-n", "get", "default"]);
-        let detail = if !default.ok { "未能读取 IPv4 默认路由" }
-            else if interface(&default.text) == Some(tunnel) { "IPv4 默认路由使用 Cisco 隧道" }
-            else { "IPv4 默认路由使用其他网卡，特定网站仍按 Cisco 分流策略处理" };
-        rows.push(Item::new("connection.default_route", "IPv4 默认路由", false, detail).info());
-        let scoped = get("/sbin/route", &["-n", "get", "-ifscope", tunnel, "default"]);
-        rows.push(Item::new("connection.bound_route", "Cisco 隧道路由", false,
-            if scoped.ok && interface(&scoped.text) == Some(tunnel) { "存在限定在当前隧道的默认路由" }
-            else { "未查到限定在当前隧道的默认路由，Cisco 可能只路由部分目的地" }).info());
-        let gateway_ok = !expected.physical.is_empty() && !expected.vpn_gateways.is_empty()
-            && expected.vpn_gateways.iter().all(|gateway| {
-                let route = get("/sbin/route", &["-n", "get", gateway]);
-                route.ok && interface(&route.text) == Some(expected.physical.as_str())
-            });
-        rows.push(Item::new("connection.gateway", "网关经当前物理口直连", gateway_ok, "核对 Cisco 当前网关的路由"));
-    } else {
-        rows.push(Item::new("connection.tunnel", "Cisco 隧道", false, "后台服务没有已确认的隧道快照").info());
-    }
-    if expected.protection {
-        let enabled = get("/sbin/pfctl", &["-s", "info"]);
-        let loaded = get("/sbin/pfctl", &["-a", crate::pf::ANCHOR, "-s", "rules"]);
-        let actual = loaded.ok.then(|| expand_loaded_tables(&loaded.text, crate::pf::ANCHOR, &mut get)).flatten();
-        let matched = actual.as_deref().map(|actual| expected.rules.as_deref()
-            .is_some_and(|expected| !actual.trim().is_empty() && canonical_rules(actual) == canonical_rules(expected)));
-        let verdict = all_observed(&[pf_enabled(&enabled), matched, anchor_verdict(&anchor_chain(&mut get))]);
-        let detail = match verdict {
-            Some(true) => "已核对当前规则和调用链",
-            Some(false) => "防火墙启用状态、已加载规则或调用链未通过核对",
-            None => "未能完整读取防火墙启用状态、规则或调用链",
-        };
-        rows.push(Item::observed("protection.rules", "Cisco 断线保护规则", verdict, detail));
-    }
-    rows.push(Item::new("split.direct_table", "Cisco 分流", false, "路由和直连名单由 Cisco 管理").info());
-    let dns = get("/usr/sbin/scutil", &["--dns"]);
-    let count = dns.text.lines().map(str::trim).filter(|line| line.starts_with("nameserver["))
-        .filter_map(|line| line.split_once(':').map(|(_, address)| address.trim()))
-        .collect::<BTreeSet<_>>().len();
-    let detail = match (dns.ok, count) {
-        (true, 1..) => format!("DNS 由 Cisco 管理，系统当前报告 {count} 个解析地址"),
-        _ => "DNS 由 Cisco 管理，未读到系统解析地址".into(),
-    };
-    rows.push(Item::new("dns.cisco", "Cisco DNS", false, detail).info());
-    rows
-}
-
-pub(crate) fn run_cisco(expected: &Expected) -> Vec<Item> {
+/// No engine runs and nothing is held: the Mac is on its own network.
+pub(crate) fn run_idle() -> Vec<Item> {
     use crate::leak_probe::Mode;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    std::thread::scope(|scope| {
-        let active = (expected.tunnel.is_some() || !expected.protection).then(|| scope.spawn(||
-            active_probe(Mode::Cisco, expected.physical.clone(), Vec::new())));
-        let mut rows = run_cisco_with(expected, |p, a| read_system(p, a, deadline));
-        if let Some(active) = active {
-            let mut probes = crate::leak_probe::mode_items(Mode::Cisco, active.join().ok().flatten().as_ref(), false);
-            if expected.physical.is_empty() {
-                if let Some(row) = probes.iter_mut().find(|row| row.id == "probe.ipv6") {
-                    row.detail = "当前 Cisco 快照缺少物理网卡，未核对 IPv6".into();
-                }
-            }
-            rows.extend(probes);
-        }
-        rows
-    })
+    let report = active_probe(Mode::Idle, String::new(), Vec::new());
+    crate::leak_probe::mode_items(Mode::Idle, report.as_ref(), false)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -873,7 +796,7 @@ mod tests {
     }
 
     fn expected() -> Expected {
-        let rules = crate::pf::generate(&crate::pf::PfInput { tunnel_if:"utun5".into(), physical_if:"en0".into(), gateway_ips:vec!["203.0.113.1".into()], allow_networks:vec!["192.168.0.0/16".into()], allow_direct_egress:false, allow_dns:false, dns_servers:vec!["192.168.1.1".into()],tunnel_dns_servers:vec!["10.1.1.1".into()],direct_table:true,strict_dns:false,block_direct:false }).unwrap();
+        let rules = crate::pf::generate(&crate::pf::PfInput { tunnel_if:"utun5".into(), physical_if:"en0".into(), gateway_ips:vec!["203.0.113.1".into()], allow_networks:vec!["192.168.0.0/16".into()], allow_direct_egress:false, dns_servers:vec!["192.168.1.1".into()],tunnel_dns_servers:vec!["10.1.1.1".into()],direct_table:true,strict_dns:false,block_direct:false }).unwrap();
         Expected { route_error:None,attached:vec![(0xC0A8_0100,0xC0A8_01FF)],tunnel:Some("utun5".into()),dns_interface:Some("utun5".into()),physical:"en0".into(),gateway:Some("192.168.1.1".into()),vpn_gateways:vec!["203.0.113.1".into()],dns:vec!["10.1.1.1".into()],split:true,protection:true,rules:Some(rules),direct:vec!["198.51.100.9".into()],routes:vec!["198.51.100.9".into()],error:None,epoch:1,local_dns:vec![] }
     }
 
@@ -882,7 +805,7 @@ mod tests {
         use crate::network_guard::{Inputs, Record};
         let record = Record {
             boot_session: "test".into(), token: None, holder: "own:1".into(), connected: false,
-            inputs: Inputs::login("en0", vec!["192.0.2.1".into()], 443, false), direct: None,
+            inputs: Inputs::login("en0", vec!["192.0.2.1".into()], 443), direct: None,
         };
         let expected = held_own_expected(&record).unwrap();
         let read = |path: &str, args: &[String]| {
@@ -901,9 +824,6 @@ mod tests {
         });
         assert!(!disabled.iter().find(|row| row.id == "protection.ipv6").unwrap().passed);
         assert!(held_own_expected(&Record { connected: true, ..record.clone() }).is_none());
-        assert!(held_own_expected(&Record { holder: crate::network_guard::CISCO_HOLDER.into(), ..record }).is_none());
-        let idle = run_cisco_with(&Expected::default(), |_, _| Output::default());
-        assert!(idle.iter().all(|row| !row.id.starts_with("protection.")));
     }
 
     fn fixture(e:&Expected, path:&str,args:&[String]) -> Output {
@@ -964,33 +884,6 @@ mod tests {
         let info = rows.iter().find(|row| row.id == "protection.pf").unwrap();
         assert!(!rules.passed && !rules.warning);
         assert!(!info.passed && info.warning);
-    }
-
-    #[test]
-    fn cisco_snapshot_checks_rules_even_when_split_and_does_not_expose_resolvers() {
-        let inputs = crate::network_guard::Inputs {
-            tunnel_if: "utun5".into(), gateway_ips: vec!["203.0.113.1".into()],
-            physical_if: "en0".into(), allow_dns: true, ..Default::default()
-        };
-        let expected = cisco_expected(&inputs);
-        let run = |enabled: bool, default_is_tunnel: bool| run_cisco_with(&expected, |path, args| {
-            if args == ["-n", "get", "default"] && !default_is_tunnel {
-                return Output { ok: true, text: "interface: en0".into() };
-            }
-            if path.ends_with("scutil") {
-                return Output { ok: true, text: "resolver #1\n nameserver[0] : 192.0.2.53".into() };
-            }
-            if args == ["-s", "info"] && !enabled {
-                return Output { ok: true, text: "Status: Disabled".into() };
-            }
-            fixture(&expected, path, args)
-        });
-        let good = run(true, false);
-        assert!(good.iter().find(|row| row.id == "connection.default_route").unwrap().informational);
-        assert!(good.iter().find(|row| row.id == "protection.rules").unwrap().passed);
-        assert!(good.iter().find(|row| row.id == "dns.cisco").unwrap().informational);
-        assert!(!serde_json::to_string(&good).unwrap().contains("192.0.2.53"));
-        assert!(!run(false, true).iter().find(|row| row.id == "protection.rules").unwrap().passed);
     }
 
     #[test]
@@ -1142,7 +1035,7 @@ mod tests {
     #[test]
     fn login_rules_print_unchanged_without_the_pf_optimizer() {
         use std::io::Write;
-        let rules = crate::pf::login_rules("en0", &["192.168.127.254".into()], 55178, false,
+        let rules = crate::pf::login_rules("en0", &["192.168.127.254".into()], 55178,
                                            &["192.168.127.0/24".into()]).unwrap();
         let dry = |optimizer: &[&str]| {
             let mut child = crate::child_io::spawn(Command::new("/sbin/pfctl").args(["-n", "-v"]).args(optimizer)
@@ -1172,7 +1065,7 @@ mod tests {
             physical_if: "en0".into(), tunnel_if: "utun5".into(),
             gateway_ips: vec!["203.0.113.1".into(), "2001:db8::1".into()],
             allow_networks: vec!["192.0.2.0/25".into(), "192.0.2.128/25".into(), "2001:db8:1234::/48".into()],
-            allow_direct_egress: false, allow_dns: false, dns_servers: vec!["192.0.2.53".into()],
+            allow_direct_egress: false, dns_servers: vec!["192.0.2.53".into()],
             tunnel_dns_servers: vec!["198.51.100.53".into()],
             direct_table: true, strict_dns: false, block_direct: false,
         }, Some("utun4")).unwrap();

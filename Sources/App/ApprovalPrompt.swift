@@ -59,7 +59,7 @@ final class ApprovalPrompt {
             .combineLatest(client.$detail.map(ApprovalPromptTracker.ownLoginSignal).removeDuplicates(),
                            client.$gatewayTrustFailed)
             .map { state, progress, failed in
-                Self.signal(state, own: !client.usesCisco, progress: progress, failed: failed)
+                Self.signal(state, progress: progress, failed: failed)
             }
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -74,22 +74,20 @@ final class ApprovalPrompt {
             dismiss(animated: true)
         } else {
             let client = HelperClient.shared
-            stateChanged(Self.signal(client.state, own: !client.usesCisco,
+            stateChanged(Self.signal(client.state,
                                      progress: ApprovalPromptTracker.ownLoginSignal(client.detail),
                                      failed: client.gatewayTrustFailed))
         }
     }
 
-    private static func signal(_ state: HelperClient.State, own: Bool, progress: ApprovalPromptTracker.Signal,
+    private static func signal(_ state: HelperClient.State, progress: ApprovalPromptTracker.Signal,
                                failed: Bool) -> ApprovalPromptTracker.Signal {
         if failed { return .ended }
-        // Either engine, between an expired request and the next one.
+        // Between an expired request and the next one.
         if case .expired = progress, state != .connected, state != .disconnected { return progress }
         switch state {
-        case .awaitingApproval: return own && progress == .configuring ? .configuring : .approval
-        case .authenticating:
-            guard own else { return .other }
-            return progress
+        case .awaitingApproval: return progress == .configuring ? .configuring : .approval
+        case .authenticating: return progress
         case .connecting: return .establishing
         case .connected: return .connected
         case .disconnected: return .ended

@@ -36,27 +36,22 @@ enum DiagnosticsExporter {
         let profile = ProfileStore.loadProfile()
         let at = Date()
         let group = DispatchGroup()
-        var timeline = ""
         var egressJSON: String?
         var splitJSON: String?
         var certificate: [String: Any] = [:]
         var control: [String: Any] = [:]
         var observation: [String: Any] = [:]
 
-        group.enter()
-        manager.ciscoTimelineForDiagnostics { timeline = $0; group.leave() }
         if manager.helperAvailable {
             group.enter()
             manager.fetchEgressJSON { egressJSON = $0; group.leave() }
             group.enter()
             manager.fetchSplitStatusForDiagnostics { splitJSON = $0; group.leave() }
         }
-        if !manager.usesCisco {
-            group.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                let facts = certificateFacts(choice: settings.clientCertificate, at: at)
-                DispatchQueue.main.async { certificate = facts; group.leave() }
-            }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let facts = certificateFacts(choice: settings.clientCertificate, at: at)
+            DispatchQueue.main.async { certificate = facts; group.leave() }
         }
         if AppRole.isSettings {
             group.enter()
@@ -72,7 +67,7 @@ enum DiagnosticsExporter {
         group.notify(queue: .main) {
             GeoUpdater.shared.reload()
             var collected = snapshot(manager: manager, settings: settings, profile: profile, at: Date(),
-                                     timeline: timeline, egressJSON: egressJSON, splitJSON: splitJSON,
+                                     egressJSON: egressJSON, splitJSON: splitJSON,
                                      certificate: certificate, checkup: checkup, control: control)
             collected["route.ledger"] = observation["routeLedger"]
             collected["network.incidents"] = observation["incidents"]
@@ -96,7 +91,7 @@ enum DiagnosticsExporter {
 
     private static func snapshot(
         manager: HelperClient, settings: AppSettings, profile: Profile, at: Date,
-        timeline: String, egressJSON: String?, splitJSON: String?, certificate: [String: Any],
+        egressJSON: String?, splitJSON: String?, certificate: [String: Any],
         checkup: [LeakCheckItem]?, control: [String: Any]
     ) -> [String: Any] {
         let os = ProcessInfo.processInfo.operatingSystemVersion
@@ -131,7 +126,7 @@ enum DiagnosticsExporter {
                 "helperMatches": HelperInstaller.installedHelperMatchesBundle, "helperAvailable": manager.helperAvailable,
             ],
             "connection": [
-                "engine": manager.usesCisco ? "cisco" : "own", "state": manager.panelConnectionState.rawValue,
+                "engine": "own", "state": manager.panelConnectionState.rawValue,
                 "detail": manager.detail, "networkHeld": manager.networkHeld, "gatewayTrustFailed": manager.gatewayTrustFailed,
                 "seconds": manager.showsConnected
                     ? manager.connectedSince.map { max(0, at.timeIntervalSince($0)) } as Any? ?? NSNull()
@@ -167,7 +162,6 @@ enum DiagnosticsExporter {
                 ["id": row.id ?? "", "passed": row.passed,
                  "informational": row.informational, "warning": row.warning == true]
             } as Any? ?? NSNull(),
-            "timeline": timeline,
             "drops": manager.dropHistory.suffix(ProfileStore.dropHistoryLimit).map { drop in
                 [
                     "start": drop.droppedAt.timeIntervalSince1970, "end": drop.recoveredAt.timeIntervalSince1970,

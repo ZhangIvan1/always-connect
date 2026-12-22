@@ -1,7 +1,7 @@
 import Foundation
 
 // scripts/session-test.sh: drives the background service's session
-// object (HelperSession, KillSwitch, the openconnect engine) directly,
+// object (HelperSession, the network gate, the openconnect engine) directly,
 // with a logging pfctl stand-in and fake-openconnect under
 // ALWAYSCONNECT_TEST_ROOT (Sources/Helper/TestSeam.swift). No real pf,
 // routes or VPN are touched. One scenario per process.
@@ -44,26 +44,14 @@ struct SessionHarness {
         sync { (reply: @escaping (Bool) -> Void) in s.disconnect { reply(true) } } ?? false
     }
 
-    static func arm(_ s: HelperSession, _ mode: Int) -> Bool {
-        if mode == 1 {
-            let firewall = NetworkGuard.shared
-            firewall.supersedeOwnHolders()
-            guard firewall.installLogin(holder: NetworkGuard.ciscoHolder, physical: "en0",
-                                        gateways: ["198.51.100.7"], port: 443, cisco: true, verify: true) == nil else { return false }
-            let accepted: Bool? = sync { reply in s.setKillSwitch(2, tunnelIf: "", gatewayIps: []) { ok, _ in reply(ok) } }
-            guard accepted == true else { return false }
-        }
-        // The firewall is a stub; the production interface-existence check is real.
-        // A host with no utun can validate rejection and release of its strict hold.
-        let tunnel = (0..<256).map { "utun" + String($0) }.first { if_nametoindex($0) != 0 }
-        let r: (Bool, String)? = sync { reply in
-            s.setKillSwitch(mode, tunnelIf: tunnel ?? "utun99", gatewayIps: ["198.51.100.7"]) { reply(($0, $1)) }
-        }
-        if mode == 1 && tunnel == nil {
-            check(r?.0 == false && NetworkGuard.shared.isHolding, "missing tunnel keeps the strict Cisco hold")
-            return r?.0 == false && NetworkGuard.shared.isHolding
-        }
-        return r?.0 ?? false
+    /// A protected login as the App leaves it when it crashes before the
+    /// tunnel is up: the strict set of a current holder.
+    static func arm() -> Bool {
+        let firewall = NetworkGuard.shared
+        firewall.supersedeOwnHolders()
+        return firewall.installLogin(holder: firewall.newOwnHolder(), physical: "en0",
+                                     gateways: ["198.51.100.7"], port: 443, verify: true) == nil
+            && firewall.isHolding
     }
 
     static func status(_ s: HelperSession) -> Int {
@@ -74,7 +62,7 @@ struct SessionHarness {
 
     /// The released end state: our anchor flushed after its last load,
     /// every pf enable reference given back, nothing left on disk that
-    /// says "held", the Cisco kill switch off, and it stays that way.
+    /// says "held", and it stays that way.
     static func assertReleased(_ label: String, adoptedReferences: Int = 0) {
         usleep(300_000)
         let log = pfLog()
@@ -85,10 +73,9 @@ struct SessionHarness {
         let releases = log.filter { $0.hasPrefix("-X ") }.count
         check(enables + adoptedReferences == releases,
               "\(label): pf enable references given back (\(enables) -E + \(adoptedReferences) adopted, \(releases) -X)")
-        check(KillSwitch.shared.isOff, "\(label): Cisco kill switch off")
         check(!CLIOrchestrator.localNetworkHeld(), "\(label): no held state on disk")
         let count = loads()
-        sleep(3) // past the kill switch watchdog's 2 s tick
+        sleep(3) // past the engine's retries and the 2 s grace period
         check(loads() == count, "\(label): nothing loads pf again afterwards")
     }
 
@@ -103,12 +90,26 @@ struct SessionHarness {
 
     static func writeGuard(boot: String, token: String, connected: Bool) {
         let record = NetworkGuard.Record(
-            bootSession: boot, token: token, holder: NetworkGuard.ciscoHolder, connected: connected,
+            bootSession: boot, token: token, holder: "own:3", connected: connected,
             inputs: .init(tunnelIf: "utun99", gatewayIps: ["198.51.100.7"], physicalIf: "en0",
-                          allowNetworks: ["192.168.0.0/16"], allowDNS: true))
+                          allowNetworks: ["192.168.0.0/16"]))
         try? FileManager.default.createDirectory(at: guardFile.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
         try! JSONEncoder().encode(record).write(to: guardFile)
+    }
+
+    /// guard.json as a version before §124 wrote it while Cisco's own
+    /// client was connected: another holder name and two fields the gate
+    /// no longer has.
+    static func writeCiscoClientRecord(connected: Bool, token: String) {
+        let old = """
+        {"bootSession":"\(BootSession.id ?? "")","token":"\(token)","holder":"cisco","connected":\(connected),
+         "inputs":{"tunnelIf":"utun99","gatewayIps":["198.51.100.7"],"physicalIf":"en0",
+                   "allowNetworks":[],"allowDNS":true}}
+        """
+        try? FileManager.default.createDirectory(at: guardFile.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        try! Data(old.utf8).write(to: guardFile)
     }
 
     static func lastRules() -> String {
@@ -144,7 +145,7 @@ struct SessionHarness {
         let record = NetworkGuard.Record(
             bootSession: BootSession.id ?? "", token: "10055", holder: "own:9", connected: connected,
             inputs: .init(tunnelIf: "utun99", gatewayIps: ["198.51.100.7"], physicalIf: "en0",
-                          allowNetworks: ["192.168.1.0/24"], allowDNS: false,
+                          allowNetworks: ["192.168.1.0/24"],
                           localDNSServers: ["192.168.1.1"], directTable: true))
         try? FileManager.default.createDirectory(at: guardFile.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
@@ -167,10 +168,10 @@ struct SessionHarness {
             let server = "vpn.example.test"
             let peer = "198.51.100.7"
             let firewall = NetworkGuard.shared
-            func open(_ budget: Int = 2500, cisco: Bool = false) -> (UInt64, Bool)? {
+            func open(_ budget: Int = 2500) -> (UInt64, Bool)? {
                 let cutoff = DispatchTime.now() + .milliseconds(budget)
                 return sync { reply in
-                    session.requestProtectedLogin(server, cisco: cisco, candidate: "", rejected: false,
+                    session.requestProtectedLogin(server, candidate: "", rejected: false,
                                                   allowPreparation: true, deadline: cutoff.uptimeNanoseconds) {
                         ticket, ok, _, _ in reply((ticket, ok))
                     }
@@ -181,26 +182,24 @@ struct SessionHarness {
             }
             // The fake pfctl reads the anchor from this private file.
             try! Data().write(to: root.appendingPathComponent("current.rules"))
-            func expire(cisco: Bool) -> String? {
+            func expire() -> String? {
                 sync { reply in
-                    session.requestProtectedLogin(server, cisco: cisco, candidate: peer, rejected: false,
+                    session.requestProtectedLogin(server, candidate: peer, rejected: false,
                                                   allowPreparation: true, deadline: DispatchTime.now().uptimeNanoseconds) {
                         _, _, _, notice in reply(notice)
                     }
                 }
             }
-            check(expire(cisco: true) == ProtectedLoginNotice.requestExpired && !firewall.isHolding
+            check(expire() == ProtectedLoginNotice.requestExpired && !firewall.isHolding
                   && !firewall.hasPendingLoginDeadline, "expired XPC leaves a direct network untouched")
-            for cisco in [false, true] {
-                let ticket = open(cisco: cisco)?.0 ?? 0
-                check(ticket != 0 && !firewall.isHolding && firewall.hasPendingLoginDeadline,
-                      "empty cache grants a bounded lookup for the selected engine")
-                check(finish(ticket, peer) == true && firewall.held?.inputs.gatewayIps == [peer],
-                      "only a current result can open the verified carrier")
-                check(expire(cisco: !cisco) == ProtectedLoginNotice.requestExpired
-                      && firewall.held?.inputs.gatewayIps == [peer], "expired XPC leaves the current hold untouched")
-                check(disconnect(session) && !firewall.isHolding, "explicit release clears the session")
-            }
+            let ticket = open()?.0 ?? 0
+            check(ticket != 0 && !firewall.isHolding && firewall.hasPendingLoginDeadline,
+                  "empty cache grants a bounded lookup")
+            check(finish(ticket, peer) == true && firewall.held?.inputs.gatewayIps == [peer],
+                  "only a current result can open the verified carrier")
+            check(expire() == ProtectedLoginNotice.requestExpired
+                  && firewall.held?.inputs.gatewayIps == [peer], "expired XPC leaves the current hold untouched")
+            check(disconnect(session) && !firewall.isHolding, "explicit release clears the session")
             let failed = open()?.0 ?? 0
             check(failed != 0 && finish(failed, "") == false && firewall.held?.inputs.gatewayIps.isEmpty == true,
                   "failed TLS leaves an empty-gateway hold")
@@ -222,10 +221,10 @@ struct SessionHarness {
             let cancelled = open()?.0 ?? 0
             check(cancelled != 0 && disconnect(session) && finish(cancelled, peer) == false && !firewall.isHolding,
                   "manual release rejects the previous ticket")
-            let disabled = open(cisco: true)?.0 ?? 0
+            let disabled = open()?.0 ?? 0
             let off: Bool? = sync { session.setDropProtection(false, withReply: $0) }
             check(disabled != 0 && off == true && finish(disabled, peer) == false && !firewall.isHolding,
-                  "turning off protection cancels an uninstalled Cisco deadline")
+                  "turning off protection cancels an uninstalled deadline")
             try! Data("block drop out quick all\n".utf8).write(to: ruleFile)
             let unknown = open()
             check(unknown?.0 == 0 && unknown?.1 == false && firewall.isHolding,
@@ -241,7 +240,7 @@ struct SessionHarness {
             check(disconnect(session), "cached session released")
             let file = support.appendingPathComponent("login-gateway-cache.json")
             try! FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
-            let unreadable: Int? = sync { session.getLoginGatewayReadiness(server, cisco: false, withReply: $0) }
+            let unreadable: Int? = sync { session.getLoginGatewayReadiness(server, withReply: $0) }
             let refused = open()
             check(unreadable == -1 && refused?.0 == 0 && refused?.1 == false && firewall.isHolding,
                   "an unsafe cache reports unknown and never authorizes a direct lookup")
@@ -252,22 +251,22 @@ struct SessionHarness {
             try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
             try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
             let target = GatewayAddress(server)!
-            func hasPeer(_ server: String, cisco: Bool = false) -> Bool? {
-                sync { session.hasTrustedLoginGateway(server, cisco: cisco, withReply: $0) }
+            func hasPeer(_ server: String) -> Bool? {
+                sync { session.hasTrustedLoginGateway(server, withReply: $0) }
             }
             let before = pfLog()
             check(hasPeer(server) == false, "empty cache gives no ready indication")
             check(LoginGatewayCache.rememberConnected(in: support, target: target, peer: "2001:db8::7"),
                   "recorded a synthetic IPv6 peer")
-            check(hasPeer(server) == false && hasPeer(server, cisco: true) == true,
-                  "readiness uses the selected engine's address families")
+            check(hasPeer(server) == false, "an IPv6 peer alone is not ready: the relay connects over IPv4")
             check(LoginGatewayCache.rememberConnected(in: support, target: target, peer: "198.51.100.7"),
                   "recorded a synthetic IPv4 peer")
             check(hasPeer(server) == true && hasPeer(server + ":8443") == false &&
                   hasPeer("other.example.test") == false, "readiness is bound to the selected host and port")
             check(pfLog() == before && status(session) == 0, "readiness neither writes firewall rules nor starts login")
             let peers: [String]? = sync { reply in
-                session.beginProtectedLogin(server, cisco: false, candidate: "") { ok, addresses, _ in
+                session.beginProtectedLogin(server, candidate: "") { ok, addresses, reason in
+                    if !ok { print("  login refused: \(reason)") }
                     reply(ok ? addresses : [])
                 }
             }
@@ -292,7 +291,10 @@ struct SessionHarness {
             let proxy = "198.51.100.9/32", written = "192.168.0.0/16"
             check(sync { session.updateAllowNetworks([proxy, written], withReply: $0) } == true, "allowlist pushed")
             let peers: [String]? = sync { reply in
-                session.beginProtectedLogin(server, cisco: false, candidate: "") { ok, addresses, _ in reply(ok ? addresses : []) }
+                session.beginProtectedLogin(server, candidate: "") { ok, addresses, reason in
+                    if !ok { print("  login refused: \(reason)") }
+                    reply(ok ? addresses : [])
+                }
             }
             check(peers == ["198.51.100.7"], "protected login with the saved peer")
             check(connect(session) == true && waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
@@ -317,7 +319,7 @@ struct SessionHarness {
         case "cold-protected-login":
             let server = "https://198.51.100.7:8443"
             func prepare(_ candidate: String) -> Bool? {
-                sync { reply in session.beginProtectedLogin(server, cisco: false, candidate: candidate) { ok, _, _ in reply(ok) } }
+                sync { reply in session.beginProtectedLogin(server, candidate: candidate) { ok, _, _ in reply(ok) } }
             }
             check(prepare("") == false, "a numeric target alone never authorizes a carrier")
             let held = NetworkGuard.shared.held?.inputs
@@ -361,11 +363,6 @@ struct SessionHarness {
             check(egressStatus().contains("\"running\":true"), "proxy-only egress resumes after re-enabling")
             check(setProxyOnly(false) == false, "setProxyOnly(false) stops proxy-only immediately even with egress active")
             check(egressStatus() == "{}", "stopped proxy-only reports empty egress status")
-        case "cisco-disconnect":
-            check(arm(session, 1), "Cisco hold armed")
-            check(loads() == (NetworkGuard.shared.held?.inputs.tunnelIf.isEmpty == false ? 2 : 1), "strict hold precedes any connected Cisco rules")
-            check(disconnect(session), "disconnect replied")
-            assertReleased("cisco-disconnect")
         case "proxy-only-warning-lifecycle":
             let warning = "本地网络恢复未确认，可点「恢复网络」"
             func proxyOnly(_ on: Bool) -> (Bool, String)? {
@@ -434,23 +431,6 @@ struct SessionHarness {
             check(disconnect(session), "repeated disconnect acknowledged")
             check(proxyRunning() && FileManager.default.fileExists(atPath: proxyLedger.path),
                   "a repeated disconnect leaves the active proxy-only session and its route alone")
-        case "protection-off":
-            check(arm(session, 1), "Cisco hold armed")
-            check(arm(session, 0), "kill switch set off")
-            assertReleased("protection-off")
-        case "own-then-cisco":
-            // F1: one service lifetime, own connection first, then Cisco.
-            check(connect(session) == true, "own connection accepted")
-            check(waitFor(10) { loads() >= 1 }, "own tunnel up, pf loaded")
-            check(disconnect(session), "own disconnect replied")
-            let stopped = waitFor(15) {
-                (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
-            }
-            check(stopped, "own engine stopped")
-            assertReleased("own disconnect")
-            check(arm(session, 1), "Cisco Cisco hold armed")
-            check(disconnect(session), "Cisco disconnect replied")
-            assertReleased("own-then-cisco")
         case "own-disconnect":
             check(connect(session) == true, "own connection accepted")
             check(waitFor(10) { loads() >= 1 }, "own tunnel up, pf loaded")
@@ -464,7 +444,7 @@ struct SessionHarness {
             let initial: Bool? = sync { session.setDirectRuleText("directnet:198.51.100.0/24", withReply: $0) }
             check(initial == true, "direct rules received before login")
             let accepted: Bool? = sync { reply in
-                session.beginProtectedLogin("vpn.example.test", cisco: false, candidate: "") { ok, _, _ in reply(ok) }
+                session.beginProtectedLogin("vpn.example.test", candidate: "") { ok, _, _ in reply(ok) }
             }
             check(accepted == false && firewall.isHolding, "missing trusted peer leaves a held login")
             assertProtection(session, "protected_login", held: true, rules: true)
@@ -542,7 +522,6 @@ struct SessionHarness {
                 (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
             }
             check(!CLIOrchestrator.localNetworkHeld(), "own-protection-off: no held state on disk")
-            check(KillSwitch.shared.isOff, "own-protection-off: Cisco kill switch off")
         case "own-reconnect-cause":
             // A tunnel that reconnects inside openconnect leaves openconnect's
             // own reason in the service log, once per minute (DESIGN §114,
@@ -591,7 +570,7 @@ struct SessionHarness {
         case "grace-expiry":
             // App crashed while holding: relaunch tried, hold ends after
             // the grace period, reason kept for the App.
-            check(arm(session, 1), "Cisco hold armed")
+            check(arm(), "login hold armed")
             session.harnessOwner(attached: false)
             check(relaunches() == 1, "App relaunch attempted once")
             check(NetworkGuard.shared.isHolding, "still holding within the grace period")
@@ -599,7 +578,7 @@ struct SessionHarness {
             check(lastRelease() == NetworkGuard.Reason.appGone, "release reason recorded: app-gone (\(lastRelease()))")
             assertReleased("grace-expiry")
         case "grace-cancelled":
-            check(arm(session, 1), "Cisco hold armed")
+            check(arm(), "login hold armed")
             session.harnessOwner(attached: false)
             usleep(500_000)
             session.harnessOwner(attached: true, appPath: app)
@@ -610,7 +589,7 @@ struct SessionHarness {
             assertReleased("grace-cancelled")
         case "quit-no-relaunch":
             // A quit releases first: the App leaving is not a crash.
-            check(arm(session, 1), "Cisco hold armed")
+            check(arm(), "login hold armed")
             check(disconnect(session), "quit's disconnect replied")
             session.harnessOwner(attached: false)
             check(relaunches() == 0, "no relaunch after a quit")
@@ -756,7 +735,7 @@ struct SessionHarness {
             let holder = NetworkGuard.shared.newOwnHolder()
             let inputs = NetworkGuard.Inputs(
                 tunnelIf: "utun99", gatewayIps: ["198.51.100.7"], physicalIf: "en0",
-                allowNetworks: ["192.168.0.0/16"], allowDNS: false,
+                allowNetworks: ["192.168.0.0/16"],
                 localDNSServers: ["192.168.1.1"], directTable: true)
             check(NetworkGuard.shared.apply(holder: holder, connected: false, inputs: inputs) == nil,
                   "split set loaded")
@@ -796,7 +775,7 @@ struct SessionHarness {
             let holder = NetworkGuard.shared.newOwnHolder()
             var inputs = NetworkGuard.Inputs(
                 tunnelIf: "utun99", gatewayIps: ["198.51.100.7"], physicalIf: "en0",
-                allowNetworks: [], allowDNS: false)
+                allowNetworks: [])
             inputs.directTable = true
             _ = NetworkGuard.shared.apply(holder: holder, connected: false, inputs: inputs)
             check(pfLog().contains("-a com.apple/300.AlwaysConnect -t ac_direct -T replace 203.0.113.40"),
@@ -809,7 +788,7 @@ struct SessionHarness {
             var record = NetworkGuard.Record(
                 bootSession: BootSession.id ?? "", token: "10077", holder: "own:9", connected: false,
                 inputs: .init(tunnelIf: "utun99", gatewayIps: ["198.51.100.7"], physicalIf: "en0",
-                              allowNetworks: [], allowDNS: false, localDNSServers: ["192.168.1.1"],
+                              allowNetworks: [], localDNSServers: ["192.168.1.1"],
                               directTable: true))
             record.direct = ["203.0.113.30"]
             try? FileManager.default.createDirectory(at: guardFile.deletingLastPathComponent(),
@@ -825,19 +804,34 @@ struct SessionHarness {
             assertReleased("direct-adopt", adoptedReferences: 1)
         case "old-record":
             // A guard.json from before plan v2 (no localDNSServers,
-            // directTable, direct) still decodes and is adopted.
-            let old = """
-            {"bootSession":"\(BootSession.id ?? "")","token":"10088","holder":"cisco","connected":false,
-             "inputs":{"tunnelIf":"utun99","gatewayIps":["198.51.100.7"],"physicalIf":"en0",
-                       "allowNetworks":[],"allowDNS":true}}
-            """
-            try? FileManager.default.createDirectory(at: guardFile.deletingLastPathComponent(),
-                                                     withIntermediateDirectories: true)
-            try! Data(old.utf8).write(to: guardFile)
+            // directTable, direct), left by the version that still drove
+            // Cisco's own client (§124), decodes and is adopted; with no
+            // App it ends after the grace period like any other.
+            writeCiscoClientRecord(connected: false, token: "10088")
             NetworkGuard.shared.adoptAtStart()
             check(NetworkGuard.shared.isHolding, "older record adopted")
             check(waitFor(5) { !NetworkGuard.shared.isHolding }, "released after the grace period")
             assertReleased("old-record", adoptedReferences: 1)
+        case "old-cisco-hold-takeover":
+            // §124, spec/vm-tests/cases.toml OWN-10: the App was updated
+            // while the removed Cisco-client connection held the network.
+            // The new service adopts that hold, the first own connection
+            // takes it over without a gap, and disconnecting ends it.
+            writeCiscoClientRecord(connected: true, token: "10099")
+            NetworkGuard.shared.adoptAtStart()
+            check(NetworkGuard.shared.isHolding && lastRules().contains("block drop out quick all"),
+                  "the old version's hold blocks after the service swap")
+            check(prepareRelay(session, gateway: "198.51.100.9"), "relay prepared")
+            check(connect(session) == true, "own connection accepted")
+            check(waitFor(10) { status(session) == SessionDriverClient.State.connected.rawValue }, "own tunnel up")
+            check(NetworkGuard.shared.holder?.hasPrefix("own:") == true,
+                  "the new engine holds the network (\(NetworkGuard.shared.holder ?? "-"))")
+            check(!pfLog().contains("-a com.apple/300.AlwaysConnect -F rules"), "never released in between")
+            check(disconnect(session), "disconnect replied")
+            _ = waitFor(15) {
+                (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
+            }
+            assertReleased("old-cisco-hold-takeover", adoptedReferences: 1)
         case "takeover-adopted":
             // §30.1, user 2026-11-06: the service restarted under a live
             // session; the App reconnects and its relay resolved the

@@ -10,7 +10,6 @@ import Foundation
 final class HelperClient {
     enum State { case disconnected, connected }
     static let shared = HelperClient()
-    var usesCisco = false
     var state = State.disconnected
     var proxyOnlyRunning = false
     var refuseEgress = false
@@ -238,7 +237,7 @@ struct ConfigShareTest {
               afterProfile.servers.map(\.name) == ["VPN-A", "VPN-B"] && afterProfile.server == "VPN-A" && afterProfile.group == "Staff"
               && afterProfile.servers[0].id == mine.servers[0].id)
         check("the ticked switch changed", after.autoLAN == true)
-        check("import sets the tunnel DNS and reports it", after.tunnelDNS == tunnel && outcome.line.contains("自建连接的 DNS"))
+        check("import sets the tunnel DNS and reports it", after.tunnelDNS == tunnel && outcome.line.contains("Cisco 的 DNS"))
         let calls = HelperClient.shared.calls
         check("CFG-12: a single import notifies the service about the proxy, DNS and exit protection",
               calls.contains("pushNetworks") && calls.filter { $0 == "pushDirectDomains" }.count == 1
@@ -394,6 +393,45 @@ struct ConfigShareTest {
         let backup = String(decoding: try! JSONEncoder().encode(egress), as: UTF8.self)
         let old = ConfigShare.preview(backup)
         check("the old exit protection backup is read", old?.ok == true && old?.legacy_egress == true && old?.egress.count == 1)
+
+        // MARK: Settings from the retired connection method (§124, OWN-11)
+        func launch(_ mode: String?, sites: Bool, username: String, client: Bool) -> (told: Bool, note: Bool, settings: AppSettings) {
+            wipe()
+            UserDefaults.standard.removeObject(forKey: ProfileStore.connectionMovedNoteKey)
+            var saved = AppSettings()
+            saved.connectionMode = mode
+            saved.directSites = sites ? [DirectSite(name: "example.net", domains: ["example.net"])] : []
+            ProfileStore.saveAppSettings(saved)
+            if !username.isEmpty { ProfileStore.saveUsername(username) }
+            let told = ProfileStore.retireCiscoConnection(clientPresent: client)
+            return (told, UserDefaults.standard.bool(forKey: ProfileStore.connectionMovedNoteKey), ProfileStore.loadAppSettings())
+        }
+        for mode in [nil, "cisco"] as [String?] {
+            let name = mode ?? "unset"
+            let moved = launch(mode, sites: true, username: "alice", client: true)
+            check("\(name): settings move to the own connection and say so once",
+                  moved.told && moved.note && moved.settings.connectionMode == "own"
+                  && !ProfileStore.retireCiscoConnection(clientPresent: true))
+            check("\(name): a direct list that never applied stays paused and complete",
+                  moved.settings.directPaused == true && moved.settings.directSites?.count == 1)
+            check("\(name): no direct list, nothing to pause",
+                  launch(mode, sites: false, username: "alice", client: true).settings.directPaused == nil)
+            let fresh = launch(mode, sites: false, username: "", client: true)
+            check("\(name): nobody who never logged in is told", !fresh.told && !fresh.note && fresh.settings.connectionMode == "own")
+            let proxyOnly = launch(mode, sites: true, username: "alice", client: false)
+            check("\(name): nobody without Cisco Secure Client is told", !proxyOnly.told && !proxyOnly.note && proxyOnly.settings.connectionMode == "own")
+        }
+        let already = launch("own", sites: true, username: "alice", client: true)
+        check("own: nothing changes, the direct list keeps running", !already.told && !already.note && already.settings.directPaused == nil)
+        UserDefaults.standard.removeObject(forKey: ProfileStore.connectionMovedNoteKey)
+        // Cisco Secure Client is not needed any more: with it uninstalled, an
+        // entry imported from it still has to connect.
+        ProfileStore.saveServers([ServerEntry(name: "Office", address: "gone.example.com", ciscoName: "VPN-Uninstalled")],
+                                 selected: "VPN-Uninstalled")
+        check("an imported server keeps its address without Cisco Secure Client",
+              CiscoProfiles.resolve("VPN-Uninstalled") == "gone.example.com"
+              && CiscoProfiles.resolve("VPN-Unknown") == "VPN-Unknown"
+              && CiscoProfiles.resolve("vpn.example.com") == "vpn.example.com")
 
         wipe()
         print(fails == 0 ? "config-share: all passed" : "config-share: \(fails) failed")

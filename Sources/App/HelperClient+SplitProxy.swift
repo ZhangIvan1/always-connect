@@ -1,41 +1,6 @@
 import Foundation
 
 extension HelperClient {
-    /// 按网站分流 (DESIGN.md §26.12): one switch for the user; on = the
-    /// own connection with the site list, off = Cisco. With a session
-    /// up (or coming up) it disconnects, switches once the old engine
-    /// has let go, and connects again with the new one.
-    func setSplit(on: Bool, completion: ((Bool) -> Void)? = nil) {
-        if AppRole.isSettings { SettingsLink.shared.send("setSplit", on ? "1" : "0"); return }
-        guard on != ownConnection else { completion?(true); return }
-        guard switchIsOn else { setConnectionMode(own: on); completion?(true); return }
-        splitSwitchPending = true
-        disconnect()
-        waitForIdleThenSwitch(on: on, tries: 60, completion: completion)
-    }
-
-    private func waitForIdleThenSwitch(on: Bool, tries: Int, completion: ((Bool) -> Void)?) {
-        whenIdle(tries: tries) {
-            self.setConnectionMode(own: on)
-            self.splitSwitchPending = false
-            if self.state == .disconnected { _ = self.connectWithStoredCredentials() }
-            completion?(self.ownConnection == on)
-        }
-    }
-
-    /// Runs `body` on main once the session has wound down (disconnected,
-    /// network not held), or after `tries` half-second checks anyway.
-    private func whenIdle(tries: Int, _ body: @escaping () -> Void) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self else { return }
-            if (self.state != .disconnected || self.networkHeld), tries > 0 {
-                self.whenIdle(tries: tries - 1, body)
-                return
-            }
-            body()
-        }
-    }
-
     // MARK: - Proxies with Cisco off (DESIGN.md §69.20)
 
     func syncProxyOnly() { pushDirectDomains() }
@@ -201,7 +166,7 @@ extension HelperClient {
             guard let first = failed.first else { return nil }
             let name: String
             if first.route == "tunnel" {
-                name = "自建连接"
+                name = "Cisco"
             } else if first.route.hasPrefix("proxy:") {
                 let proxy = ProfileStore.loadAppSettings().activeProxyRoutes.first {
                     $0.healthKey.uuidString.replacingOccurrences(of: "-", with: "").lowercased() == first.proxyKey
@@ -236,7 +201,7 @@ extension HelperClient {
     }
 
     var canReadSplitActivity: Bool {
-        (!usesCisco && state == .connected) || proxyOnlyRunning || (state == .disconnected && proxyOnlyWanted)
+        state == .connected || proxyOnlyRunning || (state == .disconnected && proxyOnlyWanted)
     }
 
     /// `then` runs on main once the answer is in (or did not come in 3 s):
@@ -330,7 +295,7 @@ extension HelperClient {
                         }
                         let isCurrentMode = status?.proxyOnly == true
                             ? self.state == .disconnected && self.proxyOnlyWanted && self.proxyOnlyRunning
-                            : self.state == .connected && !self.usesCisco
+                            : self.state == .connected
                         let dnsNotice = isCurrentMode ? (status?.dnsNotice ?? DNSHealth.notice(status?.dnsHealth ?? [])) : nil
                         if self.dnsNotice != dnsNotice { self.dnsNotice = dnsNotice }
                         self.splitWarning = status?.splitWarning
@@ -342,7 +307,7 @@ extension HelperClient {
             proxy.getSplitActivity { entries, addresses, running in
                 DispatchQueue.main.async {
                     defer { finish() }
-                    guard !finished, self.connectedSince == sessionStarted, self.state == .connected, !self.usesCisco else { return }
+                    guard !finished, self.connectedSince == sessionStarted, self.state == .connected else { return }
                     finished = true
                     self.dnsNotice = nil
                     self.splitActivity = running ? (entries, addresses) : nil
@@ -352,7 +317,7 @@ extension HelperClient {
         }
     }
 
-    /// The domain split's list (DESIGN.md §26.5), sent before every own
+    /// The domain split's list (DESIGN.md §26.5), sent before every
     /// connection and on every change. Completion: true = taken, nil =
     /// no reply in 3 s (an older background service).
     func pushDirectDomains(completion: ((Bool?) -> Void)? = nil) {
@@ -362,10 +327,7 @@ extension HelperClient {
         }
         let settings = ProfileStore.loadAppSettings()
         ProxyHealth.shared.configure(settings.activeProxyRoutes)
-        // Without Cisco on this Mac the own connection runs either way;
-        // only the switch decides whether the list applies. Through Cisco's
-        // client only the proxies go, for while Cisco is off (§69.20).
-        let text = settings.splitOn ? settings.directRuleText : settings.proxyRuleText
+        let text = settings.directRuleText
         // A background service built before §66.30 only knows the list form.
         let legacy = HelperInstaller.installedHelperOutdated
         if !legacy && proxyOnlyWanted {
@@ -401,7 +363,6 @@ extension HelperClient {
             DispatchQueue.main.async {
                 guard let self else { return }
                 ProxyHealth.shared.invalidate()
-                self.cisco?.networkChanged()
                 self.protectedLoginPathChanged()
                 self.onDemandPathReady = true
                 self.scheduleOnDemandEvaluation()
@@ -466,11 +427,11 @@ extension HelperClient {
         let usesLists = { (lines: [String]) in lines.contains { $0.lowercased().hasPrefix("geosite:") } }
         let direct = DirectSites.sites(settings).flatMap(\.domains) + (settings.directExceptions ?? [])
         let proxies = settings.activeProxyRoutes.flatMap { $0.sites + ($0.exceptions ?? []) }
-        if (settings.splitOn && usesLists(direct)) || usesLists(proxies) {
+        if usesLists(direct) || usesLists(proxies) {
             pushDirectDomains()
         }
         if let egress = settings.egressProtection, egress.isActive,
-           (!usesCisco && settings.isDropProtectionOn) || state == .disconnected,
+           settings.isDropProtectionOn || state == .disconnected,
            usesLists(egress.groups.filter(\.enabled).flatMap { $0.sites + ($0.exceptions ?? []) }) {
             sendEgress(egress) { _ in }
         }
@@ -501,7 +462,7 @@ extension HelperClient {
         let config = desired ?? EgressProtection()
         let settings = ProfileStore.loadAppSettings()
         let stored = settings.egressProtection ?? EgressProtection()
-        let allowed = !config.enabled || (settings.isDropProtectionOn && (!usesCisco || state == .disconnected))
+        let allowed = !config.enabled || settings.isDropProtectionOn
         guard !egressSavePending, previous == nil || previous == stored,
               config.permitsActivation(comparedTo: stored), allowed else { completion(false); return }
         egressSavePending = true
@@ -509,7 +470,7 @@ extension HelperClient {
             self.egressSavePending = false
             if ok {
                 var latest = ProfileStore.loadAppSettings()
-                let stillAllowed = !config.enabled || (latest.isDropProtectionOn && (!self.usesCisco || self.state == .disconnected))
+                let stillAllowed = !config.enabled || latest.isDropProtectionOn
                 if !stillAllowed {
                     completion(false)
                     return
@@ -525,7 +486,6 @@ extension HelperClient {
 
     func fetchEgressJSON(_ completion: @escaping (String?) -> Void) {
         if AppRole.isSettings { SettingsLink.shared.send("egressStatus", done: completion); return }
-        guard !usesCisco || proxyOnlyRunning else { completion(nil); return }
         egressRPC({ $0.getEgressStatus(withReply: $1) }, completion: completion)
     }
 
@@ -598,7 +558,7 @@ extension HelperClient {
         egressNotifications.retain(Set(groups.map(\.id)))
         egressActiveRules = Set(groups.filter(\.enabled).map(\.id))
         let hasActiveRules = settings.egressProtection?.isActive == true
-        let running = (!usesCisco && settings.isDropProtectionOn && state == .connected) || proxyOnlyRunning
+        let running = (settings.isDropProtectionOn && state == .connected) || proxyOnlyRunning
         guard hasActiveRules, running else {
             egressTimer?.invalidate()
             egressTimer = nil

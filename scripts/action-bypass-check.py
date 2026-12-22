@@ -20,7 +20,7 @@ UI_SOURCE = re.compile(
 UI_FILENAME = re.compile(r"(?:Page|Panel|View|Window)s?$")
 # Calls that read data, test a draft, or refresh presentation from existing state.
 HELPER_READS = set("""
-    certificateDER ciscoTimelineForDiagnostics evaluateRule fetchConnections fetchEgressJSON
+    certificateDER evaluateRule fetchConnections fetchEgressJSON
     fetchNetworkHeld fetchObservability fetchSessionInfo fetchSplitStatusForDiagnostics fetchStats fetchTrustedLoginGateway
     probeManagedProxy refreshEgress refreshSplitActivity refreshStatus remoteSnapshot runLeakCheck
     sampleDNSCandidate storedPassword waitUntilServiceAnswers
@@ -66,7 +66,8 @@ def presentation_preference(path, source, code, match):
         if depth == 0:
             args = source[start:start + token.start()].strip()
             if match.lastgroup == "storage":
-                return args in {'"settingsTab"', '"splitSection"'}
+                # The panel's one-time note only remembers that it was read.
+                return args in {'"settingsTab"', '"splitSection"', "ProfileStore.connectionMovedNoteKey"}
             key = re.search(r"\bforKey:\s*(.+)$", args)
             return key is not None and (key[1] in {'"settingsTab"', '"splitSection"'}
                                        or (key[1] == "positionKey" and path.name == "AlwaysConnectApp.swift"))

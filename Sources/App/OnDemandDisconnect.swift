@@ -4,11 +4,10 @@ import Foundation
 final class OnDemandDisconnect {
     typealias Token = UInt64
     var stop: (Token, @escaping () -> Void, @escaping () -> Void) -> Void = { _, _, _ in }
-    var verifyIdle: (TimeInterval, @escaping (Int, Bool, String?) -> Void) -> Void = { _, done in done(-1, true, nil) }
+    var verifyIdle: (@escaping (Int, Bool) -> Void) -> Void = { done in done(-1, true) }
     var settled: () -> Void = {}
     var needsAttention: () -> Void = {}
     var restartRecovery: (Bool) -> Void = { _ in }
-    var usesCisco: () -> Bool = { false }
     var schedule: (TimeInterval, @escaping () -> Void) -> Void = { seconds, action in
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: action)
     }
@@ -39,10 +38,9 @@ final class OnDemandDisconnect {
             }
         case "verify":
             let observation = action["observation"]!
-            let cisco = usesCisco()
-            verifyIdle(action["cli_seconds"] as? Double ?? 5) { [weak self] status, held, state in
+            verifyIdle { [weak self] status, held in
                 self?.send(["kind": "result", "token": token, "observation": observation,
-                            "status": status, "held": held, "uses_cisco": cisco, "cisco": state as Any? ?? NSNull()])
+                            "status": status, "held": held])
             }
             schedule(action["seconds"] as? Double ?? 6) { [weak self] in
                 self?.send(["kind": "verify_timeout", "token": token, "observation": observation])

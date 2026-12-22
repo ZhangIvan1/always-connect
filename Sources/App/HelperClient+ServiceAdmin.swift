@@ -15,7 +15,7 @@ extension HelperClient {
         // the service would throw that approval away (§26.17, the user
         // got two approval pushes). At most 2 minutes, once (§30.4).
         let loggingIn: Set<State> = [.connecting, .authenticating, .awaitingApproval]
-        if !waited, !usesCisco, loggingIn.contains(state) {
+        if !waited, loggingIn.contains(state) {
             helperUpdateWaiting = true
             helperUpdatePending = true
             whenSettled(tries: 240) { self.installHelper(waited: true, completion: completion) }
@@ -23,13 +23,11 @@ extension HelperClient {
         }
         helperUpdateWaiting = false
         helperUpdatePending = true
-        let wasActive = !usesCisco && state != .disconnected
+        let wasActive = state != .disconnected
         // No disconnect: that would log the session off. The old service
         // ends openconnect without logging off (SIGHUP), and the usual
         // recovery after a service restart (recoverAfterInterruption)
-        // connects again with the saved cookie, no phone approval. A
-        // Cisco session is not inside the service at all; it only gets
-        // its drop protection re-sent.
+        // connects again with the saved cookie, no phone approval.
         let prompt = HelperInstaller.installedHelperOutdated
             ? "AlwaysConnect 要更新后台服务（断线时封网用）。" : HelperInstaller.installPrompt
         HelperInstaller.install(prompt: prompt) { [weak self] result in
@@ -44,7 +42,6 @@ extension HelperClient {
                 } else if !self.awaitingRestartRecovery {
                     self.refreshStatus()
                 }
-                self.cisco?.rearm()
                 completion(result)
             }
         }
@@ -157,7 +154,7 @@ extension HelperClient {
     func prepareForForcedRestore() {
         cancelProtectedLoginRetry()
         watchLogin("stopped")
-        protection.invalidate(.forcedRestore)
+        sessions.invalidate(.forcedRestore)
         dropTracker.noteUserStop()
         resettingNetwork = true
         onDemand.cancelResume()
@@ -167,9 +164,6 @@ extension HelperClient {
     /// Panel: the forced restore was cancelled or failed.
     func forcedRestoreAbandoned() {
         resettingNetwork = false
-        protection.restoreAbandoned(managing: cisco?.isManaging == true, usesCisco: usesCisco) { [weak self] in
-            self?.cisco?.rearm()
-        }
         onDemandDisconnect.recover()
     }
 
@@ -321,7 +315,7 @@ extension HelperClient {
 
     /// Refines the record of an episode that just ended in
     /// "disconnected" with the engine's terminal reason.
-    /// The own connection's final retry count comes with it.
+    /// The final retry count comes with it.
     func applyTerminalToDrop(_ reason: Int, retries: Int? = nil) {
         guard let pending = recordAwaitingTerminal else { return }
         recordAwaitingTerminal = nil
@@ -381,26 +375,6 @@ extension HelperClient {
         let done: ((Int64, Int64, String)?) -> Void = { [weak self] result in
             self?.endReadOnlyConnection()
             completion(result)
-        }
-        if usesCisco {
-            guard state == .connected else { done((0, 0, "")); return }
-            // Read-only and independent of the pf switch / Helper version.
-            // Keep the CLI off the main thread and away from login's queue.
-            DispatchQueue.global(qos: .utility).async {
-                // The real CLI takes about 3 seconds even on a live session.
-                let result = CiscoEngine.run(["stats"], timeout: 8)
-                let counters = result.status == 0 ? CiscoTrafficStats.parse(result.output) : nil
-                let tunnel = counters != nil ? CiscoEngine.defaultRouteInterface() : nil
-                DispatchQueue.main.async {
-                    guard self.state == .connected else { done((0, 0, "")); return }
-                    if let counters, let tunnel {
-                        done((counters.bytesIn, counters.bytesOut, tunnel))
-                    } else {
-                        done(nil)
-                    }
-                }
-            }
-            return
         }
         ensureConnection { proxy in
             var finished = false
@@ -477,16 +451,5 @@ extension HelperClient {
                 }
             }
         }
-    }
-
-    /// Fetch only when exporting; keep the timeline out of recurring snapshots.
-    func ciscoTimelineForDiagnostics(_ completion: @escaping (String) -> Void) {
-        if AppRole.isSettings {
-            SettingsLink.shared.send("ciscoTimeline") { result in
-                completion(result ?? "未收到菜单栏 App 的时间线回复\n")
-            }
-            return
-        }
-        completion(ciscoEngine?.timelineText ?? "Cisco 引擎不可用\n")
     }
 }

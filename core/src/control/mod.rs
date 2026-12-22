@@ -420,11 +420,6 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
             Some("certificate_rejected") => "证书校验失败",
             _ => "连接状态未知",
         };
-        let engine = if status["connection"]["engine"] == "own" {
-            "自建连接"
-        } else {
-            "Cisco"
-        };
         let holding = if status["drop_protection"]["holding"] == true {
             " · 网络已拦截"
         } else {
@@ -436,7 +431,7 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
             Some("keychain") => " · 等钥匙串授权",
             _ => "",
         };
-        return format!("{engine} · {state}{holding}{waiting}");
+        return format!("Cisco · {state}{holding}{waiting}");
     }
     if let Some(path) = value["result"]["path"].as_str() {
         return format!("已导出到 {path:?}");
@@ -712,7 +707,7 @@ mod tests {
         let response = json!({"ok":true,"result":status});
         assert_eq!(
             render("status", &response, false),
-            "自建连接 · 已断开 · 网络已拦截"
+            "Cisco · 已断开 · 网络已拦截"
         );
         assert_eq!(
             render("status", &response, true),
@@ -782,7 +777,7 @@ mod tests {
                 }}),
                 false
             ),
-            "自建连接 · 等待网络恢复（暂停重连） · 网络已拦截"
+            "Cisco · 等待网络恢复（暂停重连） · 网络已拦截"
         );
         assert_eq!(
             render(
@@ -794,7 +789,7 @@ mod tests {
                 }}),
                 false
             ),
-            "自建连接 · 正在重连 · 网络已拦截"
+            "Cisco · 正在重连 · 网络已拦截"
         );
         let req = argv(&["traffic", "--via", "proxy", "--query", "example"]).unwrap();
         assert_eq!(req.action, "traffic");

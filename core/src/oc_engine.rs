@@ -32,7 +32,7 @@
 
 use crate::dns_forwarder::{self, Forwarder, Upstreams};
 use crate::direct_routes::{self, DirectRoutes};
-use crate::network_guard::{self, Guard, Inputs, CISCO_HOLDER};
+use crate::network_guard::{self, Guard, Inputs};
 use crate::session::{AuthOutcome, DriverAction, SessionDriver};
 use crate::state_machine::SessionStatus;
 use serde::{Deserialize, Serialize};
@@ -158,8 +158,8 @@ const LOGIN_COMPONENT_UNTRUSTED: &str = "内置连接组件缺失或不可信，
 /// login never left this Mac, so no phone confirmation can come (§116).
 const LOGIN_NO_ROUTER: &str = "这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi";
 const LOGIN_BAD_GROUP: &str = "网关没有这个登录组（Group），请在账号设置里清空或修改 Group";
-const LOGIN_CLIENT_CERT_REQUIRED: &str = "VPN 网关需要客户端证书，请在设置里选择证书或改用经 Cisco 连接";
-const LOGIN_EXTRA_INPUT: &str = "网关要求额外验证输入（如动态口令或特定登录组），自建连接暂不支持，可改用经 Cisco 连接";
+const LOGIN_CLIENT_CERT_REQUIRED: &str = "VPN 网关需要客户端证书，请在设置的「账号」页选择证书";
+const LOGIN_EXTRA_INPUT: &str = "网关要求额外验证输入（如动态口令或特定登录组），AlwaysConnect 暂不支持";
 const LOGIN_REJECTED_OR_EXTRA: &str = "登录未通过（可能是账号密码错误，或网关要求额外验证）";
 
 /// What an attempt that ended before the tunnel tells the user (§116): a
@@ -408,7 +408,7 @@ pub const PROXY_ROUTES: &str = "proxy-routes";
 const PROXY_START_ERROR: &str = "代理转发没能接通，走代理的网站暂时打不开（不会改走直连）；可重新连接再试";
 
 const TUNNEL_RECONFIRM_ERROR: &str = "VPN 接口已变化，请重新连接；断线保护保持";
-const SPLIT_CAPACITY_ERROR: &str = "近一小时访问的网站过多，按网站分流暂时全部走 VPN；约一小时内自动恢复，无需重新连接";
+const SPLIT_CAPACITY_ERROR: &str = "近一小时访问的网站过多，分流暂时停用，全部走 VPN；约一小时内自动恢复，无需重新连接";
 enum SplitSync { Complete, PendingAdditions, Blocked }
 struct DirectRetry { until:Instant, delay:Duration }
 

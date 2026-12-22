@@ -72,9 +72,7 @@ pub extern "C" fn ac_network_check_without_engine() -> *mut c_char {
     let mut rows = if let Some(expected) = before.as_ref().and_then(network_check::held_own_expected) {
         network_check::run(&expected)
     } else {
-        let expected = before.as_ref().filter(|r| r.holder == crate::network_guard::CISCO_HOLDER)
-            .map(|r| network_check::cisco_expected(&r.inputs)).unwrap_or_default();
-        network_check::run_cisco(&expected)
+        network_check::run_idle()
     };
     if before != snapshot() { rows = network_check::changed(); }
     owned(serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into()))

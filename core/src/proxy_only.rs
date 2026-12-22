@@ -46,11 +46,9 @@ pub fn startup_retry_ms(reason: &str) -> u32 {
 }
 
 /// Whether the proxy-only session should run now. Only when the user wants
-/// proxies and nothing else owns them: the own connection's split runs them
-/// itself, and while Cisco's own client is connected its filter decides
-/// where traffic goes (§二十一).
-pub fn should_run(wanted: bool, engine_active: bool, cisco_active: bool) -> bool {
-    wanted && !engine_active && !cisco_active
+/// proxies and nothing else owns them: a connection's split runs them itself.
+pub fn should_run(wanted: bool, engine_active: bool) -> bool {
+    wanted && !engine_active
 }
 
 /// The scutil input that puts our DNS entry in place (`on`) or removes it.
@@ -398,10 +396,9 @@ mod tests {
 
     #[test]
     fn runs_only_when_wanted_and_nothing_else_owns_the_proxies() {
-        assert!(should_run(true, false, false));
-        assert!(!should_run(false, false, false));
-        assert!(!should_run(true, true, false), "the own connection's split runs them");
-        assert!(!should_run(true, false, true), "Cisco's client decides while it is connected");
+        assert!(should_run(true, false));
+        assert!(!should_run(false, false));
+        assert!(!should_run(true, true), "the own connection's split runs them");
     }
 
     #[test]

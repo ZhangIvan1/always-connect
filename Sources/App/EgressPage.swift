@@ -53,10 +53,10 @@ struct EgressProtectionPage: View {
     }
 
     private var config: EgressProtection { stored.rulesForEditing }
-    /// Protection is actively running (own connection up or proxy-only session running, §71).
+    /// Protection is actively running (connected or proxy-only session running, §71).
     private var connected: Bool { preview?.connected ?? manager.egressActiveNow }
     private var available: Bool {
-        preview?.available ?? (manager.protectsDrops && (!manager.usesCisco || manager.state == .disconnected))
+        preview?.available ?? manager.protectsDrops
     }
     private var activeProxyRoutes: [ProxyRoute] {
         preview?.proxyRoutes ?? ProfileStore.loadAppSettings().activeProxyRoutes
@@ -116,9 +116,9 @@ struct EgressProtectionPage: View {
         .onAppear { visible = true; refresh(); openRequestedRule() }
         .onDisappear { visible = false; status = nil }
         .onReceive(ActionDispatcher.preferencesChanged) { _ in refresh() }
-        .onChange(of: window.egressRuleToOpen) { _ in openRequestedRule() }
-        .onChange(of: manager.showsConnected) { _ in refresh() }
-        .onChange(of: manager.proxyOnlyRunning) { _ in refresh() }
+        .onChange(of: window.egressRuleToOpen) { openRequestedRule() }
+        .onChange(of: manager.showsConnected) { refresh() }
+        .onChange(of: manager.proxyOnlyRunning) { refresh() }
         .background {
             if visible && config.isActive && preview == nil {
                 Color.clear.onReceive(Timer.publish(every: 5, tolerance: 1, on: .main, in: .common).autoconnect()) { _ in refresh() }
@@ -166,9 +166,7 @@ struct EgressProtectionPage: View {
         return PageHeader(symbol: "checkmark.shield.fill", color: SettingsTone.shield, title: "出口保护",
                         status: look.line, dot: look.tint) {
             HStack(spacing: 8) {
-                if preview == nil && manager.usesCisco && manager.state != .disconnected {
-                    Button("去「分流」打开") { UserDefaults.standard.set("split", forKey: "settingsTab") }
-                } else if !(preview?.available ?? manager.protectsDrops) {
+                if !(preview?.available ?? manager.protectsDrops) {
                     Button("打开断线保护") { confirmDropProtection = true }
                 }
                 moreMenu
@@ -204,9 +202,6 @@ struct EgressProtectionPage: View {
 
     private var statusLook: StatusLook {
         let ruleCount = active.count
-        if preview == nil && manager.usesCisco && manager.state != .disconnected {
-            return .init(tint: .gray, line: "经 Cisco 客户端连接期间暂不可用，断开后自动恢复", lineColor: .secondary)
-        }
         if !available { return .init(tint: .gray, line: "要先打开断线保护才能用", lineColor: .secondary) }
         if config.groups.isEmpty { return .init(tint: .gray, line: "还没开始用：先添加一个保护", lineColor: .secondary) }
         if active.isEmpty { return .init(tint: .gray, line: "已全部暂停", lineColor: .secondary) }

@@ -29,7 +29,7 @@ struct EgressRuleText: View {
                 .frame(height: height)
                 .modifier(AlwaysInputChrome(focused: focused, paddingH: 6, paddingV: 6))
                 .accessibilityLabel(label)
-                .onChange(of: input) { updated in
+                .onChange(of: input) { _, updated in
                     let cleaned = TextTrim.liveRuleLines(old: lastValue, new: updated)
                     if cleaned != updated {
                         input = cleaned
@@ -38,7 +38,7 @@ struct EgressRuleText: View {
                         lastValue = updated
                     }
                 }
-                .onChange(of: focused) { isFocused in
+                .onChange(of: focused) { _, isFocused in
                     if !isFocused {
                         let cleaned = TextTrim.ruleLines(input)
                         if cleaned != input { input = cleaned }

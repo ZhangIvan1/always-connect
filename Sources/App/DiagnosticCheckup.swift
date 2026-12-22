@@ -7,11 +7,9 @@ enum DiagnosticCheckup {
     @MainActor
     static func run(manager: HelperClient, completion: @escaping ([LeakCheckItem]) -> Void) {
         let vpn = manager.showsConnected
-        let cisco = manager.usesCisco
         let proxyOnly = manager.proxyOnlyRunning
-        let split = manager.ownConnection
         let settings = ProfileStore.loadAppSettings()
-        let needsHelper = vpn || proxyOnly || manager.networkHeld || (!cisco && manager.state != .disconnected)
+        let needsHelper = vpn || proxyOnly || manager.networkHeld || manager.state != .disconnected
         let group = DispatchGroup()
         var rows: [LeakCheckItem] = []
         func finish(_ result: [LeakCheckItem]) {
@@ -40,15 +38,14 @@ enum DiagnosticCheckup {
         let lastListCheck = geo.lastSuccess
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            let rows = Self.localCheckup(certChoice: settings.clientCertificate, cisco: cisco,
+            let rows = Self.localCheckup(certChoice: settings.clientCertificate,
                                          listAvailable: listAvailable, lastListCheck: lastListCheck,
                                          autoUpdate: settings.isSiteListsAutoUpdateOn)
             DispatchQueue.main.async { finish(rows) }
         }
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            var observation = NetworkNeighbors.observe(oursActive: vpn && !cisco, ciscoTunnel: vpn && cisco,
-                                                       splitOn: split, proxyOnlyManagesDNS: proxyOnly)
+            var observation = NetworkNeighbors.observe(oursActive: vpn, proxyOnlyManagesDNS: proxyOnly)
             // Only the protocol is needed in a shareable result.
             observation.systemProxy = observation.systemProxy?.split(separator: " ").first.map(String.init)
             let notices = NetworkNeighbors.notices(observation)
@@ -112,7 +109,7 @@ enum DiagnosticCheckup {
         }
     }
 
-    private static func localCheckup(certChoice: String?, cisco: Bool, listAvailable: Bool,
+    private static func localCheckup(certChoice: String?, listAvailable: Bool,
                                      lastListCheck: Date?, autoUpdate: Bool) -> [LeakCheckItem] {
         let installed = HelperInstaller.isInstalled
         let same = installed && HelperInstaller.installedHelperMatchesBundle
@@ -123,9 +120,9 @@ enum DiagnosticCheckup {
                                  passed: listAvailable && !stale,
                                  detail: !listAvailable ? "本机缺少网站清单" : (stale ? "自动更新已开启，近 14 天未确认清单更新状态" : "本机已下载网站清单"))
         let cert: LeakCheckItem
-        if cisco || certChoice == "none" {
+        if certChoice == "none" {
             cert = LeakCheckItem(id: "certificate.expiry", item: "登录证书", passed: false, informational: true,
-                                 detail: cisco ? "登录证书由 Cisco 管理" : "自建连接未选用登录证书")
+                                 detail: "未选用登录证书")
         } else if let expiry = CertificateRelay.selectedIdentity(digest: certChoice)?.expires {
             let remaining = expiry.timeIntervalSinceNow
             let days = max(1, Int(ceil(remaining / 86_400)))
@@ -134,7 +131,7 @@ enum DiagnosticCheckup {
                                  passed: !soon, detail: remaining > 0 ? "约 \(days) 天后到期" : "已过期")
         } else {
             cert = LeakCheckItem(id: "certificate.expiry", warning: true, item: "登录证书", passed: false,
-                                 detail: "未读到自建连接登录证书的有效期")
+                                 detail: "未读到登录证书的有效期")
         }
         return [helper, list, cert]
     }

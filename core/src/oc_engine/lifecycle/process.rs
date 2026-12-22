@@ -90,7 +90,7 @@ impl Shared {
 
     pub(in crate::oc_engine) fn require_login_hold(&self, c: &mut Core) -> bool {
         let Some(port) = c.config.login_port.filter(|_| c.config.drop_protection) else { return true; };
-        let inputs = Inputs::login(&c.config.physical_if, c.config.login_gateways.clone(), port, false);
+        let inputs = Inputs::login(&c.config.physical_if, c.config.login_gateways.clone(), port);
         let applied = self.guard.install_login(&self.holder, &inputs).and_then(|()| self.guard.verify_login(&self.holder));
         if let Err(error) = applied {
             c.pf_error = Some(error.clone());
@@ -452,7 +452,7 @@ impl Shared {
                 c.tunnel_dns = servers.to_vec();
                 self.update_forwarder(c);
                 // Script-tun gets no reconnect hook. The gate's confirmed
-                // interface remains the owner; native mode rearms in its hook.
+                // interface remains the owner; utun mode rearms in its hook.
                 if !c.tunnel_retrying && !c.recovery_suspended() && c.child_alive() {
                     if let (Some(tun), Some((_, gateways))) = (c.tunnel_if.clone(), c.last_pf.clone()) {
                         self.load_pf(c, Some(tun), gateways, c.last_allow_direct_egress);

@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Compile real HelperClient I/O bindings against deterministic XPC/Cisco stubs.
+"""Compile real HelperClient I/O bindings against deterministic XPC stubs.
 Policy fault sequences live in Rust on_demand/runtime.rs, not duplicated here.
 """
 from pathlib import Path
 import sys
 root, output = map(Path, sys.argv[1:])
 source = '\n'.join(path.read_text() for path in sorted((root / 'Sources/App').glob('HelperClient*.swift')))
-service = (root / 'Sources/Helper/HelperDaemon.swift').read_text()
 def block(text, marker):
     start = text.index(marker)
     opening = text.index('{', start)
@@ -33,7 +32,7 @@ methods = [
     'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func watchRestore(',
     'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'private func scheduleProtectedLoginRetry(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
-    'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()', 'func setKillSwitch(', 'func setConnectionMode(',
+    'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()',
     'var mayPrepareLoginGateway:', 'func resetGatewayPreparation(', 'func expireGatewayPreparation()',
     'func prepareGatewayForConnection(',
     'func prepareGatewayWhileDirect(', 'func isGatewayPreparationCurrent(', 'func prepareUncachedGateway(',
@@ -44,7 +43,7 @@ methods = [
 ]
 body = '\n'.join(block(source, marker) for marker in methods)
 assert 'updateNetworkHeld(for: parsed)' in block(source, 'func applyState(')
-assert '(!cisco && manager.state != .disconnected)' in (root / 'Sources/App/DiagnosticCheckup.swift').read_text()
+assert 'manager.state != .disconnected' in (root / 'Sources/App/DiagnosticCheckup.swift').read_text()
 # The ordering fixtures use a synthetic engine start. Entry fixtures opt in to the complete production method.
 body = body.replace('func startStoredConnection(allowLookup:', 'func exerciseStoredConnection(allowLookup:', 1)
 body = body.replace('private func updateOwnLoginError(', 'func updateOwnLoginError(', 1)
@@ -65,8 +64,6 @@ fill_methods = fill_methods.replace('DispatchQueue.main.async {', 'DispatchQueue
 fill_methods = fill_methods.replace('deadline: .now() + 3) {', 'deadline: .now() + 3) { [self] in')
 disappear = block(view, '.onDisappear')[len('.onDisappear'):].replace('{', '{ [self] in', 1)
 
-service_protection = block(service, 'func setKillSwitch(')
-
 fixture = r'''
 import Foundation
 struct DispatchQueue {
@@ -85,7 +82,7 @@ final class Queue {
 struct AppRole { static let isSettings = false }
 enum RelayLog { static var lines: [String] = []; static func write(_ line: String) { lines.append(line) } }
 final class SettingsLink { static let shared = SettingsLink(); func send(_ action: String) {} }
-struct Settings { var onDemandEnabled: Bool?; var onDemandRules: [OnDemandRule]?; var isDropProtectionOn = true; var connectionMode = "cisco"; var clientCertificate: String? }
+struct Settings { var onDemandEnabled: Bool?; var onDemandRules: [OnDemandRule]?; var isDropProtectionOn = true; var clientCertificate: String? }
 struct Profile { var server = "vpn-a.example" }
 enum ProfileStore {
     static var settings = Settings(onDemandEnabled: true, onDemandRules: [])
@@ -97,21 +94,6 @@ enum ProfileStore {
 }
 enum HelperInstaller { static var installedHelperMatchesBundle = true }
 struct Tracker { func noteUserStop() {} }
-final class ServiceQueue {
-    var blocked = false
-    var pending: [() -> Void] = []
-    func async(execute: @escaping () -> Void) { pending.append(execute); drain() }
-    func drain() { while !blocked && !pending.isEmpty { pending.removeFirst()() } }
-}
-final class KillSwitch {
-    enum Mode: Int { case off = 0, connected = 1, blocking = 2 }
-    static let shared = KillSwitch()
-    var held = false
-    func set(mode: Mode, tunnelIf: String, gatewayIps: [String], reply: (Bool, String) -> Void) {
-        held = mode != .off
-        reply(true, "")
-    }
-}
 enum CLIOrchestrator { static let defaultSupportDir = URL(fileURLWithPath: "/") }
 enum LoginGatewayCache { static func rememberConnected(in dir: URL, target: String, peer: String) -> Bool { true } }
 struct GatewayAddress: Equatable {
@@ -130,18 +112,16 @@ final class LoginGatewayPreparation {
     enum Status { case idle, preparing, ready, unavailable, certificateRejected, timedOut, dnsFailed }
     var phase: Status = .idle
     var checks = 0
-    var ipv4Only = false
     var done: (() -> Void)?
     func status(for target: GatewayAddress) -> Status { phase }
     func confirmDirect() {}
-    func prepareWhileDirect(_ target: GatewayAddress, ipv4Only: Bool, completion: @escaping () -> Void) -> Status {
-        prepareWhileDirect(target, ipv4Only: ipv4Only, deadline: .now() + 2, completion: completion)
+    func prepareWhileDirect(_ target: GatewayAddress, completion: @escaping () -> Void) -> Status {
+        prepareWhileDirect(target, deadline: .now() + 2, completion: completion)
     }
-    func prepareWhileDirect(_ target: GatewayAddress, ipv4Only: Bool, deadline: DispatchTime,
+    func prepareWhileDirect(_ target: GatewayAddress, deadline: DispatchTime,
                             joinOnly: Bool = false, completion: @escaping () -> Void) -> Status {
         if joinOnly && phase != .preparing { return phase }
         guard DispatchTime.now() < deadline else { return .unavailable }
-        self.ipv4Only = ipv4Only
         if phase == .ready { return .ready }
         if phase != .preparing { checks += 1 }
         phase = .preparing
@@ -161,14 +141,6 @@ final class LoginGatewayPreparation {
 }
 LOGIN_GATEWAY_READINESS
 PROTECTED_NOTICE
-final class Service {
-    static func log(_ detail: String) {}
-    var preparedLogin: (target: String, gateways: [String], cisco: Bool)?
-    let queue = ServiceQueue()
-    var userReleased = true
-    func reconcileProxyOnly() {}
-    SERVER_PROTECTION_BODY
-}
 final class Resource {
     var pathUpdateHandler: (() -> Void)?
     var cancelled = false
@@ -189,33 +161,13 @@ enum ControlWire {
         return String(cString: raw)
     }
 }
-final class Cisco {
-    var completion: (() -> Void)?
-    var isManaging = true
-    var rearms = 0
-    func rearm() { rearms += 1 }
-    func refresh() {}
-    func disconnect(completion: @escaping () -> Void) {
-        isManaging = false
-        self.completion = completion
-    }
-}
-enum CiscoEngine {
-    static var observedState = "Disconnected"
-    struct Result { var status: Int32; var output: String }
-    static func run(_ args: [String], timeout: TimeInterval) -> Result {
-        precondition(args == ["state"] && timeout == 5)
-        return Result(status: 0, output: observedState)
-    }
-    static func parseState(_ text: String) -> String? { text }
-}
 final class Proxy {
     var code = 1
     var held = false
     var cachedGateway = true
     var opens = 0
     var finishPeers: [String] = []
-    func requestProtectedLogin(_ server: String, cisco: Bool, candidate: String, rejected: Bool,
+    func requestProtectedLogin(_ server: String, candidate: String, rejected: Bool,
                                allowPreparation: Bool, deadline: UInt64,
                                withReply reply: @escaping (UInt64, Bool, [String], String) -> Void) {
         opens += 1
@@ -260,10 +212,6 @@ final class Proxy {
     }
     var ownHoldReplies: [(Bool) -> Void] = []
     func getOwnProtectionHeld(withReply reply: @escaping (Bool) -> Void) { ownHoldReplies.append(reply) }
-    func setKillSwitch(_ mode: Int, tunnelIf: String, gatewayIps: [String], reply: @escaping (Bool, String) -> Void) {
-        let apply = { self.calls.append("arm"); self.held = mode != 0; reply(true, "") }
-        if HelperInstaller.installedHelperMatchesBundle { enqueue(apply) } else { apply() }
-    }
 }
 final class Client {
     enum State: Int { case disconnected, connecting, authenticating, awaitingApproval, connected, reconnecting }
@@ -281,7 +229,6 @@ final class Client {
     var loginWatchRetrying = false
     var loginStepFailure: String?
     var splitWarning: String?
-    var awaitingCiscoStart = false
     var loginIntentActive = false
     var gatewayTrustFailed = false
     var rejectedLoginHeld = false
@@ -296,7 +243,7 @@ final class Client {
     var loginProtectionNotice: String?
     let onDemand = OnDemandController()
     let onDemandDisconnect = OnDemandDisconnect()
-    let protection = OnDemandProtection()
+    let sessions = SessionTickets()
     var onDemandPaused = false
     var onDemandRuleName: String?
     var awaitingRestartRecovery = false
@@ -308,20 +255,15 @@ final class Client {
     var helperUnresponsive = false
     var hasCredentials = true
     var starts = 0
-    var pfWarning: String?
     var oldStateNotice: String?
-    var cisco: Cisco?
-    var ciscoLoginEntryOverride: String?
     var lastError: String?
     var relay: Relay? = Relay()
     var retiringRelay: Relay?
     var statusReadVersion: UInt64 = 0
     var holdReadVersion: UInt64 = 0
     var showsConnected: Bool { state == .connected && !gatewayTrustFailed }
-    var ownConnection = false
     var splitActivity: String?
     var switchIsOn: Bool { proxy.code != 0 || proxy.held }
-    var usesCisco: Bool { cisco != nil && !ownConnection }
     let proxy = Proxy()
     init() {
         setupOnDemandDisconnection()
@@ -337,7 +279,7 @@ final class Client {
     func retire(_ relay: Relay?) { retiringRelay = relay }
     func refreshHeld() {}
     func fetchNetworkHeld(completion: @escaping (Bool?) -> Void) { holdReplies.append(completion) }
-    func fetchTrustedLoginGateway(_ server: String, cisco: Bool, completion: @escaping (Bool?) -> Void) {
+    func fetchTrustedLoginGateway(_ server: String, completion: @escaping (Bool?) -> Void) {
         cachedReplies.append(completion)
     }
     func applyState(stateCode: Int, detail: String) { state = State(rawValue: stateCode)! }
@@ -350,12 +292,11 @@ final class Client {
         call(proxy) { completion($0) }
     }
     var exerciseCommonLogin = false
-    func startObservationAttempt(withHelper: Bool, gateway: String?) {}
+    func startObservationAttempt(gateway: String?) {}
     func startStoredConnection(allowLookup: Bool = false, start: ProtectedLoginStart = .automatic,
                                retry: Bool = false) -> Bool {
         if exerciseCommonLogin { return exerciseStoredConnection(allowLookup: allowLookup, start: start, retry: retry) }
-        protection.startSession(usesCisco: usesCisco)
-        cisco?.isManaging = true
+        _ = sessions.start()
         starts += 1
         proxy.code = 1
         return true
@@ -364,7 +305,6 @@ final class Client {
     func syncProxyOnly() {}
     func pushDirectDomains() {}
     func continueStoredConnection(_ profile: Profile, username: String, server: String, addresses: [String]?, session: UInt64) -> Bool {
-        cisco?.isManaging = true
         starts += 1
         proxy.code = 1
         return true
@@ -511,160 +451,43 @@ final class ViewLifecycle {
         check(queued.starts == 1 && queued.proxy.code == 1, "serial RPC observations release exactly one start")
 
         for finished in [false, true] {
-            let cisco = Client()
-            cisco.cisco = Cisco()
-            cisco.onDemandSettingsChanged()
-            cisco.prepareForForcedRestore()
-            cisco.gatewayTrustFailed = true
-            _ = cisco.connectWithStoredCredentials(manual: true)
-            CiscoEngine.observedState = "Connected"
-            cisco.cisco?.completion?()
-            if finished { cisco.forcedRestoreDone() } else { cisco.forcedRestoreAbandoned() }
-            check(cisco.gatewayTrustFailed != finished, "only a completed manual restore clears the certificate error")
-            check(cisco.starts == 0, "forced restore forwards raw Cisco state without declaring idle")
-            CiscoEngine.observedState = "Disconnected"
-            cisco.refreshStatus()
-            check(cisco.starts == 1, "Cisco CLI observation and recovery callback reach Rust")
+            let restore = Client()
+            restore.proxy.code = Client.State.connected.rawValue
+            restore.proxy.stopPending = true
+            restore.onDemandSettingsChanged()
+            restore.prepareForForcedRestore()
+            restore.gatewayTrustFailed = true
+            _ = restore.connectWithStoredCredentials(manual: true)
+            if finished { restore.forcedRestoreDone() } else { restore.forcedRestoreAbandoned() }
+            check(restore.gatewayTrustFailed != finished, "only a completed manual restore clears the certificate error")
+            check(restore.starts == 0, "forced restore forwards the service's raw state without declaring idle")
+            restore.proxy.code = Client.State.disconnected.rawValue
+            restore.refreshStatus()
+            check(restore.starts == 1, "the service observation and recovery callback reach Rust")
         }
         let delayed = Client()
-        delayed.cisco = Cisco()
         delayed.proxy.blocked = true
         var timers: [(Double, () -> Void)] = []
         delayed.onDemandDisconnect.schedule = { timers.append(($0, $1)) }
         delayed.onDemandSettingsChanged()
         _ = delayed.connectWithStoredCredentials(manual: true)
-        delayed.cisco?.completion?()
         timers.filter { $0.0 == 10 }.forEach { $0.1() }
         check(delayed.starts == 1, "bounded release reaches the production connection entry without status replies")
-        HelperInstaller.installedHelperMatchesBundle = false
-        delayed.setKillSwitch(1, tunnelIf: "utun9", gatewayIps: ["192.0.2.1"])
-        check(!delayed.proxy.calls.contains("arm"), "new Cisco protection waits behind the old server disconnect")
         delayed.proxy.blocked = false
         delayed.proxy.drain()
-        check(delayed.proxy.calls.firstIndex(of: "arm")! > delayed.proxy.calls.lastIndex(of: "disconnect")!
-              && delayed.proxy.held,
-              "old queued unload precedes rearm even on the old service")
         delayed.proxy.replies.forEach { $0() }
-        check(delayed.starts == 1 && delayed.proxy.held, "late disconnect replies cannot unload new protection")
-
-        HelperInstaller.installedHelperMatchesBundle = true
-        let lost = Client()
-        lost.cisco = Cisco()
-        lost.proxy.blocked = true
-        lost.proxy.dropsStatus = true
-        var lostTimers: [(Double, () -> Void)] = []
-        lost.onDemandDisconnect.schedule = { lostTimers.append(($0, $1)) }
-        lost.onDemandSettingsChanged()
-        _ = lost.connectWithStoredCredentials(manual: true)
-        lost.cisco?.completion?()
-        lostTimers.filter { $0.0 == 10 }.forEach { $0.1() }
-        lost.setKillSwitch(1, tunnelIf: "utun9", gatewayIps: ["192.0.2.1"])
-        lost.proxy.blocked = false
-        lost.proxy.drain()
-        check(lost.starts == 1 && lost.proxy.held, "new service arms protection even if every status reply is lost")
-        lost.proxy.replies.forEach { $0() }
-        check(lost.proxy.held, "late replies cannot remove the reply-independent arm")
-        let service = Service()
-        service.queue.blocked = true
-        service.queue.async { KillSwitch.shared.held = false }
-        service.setKillSwitch(1, tunnelIf: "utun9", gatewayIps: ["192.0.2.1"]) { _, _ in }
-        check(!KillSwitch.shared.held, "production service queues protection behind pending disconnect")
-        service.queue.blocked = false
-        service.queue.drain()
-        check(KillSwitch.shared.held && !service.userReleased, "production service installs protection after old unload")
+        check(delayed.starts == 1, "late disconnect replies cannot start or stop the new session")
 
         let slow = Client()
-        slow.cisco = Cisco()
+        slow.proxy.code = Client.State.connected.rawValue
+        slow.proxy.stopPending = true
         var deadlines: [() -> Void] = []
-        slow.onDemandDisconnect.schedule = { _, done in deadlines.append(done) }
+        slow.onDemandDisconnect.schedule = { seconds, done in if seconds < 10 { deadlines.append(done) } }
         slow.onDemandSettingsChanged()
+        slow.proxy.replies.forEach { $0() }
         deadlines.forEach { $0() }
         DispatchQueue.main.timers.forEach { $0() }
-        check(!slow.helperUnresponsive, "slow Cisco stop with a helper reply does not claim helper failure")
-
-        // Verify F4: the old service executes its status request but delays the reply.
-        HelperInstaller.installedHelperMatchesBundle = false
-        let lateArm = Client()
-        lateArm.cisco = Cisco()
-        lateArm.proxy.dropsStatus = true
-        lateArm.setKillSwitch(2, tunnelIf: "utun9", gatewayIps: ["192.0.2.1"])
-        lateArm.disconnectByUser()
-        lateArm.cisco?.completion?()
-        check(!lateArm.proxy.held, "F4 manual disconnect releases protection before the old status reply")
-        lateArm.proxy.delayedStatus.removeFirst()()
-        print("F4 observed held=\(lateArm.proxy.held) calls=\(lateArm.proxy.calls)")
-        check(!lateArm.proxy.held && !lateArm.proxy.calls.contains("arm"),
-              "F4 late old-service status reply cannot rearm after manual disconnect")
-
-        let lateOff = Client()
-        lateOff.cisco = Cisco()
-        lateOff.proxy.dropsStatus = true
-        lateOff.setKillSwitch(0, tunnelIf: "", gatewayIps: [])
-        _ = lateOff.connectWithStoredCredentials(manual: true)
-        lateOff.setKillSwitch(1, tunnelIf: "utun10", gatewayIps: ["192.0.2.2"])
-        lateOff.proxy.delayedStatus.removeLast()()
-        check(lateOff.proxy.held, "new session protection is installed before delivering old off")
-        lateOff.proxy.delayedStatus.removeFirst()()
-        check(lateOff.proxy.held && lateOff.proxy.calls.filter { $0 == "arm" }.count == 1,
-              "late old off cannot unload a new session's protection")
-
-        for reset in ["forced", "mode", "on-demand"] {
-            let c = Client()
-            c.cisco = Cisco()
-            c.proxy.dropsStatus = true
-            c.setKillSwitch(2, tunnelIf: "utun9", gatewayIps: ["192.0.2.1"])
-            if reset == "forced" { c.prepareForForcedRestore() }
-            if reset == "mode" { c.setConnectionMode(own: true) }
-            if reset == "on-demand" { c.onDemandSettingsChanged() }
-            c.proxy.delayedStatus.removeFirst()()
-            check(!c.proxy.held && !c.proxy.calls.contains("arm"), "production boundary cancels delayed protection: " + reset)
-        }
-        HelperInstaller.installedHelperMatchesBundle = true
-        let oldStop = Client()
-        oldStop.cisco = Cisco()
-        oldStop.disconnectByUser()
-        let oldCompletion = oldStop.cisco!.completion!
-        _ = oldStop.connectWithStoredCredentials(manual: true)
-        oldStop.setKillSwitch(1, tunnelIf: "utun10", gatewayIps: ["192.0.2.2"])
-        oldCompletion()
-        check(oldStop.proxy.held && oldStop.proxy.calls.filter { $0 == "disconnect" }.count == 1,
-              "old local-stop callback cannot submit another unload against a newer session")
-        DispatchQueue.main.timers.forEach { $0() }
-        check(lateArm.pfWarning == nil, "cancelled protection deadline cannot report a stale warning")
-        HelperInstaller.installedHelperMatchesBundle = false
-
-        let cancelled = Client()
-        cancelled.cisco = Cisco()
-        cancelled.proxy.dropsStatus = true
-        cancelled.setKillSwitch(2, tunnelIf: "utun9", gatewayIps: ["192.0.2.1"])
-        cancelled.prepareForForcedRestore()
-        cancelled.forcedRestoreAbandoned()
-        cancelled.setKillSwitch(1, tunnelIf: "utun10", gatewayIps: ["192.0.2.2"])
-        cancelled.proxy.delayedStatus.removeLast()()
-        cancelled.proxy.delayedStatus.removeFirst()()
-        check(cancelled.proxy.held && cancelled.cisco?.rearms == 1
-              && cancelled.proxy.calls.filter { $0 == "arm" }.count == 1,
-              "cancelled restore rearms surviving Cisco with a new intent and rejects the pre-restore reply")
-
-        let latest = Client()
-        latest.cisco = Cisco()
-        latest.proxy.dropsStatus = true
-        latest.setKillSwitch(2, tunnelIf: "utun9", gatewayIps: ["192.0.2.1"])
-        latest.setKillSwitch(0, tunnelIf: "", gatewayIps: [])
-        latest.proxy.delayedStatus.removeFirst()()
-        latest.proxy.delayedStatus.removeFirst()()
-        check(!latest.proxy.held && latest.proxy.calls.filter { $0 == "arm" }.count == 1,
-              "only the latest protection intent is submitted within one session")
-        HelperInstaller.installedHelperMatchesBundle = true
-        let fresh = Client()
-        fresh.cisco = Cisco()
-        fresh.proxy.blocked = true
-        fresh.setKillSwitch(2, tunnelIf: "utun9", gatewayIps: ["192.0.2.1"])
-        fresh.disconnectByUser()
-        fresh.cisco?.completion?()
-        fresh.proxy.blocked = false
-        fresh.proxy.drain()
-        check(!fresh.proxy.held, "new-service FIFO arm then manual disconnect still leaves direct networking")
+        check(!slow.helperUnresponsive, "a logout still running before the 10 s limit does not claim a service failure")
 
         let readiness = Client()
         readiness.prepareGatewayWhileDirect()
@@ -694,8 +517,8 @@ final class ViewLifecycle {
         readiness.prepareGatewayWhileDirect(retry: true)
         readiness.cachedReplies.removeFirst()(false)
         readiness.holdReplies.removeFirst()(false)
-        check(readiness.loginGatewayReadiness == .preparing && readiness.loginPreparation.checks == 1
-              && readiness.loginPreparation.ipv4Only, "confirmed direct own mode begins one IPv4 preparation")
+        check(readiness.loginGatewayReadiness == .preparing && readiness.loginPreparation.checks == 1,
+              "a confirmed direct network begins one preparation")
         readiness.prepareGatewayWhileDirect()
         check(readiness.cachedReplies.isEmpty, "reopening while preparing does not submit another request")
         readiness.loginPreparation.phase = .ready
@@ -730,12 +553,11 @@ final class ViewLifecycle {
         readiness.cachedReplies.removeFirst()(false)
         readiness.holdReplies.removeFirst()(false)
         let oldPreparation = readiness.loginPreparation.done
-        readiness.cisco = Cisco()
         readiness.resetGatewayPreparation()
         readiness.prepareGatewayWhileDirect()
         readiness.loginPreparation.phase = .ready
         oldPreparation?()
-        check(readiness.loginGatewayReadiness == .checking, "a late TLS result from the previous mode is ignored")
+        check(readiness.loginGatewayReadiness == .checking, "a late TLS result from the previous request is ignored")
         readiness.resetGatewayPreparation()
         readiness.cachedReplies.removeFirst()(true)
         check(readiness.loginGatewayReadiness == .idle, "a cancelled request cannot change readiness")
@@ -863,7 +685,6 @@ final class ViewLifecycle {
             let launch = Client()
             launch.onDemand.configure(enabled: false, rules: [])
             launch.exerciseCommonLogin = true
-            launch.cisco = Cisco()
             launch.rpcSilent = lateService
             PhysicalNetwork.available = !lateNetwork
             DispatchQueue.main.timers = []
@@ -894,6 +715,7 @@ final class ViewLifecycle {
                 launch.protectedLoginPathChanged()
                 launch.protectedLoginPathChanged()
             }
+            launch.watchLogin("stopped") // The engine answered; only retry callbacks could be left.
             tick() // Any superseded retry callback must have been cancelled.
             check(launch.networkHeld && launch.starts == 1 && !launch.protectedLoginRetryPending,
                   "restoring prerequisites starts exactly one protected login (lateService=\(lateService), lateNetwork=\(lateNetwork), starts=\(launch.starts), pending=\(launch.protectedLoginRetryPending), held=\(launch.networkHeld), opens=\(launch.proxy.opens), notice=\(launch.loginProtectionNotice ?? "none"))")
@@ -901,7 +723,6 @@ final class ViewLifecycle {
         let stoppedLaunch = Client()
         stoppedLaunch.onDemand.configure(enabled: false, rules: [])
         stoppedLaunch.exerciseCommonLogin = true
-        stoppedLaunch.cisco = Cisco()
         PhysicalNetwork.available = false
         DispatchQueue.main.timers = []
         stoppedLaunch.onDemand.holdLaunch()
@@ -914,7 +735,6 @@ final class ViewLifecycle {
               "disconnect cancels a waiting launch, including late network and timer callbacks")
         let manualOffline = Client()
         manualOffline.exerciseCommonLogin = true
-        manualOffline.cisco = Cisco()
         PhysicalNetwork.available = false
         _ = manualOffline.connectWithStoredCredentials(manual: true)
         PhysicalNetwork.available = true
@@ -1001,6 +821,6 @@ final class ViewLifecycle {
     }
 }
 '''
-for key, value in [('CALLBACKS', callbacks), ('METHODS', body), ('DISAPPEAR', disappear), ('EDITOR_FILL_BODY', fill_methods), ('SERVER_PROTECTION_BODY', service_protection), ('LOGIN_GATEWAY_READINESS', readiness), ('PROTECTED_NOTICE', block((root/'Sources/Shared/HelperXPC.swift').read_text(), 'enum ProtectedLoginNotice'))]:
+for key, value in [('CALLBACKS', callbacks), ('METHODS', body), ('DISAPPEAR', disappear), ('EDITOR_FILL_BODY', fill_methods), ('LOGIN_GATEWAY_READINESS', readiness), ('PROTECTED_NOTICE', block((root/'Sources/Shared/HelperXPC.swift').read_text(), 'enum ProtectedLoginNotice'))]:
     fixture = fixture.replace(key, value)
 output.write_text(fixture)

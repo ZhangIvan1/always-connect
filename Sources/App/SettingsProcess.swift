@@ -149,11 +149,10 @@ final class SettingsLink {
             let routes = ProfileStore.loadAppSettings().activeProxyRoutes
             ProxyHealth.shared.configure(routes)
             let selected = name == "checkProxies" ? routes : routes.filter { $0.id.uuidString == argument }
-            if client.proxyOnlyRunning || (client.ownConnection && client.showsConnected) {
+            if client.proxyOnlyRunning || client.showsConnected {
                 if name == "checkProxies" { client.refreshSplitActivity() }
                 ProxyHealth.shared.check(selected, force: name == "checkProxy")
             }
-        case "setSplit": client.setSplit(on: argument == "1")
         case "deleteDrop": if let uuid = UUID(uuidString: argument) { client.deleteDrop(uuid) }
         case "clearDropHistory": client.clearDropHistory()
         case "dropProtectionChanged": client.dropProtectionChanged()
@@ -161,9 +160,6 @@ final class SettingsLink {
         case "onDemandChanged": client.onDemandSettingsChanged()
         case "connect": reply(id, client.connectWithStoredCredentials(manual: true) ? "1" : "0"); return
         case "refreshStatus": client.refreshStatus()
-        case "ciscoTimeline":
-            client.ciscoTimelineForDiagnostics { [weak self] text in self?.reply(id, text) }
-            return
         case "control.diagnostics":
             Task { @MainActor [weak self] in
                 self?.reply(id, ControlWire.text(DiagnosticsExporter.controlFacts()))
