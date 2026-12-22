@@ -798,6 +798,13 @@ struct ConnectionsUITest {
             server: "VPN-A", username: "alice", password: "pw", group: "Staff", hasSavedCredentials: false)) == nil,
             "complete account draft passes validation")
 
+        // What connecting still needs: an installed service is never named
+        // as missing, whatever this user can read of its files (§124.7).
+        check(LoginCertificate.problem("none", [], serviceInstalled: true) == nil
+              && LoginCertificate.problem(nil, [], serviceInstalled: true)?.contains("没有找到公司发的证书") == true
+              && LoginCertificate.problem(nil, [], serviceInstalled: false)?.contains("安装后台服务") == true,
+              "with the service installed only the certificate can be missing")
+
         // 3. Split feature summary.
         var splitSettings = AppSettings()
         check(WizardLogic.splitSummary(splitSettings) == nil, "empty settings have no split summary")

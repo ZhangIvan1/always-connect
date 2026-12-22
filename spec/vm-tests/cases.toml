@@ -4395,6 +4395,30 @@ expect = [
 refs = ["DESIGN §三十二", "O1"]
 
 [[case]]
+id = "SVC-08"
+feature = "background-service"
+type = "regression"
+priority = "P1"
+method = "vm"
+group = "ui"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["console"]
+entry = "py:quality_ui_cases:case_svc_08"
+timeout_sec = 90
+harness = "batch"
+title = "装好后台服务后，设置不再说连接组件没装上"
+steps = [
+  "全新来宾装好后台服务，没有登录证书，没有 Homebrew 版 openconnect",
+  "打开设置的分流页",
+]
+expect = [
+  "红字说的是钥匙串里没有证书，不说后台服务或连接组件没装",
+]
+refs = ["DESIGN §124.7"]
+notes = "2026-12-22 完整虚拟机回归发现：组件目录只有 root 能进，App 以为没装，照提示重装也不消失。"
+
+[[case]]
 id = "UNI-01"
 feature = "uninstall"
 type = "functional"
