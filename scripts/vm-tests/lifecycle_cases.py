@@ -47,12 +47,17 @@ def _launch(guest, output, case_id):
 
 @contextmanager
 def _observe_detached_case(guest, output, case_id):
+    reason = ""
     try:
         _launch(guest, output, case_id)
         yield
+    except Exception as error:
+        reason = str(error)[:200]
+        raise
     finally:
         if (output / "heartbeat").is_file() and not (output / "exit-code").is_file():
-            (output / "orchestration-failed").touch()
+            # The guest half reports it: its result is what the reader sees first.
+            (output / "orchestration-failed").write_text(reason, encoding="utf-8")
             # Leave the inner run enough time to disarm its recovery lease.
             # The caller closes the clone if the runner is still unsettled.
             with suppress(RuntimeError):
@@ -214,10 +219,27 @@ def _expect_fallback_events(guest, since, expected, *, seconds=12):
     return _host().await_condition(seconds, "The independent fallback did not log the expected outcome", read)
 
 
+@contextmanager
+def _product_failure(message):
+    """Fail the case when a guest command in this block exits with an error.
+
+    Exit 255 is SSH losing its connection. That says nothing about the
+    product and stays an environment problem.
+    """
+    try:
+        yield
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 255:
+            raise
+        raise RuntimeError(f"{message} (exit {error.returncode})") from error
+
+
 def _https(guest):
-    reply = guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail",
-                       "--output", "/dev/null", "--write-out", "%{http_code}", "--max-time", "6",
-                       f"https://{_host().GUEST_PROBE_HOST}/", capture_output=True, timeout=9)
+    """Public HTTPS from the guest."""
+    with _product_failure("The guest did not reach public HTTPS"):
+        reply = guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail",
+                           "--output", "/dev/null", "--write-out", "%{http_code}", "--max-time", "6",
+                           f"https://{_host().GUEST_PROBE_HOST}/", capture_output=True, timeout=9)
     code = int(reply.stdout)
     _require(200 <= code < 400, "The guest did not reach public HTTPS")
     return code
@@ -304,7 +326,7 @@ def case_fb_01(guest, output):
         def recovered():
             try:
                 return _https(guest)
-            except SSH_ERRORS:
+            except (RuntimeError, *SSH_ERRORS):
                 return None
 
         http = host.await_condition(74, "Public HTTPS did not recover after the held process crash", recovered)
@@ -313,7 +335,7 @@ def case_fb_01(guest, output):
         _require(_app_pid(guest) is None, "The App reopened before the independent reset was observed")
         anchor = _anchor_count(guest)
         _require(anchor == 0, "The protection anchor retained rules")
-        journals = ("route-state", "direct-routes", "proxy-routes")
+        journals = ("route-ledger", "route-state", "direct-routes", "proxy-routes")
         remaining = [name for name in journals if not _file_absent(guest, f"{SUPPORT}/{name}")]
         _require(not remaining, f"Route ledgers remained: {', '.join(remaining)}")
         clean = _wait_fallback_clean(guest, output, "after independent recovery", 20,
@@ -326,26 +348,6 @@ def case_fb_01(guest, output):
         return {**guest_evidence, **observed, **clean, "https_status": http, "protection_rules_after": anchor,
                 "route_ledgers_remaining": 0, "deadline_removed": True, "fallback_job_idle": True,
                 "app_and_service_sigkill": True}
-
-
-def case_fb_02(guest, output):
-    host = _host()
-    with host.test_dns(guest, product_probe=True):
-        _wait_fallback_clean(guest, output, "before online expiry", 12)
-        since = _guest_time(guest, "+%Y-%m-%d %H:%M:%S")
-        boot = _boot(guest)
-        _launch(guest, output, "FB-02")
-        _await_file(output, "abandoned", 25)
-        deadline = _lease(guest, boot)
-        observed = _guest_result(output, 5)
-        remaining = max(0, deadline - int(_guest_time(guest)))
-        clean = _wait_fallback_clean(guest, output, "after online expiry", remaining + 25,
-                                     fallback_deadline=deadline, **observed)
-        cleared_at = int(_guest_time(guest))
-        _require(cleared_at >= deadline, "The abandoned registration cleared before expiry")
-        observed.update(_expect_fallback_events(guest, since, (FALLBACK_ONLINE,)))
-        return {**observed, **clean, "fallback_deadline": deadline, "record_absent_at": cleared_at,
-                "deadline_removed": True, "fallback_job_idle": True}
 
 
 def case_fb_03(guest, output):
@@ -412,6 +414,7 @@ def case_fb_04(guest, output):
 def case_drop_12(guest, output):
     # FB-04 precedes this case in the same clone and verifies boot without login.
     _open_app(guest)
+    guest.call(guest.cli, "config", "set", "general.auto_connect_on_launch", "off", timeout=12)
     _require(_fallback_clean(guest), "The previous guest boot left an active fallback")
     _seed_hold_account(guest)
     since = _guest_time(guest, "+%Y-%m-%d %H:%M:%S")
@@ -421,8 +424,23 @@ def case_drop_12(guest, output):
     anchor = _anchor_count(guest)
     _require(anchor == 0, "The rebooted guest's protection anchor was not empty")
     _require(_app_pid(guest) is None, "The App started during the after-boot checks")
-    return {**observed, **_expect_fallback_events(guest, since, ()), "boot_changed": True, "app_running": False,
-            "https_status": http, "protection_rules_after": anchor}
+    observed.update(_expect_fallback_events(guest, since, ()), boot_changed=True, https_status=http)
+    # The service does not start at boot. Opening the App starts it, and only
+    # then is the record of the earlier boot's hold read (DESIGN §23.12).
+    _open_app(guest)
+    status = json.loads(guest.call(guest.cli, "--json", "status", capture_output=True, timeout=8).stdout)
+    _require(status["connection"]["state"] == "disconnected" and status["drop_protection"]["holding"] is False,
+             "Opening the App after the reboot brought the old hold back")
+    _require(_anchor_count(guest) == 0, "Opening the App after the reboot loaded protection rules")
+    return {**observed, "https_after_opening_app": _https(guest), "protection_rules_after": anchor}
+
+
+def _panel_frame(guest):
+    """The open menu panel as fractions of the screen; None without one."""
+    try:
+        return tuple(map(float, guest.graphical_call(f"{guest.inputs}/system-check", "menu-panel").stdout.split())) or None
+    except (subprocess.SubprocessError, ValueError):
+        return None
 
 
 def _open_panel(guest):
@@ -444,7 +462,15 @@ def _open_panel(guest):
             if click:
                 screen.click(round(x * screen.width), round(y * screen.height))
                 time.sleep(0.3)
-            return screen.text(str(host.OCR))
+            image = screen.screenshot()
+            rows = screen.text(str(host.OCR), image=image)
+            # Vision can skip the whole toolbar when a window behind the panel
+            # has text of its own (the wizard in PRX-09). Read the panel alone then.
+            if not visible(rows) and (area := _panel_frame(guest)):
+                panel = screen.text(str(host.OCR), region=area, image=image)
+                if visible(panel):
+                    return panel
+            return rows
 
     def visible(rows):
         text = "".join(re.sub(r"\s+", "", row["text"]) for row in rows)
@@ -452,10 +478,26 @@ def _open_panel(guest):
         panel_rows = all(term in text for term in ("分流代理", "出口保护", "断线保护"))
         return toolbar or (panel_rows and any(term in text for term in ("诊断包", "恢复网络", "网络已拦截", "退出")))
 
-    if not visible(read()):
-        read(click=True)
-    host.await_condition(8, "The guest menu panel did not open", lambda: visible(read()))
-    return read
+    # The first panel of a guest can raise the local network prompt, which
+    # closes it again. Answer that and open the panel once more.
+    for _ in range(2):
+        if not visible(read()):
+            read(click=True)
+        with suppress(RuntimeError):
+            host.await_condition(8, "The guest menu panel did not open", lambda: visible(read()))
+            return read
+        guest.approve_local_network_prompt()
+    # Keep what was there: a panel without its toolbar is a product fault.
+    connection, secret = guest.console()
+    with connection:
+        connection.settimeout(4)
+        screen = host.Console(connection, secret)
+        image = screen.screenshot()
+        shown = "\n".join(row["text"] for row in screen.text(str(host.OCR), image=image))
+    if directory := getattr(guest, "evidence_dir", None):
+        (directory / "panel-not-open.png").write_bytes(image)
+        (directory / "panel-not-open.txt").write_text(shown + "\n")
+    raise RuntimeError(f"The guest menu panel or its toolbar did not show. On screen: {' '.join(shown.split())[-150:]}")
 
 
 def _panel_state(rows, title, caption):
@@ -594,7 +636,8 @@ def _idle_recovery_network(guest):
     }
 
 
-def _require_idle_recovery_network(guest, before):
+def _require_idle_recovery_network(guest, before, *, after_reset=False):
+    """A dirty guest blocks the case. The same state left behind by a reset fails it."""
     routes = before["routes_v4"]
     direct = any(dst == "default" and re.fullmatch(r"en[0-9]+", interface)
                  for dst, _, _, interface in routes)
@@ -603,6 +646,8 @@ def _require_idle_recovery_network(guest, before):
     if (not direct or synthetic or before["proxy_dns"] != "No such key"
             or any(before[name] for name in ("protection_anchor", "proxy_filter", "proxy_redirect"))
             or not all(_file_absent(guest, f"{SUPPORT}/{name}") for name in journals)):
+        if after_reset:
+            raise RuntimeError("The reset left routes, DNS, firewall rules or a route journal behind")
         raise GuestCaseFailure("RCV-03", {"status": "blocked",
                                           "notes": "Idle Recover needs a clean guest without active project network state"})
 

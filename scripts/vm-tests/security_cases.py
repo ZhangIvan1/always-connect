@@ -168,12 +168,12 @@ observed_scripts = {}
 deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 280
 File.write(ready, '{}')
 until File.exist?(done) || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
-  listing, result = Open3.capture2('/bin/ps', '-axww', '-o', 'uid=,command=')
+  listing, result = Open3.capture2('/bin/ps', '-axww', '-o', 'pid=,uid=,command=')
   abort unless result.success?
   listing.each_line do |line|
-    match = line.match(%r{^\s*0\s+(?:/bin/bash\s+)?(/[^\s]*?/Contents/Resources/(dev-helper|reset-network|uninstall)\.sh)(?:\s|$)})
+    match = line.match(%r{^\s*(\d+)\s+0\s+(?:/bin/bash\s+)?(/[^\s]*?/Contents/Resources/(dev-helper|reset-network|uninstall)\.sh)(?:\s|$)})
     next unless match
-    script, kind = match.captures
+    pid, script, kind = match.captures
     # The bootstrap command line may refer to the source App, but only
     # the interpreter of the real script has a script path as its argument.
     stage = script[%r{\A/private/tmp/alwaysconnect-root\.[A-Za-z0-9]{8}(?=/AlwaysConnect\.app/)}]
@@ -183,7 +183,11 @@ until File.exist?(done) || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= de
     end
     action = kind == 'dev-helper' ? 'install' : kind
     observed_scripts[action] = true
+    next if seen[action]
     begin
+      # The private copy goes away with its script, and checking the signature
+      # can take longer than the script runs. Hold the script meanwhile.
+      Process.kill('STOP', Integer(pid, 10))
       dir = File.lstat(stage)
       resource = File.lstat(script)
       next unless dir.directory? && dir.uid.zero? && (dir.mode & 0o777) == 0o700 &&
@@ -191,8 +195,14 @@ until File.exist?(done) || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= de
       verified_stages[stage] ||= system('/usr/bin/codesign', '--verify', '--strict', '--deep', "-R=#{requirement}",
                                         "#{stage}/AlwaysConnect.app", out: File::NULL, err: File::NULL)
       seen[action] = true if verified_stages[stage]
-    rescue Errno::ENOENT
-      # The script exited between ps and stat. Wait for another observation.
+    rescue Errno::ENOENT, Errno::ESRCH
+      # The script exited right after ps. Wait for another observation.
+    ensure
+      begin
+        Process.kill('CONT', Integer(pid, 10))
+      rescue Errno::ESRCH
+        nil
+      end
     end
   end
   sleep 0.04
@@ -206,8 +216,7 @@ def case_sec_05(guest, output):
     marker = f"{host.OUTPUT}/SEC-05"
     pin = (host.WORK / "input" / Path(guest.inputs).name / "app-signer").read_text().strip()
     _require(re.fullmatch(r"[a-f0-9]{40}", pin), "The candidate signer could not be read")
-    _require(host.case_svc_04(guest, output)["installed_cdhash_matches_receipt"],
-             "Initial helper signature did not match its recorded CDHash")
+    host.verify_installed_service(guest)
     with ThreadPoolExecutor(max_workers=1) as executor:
         sampler = executor.submit(guest.root, "/usr/bin/ruby", "-e", _SCRIPT_OBSERVER,
                                   f"{marker}/sampling", f"{marker}/stop-sampling", pin, timeout=290)
@@ -215,9 +224,9 @@ def case_sec_05(guest, output):
             _await_file(output, "sampling", 12)
             guest.approve_app_authorization("recover")
             guest.approve_app_authorization("helper", "install")
-            secure = host.case_svc_04(guest, output)
+            secure = host.verify_installed_service(guest)
             guest.root("/usr/bin/codesign", "--verify", "--strict", HELPER)
-            host.case_uni_01(guest, output)
+            host.uninstall_app(guest, output)
         finally:
             (output / "stop-sampling").touch()
         evidence = json.loads(sampler.result(timeout=12).stdout)

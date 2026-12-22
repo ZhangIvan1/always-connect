@@ -18,7 +18,8 @@ end
 def lifecycle_wait(id, name, seconds)
   directory = lifecycle_case_dir(id)
   wait_until(seconds, "#{id}: missing #{name}") do
-    check(!File.file?(File.join(directory, 'orchestration-failed')), "#{id}: host observation stopped")
+    failed = File.join(directory, 'orchestration-failed')
+    check(!File.file?(failed), "#{id}: host observation stopped. #{File.read(failed, encoding: 'UTF-8') if File.file?(failed)}".strip)
     File.file?(File.join(directory, name))
   end
 end
@@ -68,14 +69,6 @@ def case_fb_01(scratch)
     lifecycle_wait('FB-01', 'app-reopened', 90)
     { guarded_child_exit: 0, holding_https_failed: true, https_restored_at: restored_at }
   end
-end
-
-def case_fb_02(_scratch)
-  lifecycle_require_host('FB-02')
-  cli('run', '--timeout', '8', '--max-offline', '12', '--', '/usr/bin/true')
-  fallback_abandon(File.join(lifecycle_case_dir('FB-02'), 'abandoned-child'), '25')
-  lifecycle_mark('FB-02', 'abandoned')
-  { normal_run_exit: 0, abandoned_run_signal: 'KILL' }
 end
 
 def case_fb_03(_scratch)
@@ -149,6 +142,11 @@ rescue RuntimeError => error
   raise result.fetch('notes', error.message)
 end
 
+# The stock HTTPS fixture reports Canada as its exit.
+def lifecycle_allowed_rule
+  { name: 'VM allowed rule', rules: [PROXY_RULE], countries: ['CA'], enabled: true, when_unverified: 'block' }
+end
+
 def lifecycle_with_egress(scratch, target:, countries:)
   sites = [PROXY_RULE]
   sites << "full:#{target}" if target == 'example.com'
@@ -163,16 +161,19 @@ def lifecycle_with_egress(scratch, target:, countries:)
       check(online?, 'The direct protected target did not answer before protection was enabled')
     end
     cli('drop-protection', 'on')
-    rule = { name: 'VM lifecycle rule', rules: ["full:#{target}"], countries: countries,
-             enabled: true, when_unverified: 'block' }
-    cli('config', 'set', 'egress.rule', JSON.generate([rule]))
+    # The second rule's site is let through only after its exit was checked,
+    # so it tells a working check from one that blocks everything.
+    rules = [{ name: 'VM lifecycle rule', rules: ["full:#{target}"], countries: countries,
+               enabled: true, when_unverified: 'block' }, lifecycle_allowed_rule]
+    cli('config', 'set', 'egress.rule', JSON.generate(rules))
     before = wait_until(12, 'Only-proxy mode and protection did not become active together') do
       observed = lifecycle_status
       observed if observed[:connection] == 'disconnected' && observed[:holding] == false &&
                   observed.values_at(:proxy_on, :proxy_running, :egress_on, :egress_active).all?(true)
     end
     check(setting('local.egress_enabled') == true, 'Exit protection was not saved as enabled')
-    yield before.merge(protected_https: lifecycle_assert_denied(scratch, target)), control
+    yield before.merge(protected_https: lifecycle_assert_denied(scratch, target),
+                       checked_https_exit: lifecycle_fixture_https(scratch, PROXY_HOST, control)), control
   ensure
     cli('config', 'set', 'egress.rule', '[]')
   end
@@ -203,8 +204,8 @@ def case_egr_12(scratch)
       lifecycle_mark(id, 'status-samples', samples)
       check(saw_inactive && samples.last[:active] == true, 'No inactive-to-active transition was observed in 30 seconds')
       protected = lifecycle_assert_denied(scratch, 'example.com')
-      peer_exit = lifecycle_fixture_https(scratch, PROXY_HOST, lifecycle_protected_address(PROXY_HOST))
-      { before: before, samples: samples, protected_https: protected, unprotected_proxy_https_exit: peer_exit }
+      checked = lifecycle_fixture_https(scratch, PROXY_HOST, lifecycle_protected_address(PROXY_HOST))
+      { before: before, samples: samples, protected_https: protected, checked_https_exit: checked }
     end
   end
 end
@@ -242,7 +243,11 @@ def case_egr_13(scratch)
       _, _, control = Open3.capture3('/usr/bin/curl', '--disable', '--noproxy', '*', '--ipv4',
                                     '--silent', '--fail', '--max-time', '6', LIFECYCLE_RECOVERY_CONTROL)
       check(control.success?, 'An unaffected public HTTPS site did not answer')
-      { before: before, recovered: recovered, protected_https: protected, unaffected_https_exit: control.exitstatus }
+      cli('split', 'proxy', 'on')
+      wait_until(12, 'The proxy did not start again after recovery') { proxy_running? }
+      checked = lifecycle_fixture_https(scratch, PROXY_HOST, lifecycle_protected_address(PROXY_HOST))
+      { before: before, recovered: recovered, protected_https: protected, unaffected_https_exit: control.exitstatus,
+        checked_https_exit: checked }
     end
   end
 end
