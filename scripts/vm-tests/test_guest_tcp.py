@@ -29,7 +29,7 @@ class GuestTCPTest(unittest.TestCase):
             "  puts kept.closed?\nend"), "false\ntrue")
 
     def test_the_socks_fixture_accepts_an_ipv6_association_address(self):
-        # sing-box asks for UDP with [::]:0; the fixture used to hang up (HY-01, TUN-08).
+        # sing-box asks for UDP with [::]:0; the fixture used to hang up (TUN-08).
         fixtures = HELPER.with_name("fixtures.rb")
         self.assertEqual(self.ruby(
             f"load {str(fixtures)!r}\n"

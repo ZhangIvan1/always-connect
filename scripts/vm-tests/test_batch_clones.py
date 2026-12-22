@@ -36,7 +36,7 @@ class AttendedCandidateImageTests(unittest.TestCase):
                 case("DROP-01", "protection", "fresh-clone", seconds=600),
                 case("DROP-02", "protection", "fresh-clone", seconds=600),
                 case("UPD-03", "update-geo", "fresh-base"),
-                case("UNI-01", "service-security", "fresh-base"),
+                case("UNI-02", "service-security", "fresh-base"),
             ],
         }
         self.events = []
@@ -159,13 +159,13 @@ class CloneSourceTests(unittest.TestCase):
                          [(None, ["LC-A"]), (None, ["SEC-05"]), (None, ["LC-B"])])
 
     def test_consecutive_fresh_base_cases_still_share_their_base_clone(self):
-        rows = {row["id"]: row for row in (case("SVC-03", "service-security", "fresh-base"),
-                                            case("SVC-04", "service-security", "fresh-base"),
+        rows = {row["id"]: row for row in (case("SVC-02", "service-security", "fresh-base"),
+                                            case("SVC-03", "service-security", "fresh-base"),
                                             case("X", "service-security"))}
-        self.assertEqual(host.next_clone_cases(list(rows), rows, set(), split_base=True), ["SVC-03", "SVC-04"])
-        self.assertEqual(host.next_clone_cases(["X", "SVC-03"], rows, set(), split_base=True), ["X"])
-        self.assertEqual(host.next_clone_cases(list(rows), rows, {"SVC-04"}, split_base=True), ["SVC-03"])
-        self.assertEqual(host.next_clone_cases(list(rows), rows, {"SVC-03"}, split_base=True), ["SVC-03"])
+        self.assertEqual(host.next_clone_cases(list(rows), rows, set(), split_base=True), ["SVC-02", "SVC-03"])
+        self.assertEqual(host.next_clone_cases(["X", "SVC-02"], rows, set(), split_base=True), ["X"])
+        self.assertEqual(host.next_clone_cases(list(rows), rows, {"SVC-03"}, split_base=True), ["SVC-02"])
+        self.assertEqual(host.next_clone_cases(list(rows), rows, {"SVC-02"}, split_base=True), ["SVC-02"])
 
 
 if __name__ == "__main__":

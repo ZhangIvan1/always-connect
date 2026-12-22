@@ -57,29 +57,36 @@ public def case_dns_21(scratch)
     own_tun_configure(scratch, endpoint, placeholder: true)
     rule = vm_egress_fixture_rule('VM DNS failover', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS)
     own_tun_protect_and_wait_for_lookup(gateway)
-    vm_egress_set_rules(rule)
-    cli('egress', 'set', 'on')
     cli('connect')
     own_tun_connected(gateway)
-    wait_until(12, 'Exit protection did not activate inside the tunnel') { vm_egress_status['active'] == true }
-    address = '198.18.200.20'
-    answer = vm_dns_dig(PROXY_HOST)
+    # Protection goes on inside a live session: that order left protected
+    # names without an answer (DESIGN §94.6); the other one always worked.
+    vm_egress_set_rules(rule)
+    cli('egress', 'set', 'on')
+    wait_until(15, 'Exit protection did not activate inside the tunnel') { vm_egress_status['active'] == true }
+    # With the first server down the backup has 30 seconds to answer (L62).
+    begin
+      observed[:answered_after] = dns_tunnel_answered(gateway, 'turning protection on')
+    rescue RuntimeError => error
+      unanswered = error
+    end
     attempts = own_tun_events(gateway, 'doh').select { |row| row['name'] == PROXY_HOST }.map { |row| row['peer'] }
     bootstrap = %w[vm-dns-primary.example vm-dns-backup.example]
     report = cli_case_export_diagnostics(File.join(scratch, 'dns-failover.txt'))
     row = report.lines.find { |line| line.start_with?('- 出口保护规则 1：自定义DoH') }
-    observed.merge!(dns_rcode: answer[:rcode], answer_count: vm_dns_a(answer).size, doh_peers: attempts,
+    observed.merge!(doh_peers: attempts,
                     bootstrap_queries: own_tun_events(gateway, 'dns').count { |event| bootstrap.include?(event['name']) },
                     diagnostics_rule_present: !row.nil?,
                     diagnostic_using: row&.match(/当前：(首选|备用)/)&.[](1),
                     diagnostic_error: row&.match(/最近错误：([^，]+)/)&.[](1))
-    check(vm_dns_a(answer) == [address], 'The protected rule did not return the tunnel origin')
+    raise unanswered if unanswered
+
     check(attempts.first == 'primary' && attempts.drop(1).include?('backup'),
           'The gateway did not observe a backup DoH request after primary failure')
 
     body, _, https = Open3.capture3('/usr/bin/curl', '--disable', '--noproxy', '*', '--ipv4', '--silent', '--fail',
                                     '--max-time', '7', '--cacert', File.join(gateway, 'ca.pem'),
-                                    '--resolve', "#{PROXY_HOST}:443:#{address}", "https://#{PROXY_HOST}/")
+                                    '--resolve', "#{PROXY_HOST}:443:#{DNS_TUNNEL_ANSWER}", "https://#{PROXY_HOST}/")
     observed.merge!(https_exit: https.exitstatus, trace_requests: own_tun_events(gateway, 'exit-trace').size,
                     business_requests: own_tun_events(gateway, 'exit-business').size)
     check(https.success? && body.strip == 'alwaysconnect-cstp-origin' &&

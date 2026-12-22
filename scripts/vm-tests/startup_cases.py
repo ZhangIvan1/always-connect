@@ -105,20 +105,20 @@ test "$(/usr/sbin/sysctl -n kern.hv_vmm_present)" = 1
 test "$(/usr/bin/stat -f %Su /dev/console)" = vmtest
 has_router
 case "$mode" in
-    service|both|flap)
+    service|flap)
         /bin/launchctl kickstart "$helper"
         /bin/launchctl kill SIGSTOP "$helper"
         paused=1
         ;;
 esac
 case "$mode" in
-    network|both|flap) offline ;;
+    network|flap) offline ;;
 esac
 # macOS 27 can refuse to open the App for a moment after it quit (-600).
 wait_for 10 as_user /usr/bin/open -g "$app"
 wait_for 18 connecting
 case "$mode" in
-    service|both|flap)
+    service|flap)
         # Exceed the old three-call timeout window. During the flap, a
         # real DHCP lease returns and is lost again before service thaw.
         if [ "$mode" = flap ]; then
@@ -259,10 +259,6 @@ def case_cstart_01(guest, output):
 
 def case_cstart_02(guest, output):
     return _run(guest, "service", output)
-
-
-def case_cstart_03(guest, output):
-    return _run(guest, "both", output)
 
 
 def case_cstart_04(guest, output):

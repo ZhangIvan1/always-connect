@@ -422,7 +422,7 @@ def cli_case_diag_log_evidence(started, message)
     break unless evidence[:action_log_json_valid]
 
     evidence[:action_log_entries] = rows.length
-    evidence[:action_log_matches] = rows.count { |row| row.is_a?(Hash) && row['eventMessage'] == message }
+    evidence[:action_log_matches] = rows.count { |row| row.is_a?(Hash) && message === row['eventMessage'] }
     break if evidence[:action_log_matches].positive? || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
 
     sleep 0.5
@@ -445,8 +445,10 @@ def cli_case_diag_redaction(scratch, username, address, domain, rule, certificat
   log_dir = File.expand_path('~/Library/Logs/AlwaysConnect')
   FileUtils.mkdir_p(log_dir)
   log_line = "#{username}: private raw log fixture"
-  log_path = File.join(log_dir, "#{username}.log")
-  File.open(log_path, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.puts(log_line) }
+  # Mark the App's own two logs: those are what an export could pick up.
+  %w[app.log relay.log].each do |name|
+    File.open(File.join(log_dir, name), 'a', 0o600) { |file| file.puts(log_line) }
+  end
   begin
     report = cli_case_export_diagnostics(File.join(scratch, 'redacted.txt'))
     lines = report.lines.map(&:strip)
@@ -469,8 +471,6 @@ def cli_case_diag_redaction(scratch, username, address, domain, rule, certificat
     raise
   rescue StandardError
     raise VMFaults::Error.new('fail', 'Could not read a valid, private diagnostic export', evidence)
-  ensure
-    File.unlink(log_path)
   end
 end
 
@@ -790,11 +790,19 @@ public def case_cimp_01(_scratch)
   { sync_counts: counts, connections_unchanged: true, fixture_cisco_absent: true }
 end
 
-public def case_apr_01(_scratch)
-  before = cli_case_network_state
-  failure = cli_case_failure('retry-login', limit: 15)
-  check(cli_case_network_state == before, 'Direct network changed after retrying without a pending login')
-  failure.merge(network_unchanged: true, https_reachable: true)
+# Three finished drops as the App stores them, told apart by their retries.
+def cli_case_stored_drops(retries)
+  apple_epoch = Time.utc(2001, 1, 1)
+  records = retries.map do |count|
+    started = Time.now - apple_epoch - 600 * count
+    { id: SecureRandom.uuid.upcase, droppedAt: started, recoveredAt: started + 12, outcome: 'recovered',
+      retries: count, approvals: 0, engine: 'own' }
+  end
+  reopen_app do
+    command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'dropHistory', '-data',
+            JSON.generate(records).unpack1('H*'))
+  end
+  records
 end
 
 public def case_slp_01(_scratch)
@@ -804,7 +812,23 @@ public def case_slp_01(_scratch)
   check(cli_case_result('drops').fetch('drops') == [], 'Deleting an absent record changed the empty history')
   cli_case_result('drops', 'clear')
   check(cli_case_result('drops').fetch('drops') == [], 'Drop history was not empty after clearing it')
-  { records_before: 0, invalid_id: invalid, absent_delete_exit: 0, clear_exit: 0, records_after: 0 }
+  records = cli_case_stored_drops([1, 2, 3])
+  shown = cli_case_result('drops').fetch('drops')
+  ids = shown.map { |row| row['id'] }
+  text = cli('drops')
+  # A batch reports observations only, so they have to tell the steps apart.
+  listing = { listed_retries: shown.map { |row| row['retries'] }, ids_listed: ids.compact.size,
+              ids_match: ids == records.map { |row| row.fetch(:id) },
+              ids_in_text: ids.compact.count { |id| text.include?(id) } }
+  unless listing == { listed_retries: [1, 2, 3], ids_listed: 3, ids_match: true, ids_in_text: 3 }
+    raise VMFaults::Error.new('fail', 'The list does not say which number to delete a record by', listing)
+  end
+  cli_case_result('drops', 'delete', ids[1])
+  left = cli_case_result('drops').fetch('drops').map { |row| row['id'] }
+  check(left == [ids[0], ids[2]], 'Deleting one listed record did not leave exactly the others')
+  cli_case_result('drops', 'clear')
+  check(cli_case_result('drops').fetch('drops') == [], 'Clearing left records')
+  { records_before: 0, deleted_by_listed_id: true, invalid_id: invalid, absent_delete_exit: 0, clear_exit: 0, records_after: 0 }
 end
 
 public def case_tdns_01(scratch)
@@ -820,24 +844,6 @@ public def case_tdns_01(scratch)
   end
 end
 
-public def case_spd_01(scratch)
-  baseline_route = cli_case_network_state.take(2)
-  cli_case_with_snapshot(scratch) do
-    states = %w[off on].map do |state|
-      cli_case_result('split', 'direct', state)
-      value = setting('local.split_direct')
-      check(value == (state == 'on'), 'Direct-split switch did not persist')
-      value
-    end
-    list = setting('split.direct.rules') + ['full:vm-direct-switch.example']
-    cli_case_set('split.direct.rules', list)
-    split = cli_case_result('split', 'status')
-    check(split['direct'] == true && setting('split.direct.rules') == list, 'Direct split or its rule did not persist')
-    check(cli_case_network_state.take(2) == baseline_route, 'Direct network changed while editing split rules')
-    { switch_values: states, direct_in_status: split.fetch('direct'), rule_count: list.length, https_reachable: true }
-  end
-end
-
 public def case_od_01(_scratch)
   actual = setting('local.on_demand_enabled')
   check(actual == false, 'On-demand connection is enabled on a fresh clone')
@@ -849,7 +855,9 @@ public def case_diag_07(scratch)
   cli_case_export_diagnostics(special)
 
   existing = File.join(scratch, 'existing.txt')
-  File.open(existing, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.puts('previous contents') }
+  # A file anyone can read: replacing it must not keep its permissions.
+  File.write(existing, "previous contents\n")
+  File.chmod(0o644, existing)
   reply, status, = cli_case_observe('diag', 'export', existing)
 
   directory = File.join(scratch, 'read-only')

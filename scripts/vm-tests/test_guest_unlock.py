@@ -30,6 +30,16 @@ class GuestUnlockTest(unittest.TestCase):
             self.assertTrue(host.Guest.unlock_screen(screen))
         screen.click.assert_called_once_with(1000, 1125)
 
+    def test_the_local_network_prompt_is_answered_after_the_checkup_is_over(self):
+        guest = Mock()
+        guest.ssh_args.return_value = ("ssh",)
+        guest.approve_local_network_prompt.side_effect = [False, False, True]
+        probe = MagicMock()
+        probe.__enter__.return_value.poll.return_value = 0
+        with patch.object(host.subprocess, "Popen", return_value=probe), patch.object(host.time, "sleep"):
+            self.assertTrue(host.prepare_idle_checkup(guest))
+        self.assertEqual(guest.approve_local_network_prompt.call_count, 3)
+
     def approve(self, rows, matches):
         screen = Mock(width=2048, height=1536)
         screen.text.return_value = rows

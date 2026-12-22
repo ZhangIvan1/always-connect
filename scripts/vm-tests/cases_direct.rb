@@ -27,13 +27,25 @@ def case_prx_02(scratch)
   proxy_fixture_round_trip(scratch, 'http')
 end
 
+# Connections accepted so far by the listener on the site's real address. The
+# host starts it for the cases in DIRECT_COUNTERS (fixtures.rb).
+def direct_connections(id)
+  path = "/Volumes/My Shared Files/output/#{id}/direct-connections"
+  File.file?(path) ? File.readlines(path).size : 0
+end
+
+# A direct request that has to be answered and counted there.
+def direct_control(scratch, id)
+  before = direct_connections(id)
+  smoke_proxy_request(scratch, '--resolve', "#{PROXY_HOST}:443:#{SMOKE_DIRECT_ADDRESS}", expected: SMOKE_DIRECT_ORIGIN)
+  count = direct_connections(id)
+  check(count == before + 1, 'The direct fixture did not count the control connection')
+  count
+end
+
 def case_egr_22(scratch)
-  connections = '/Volumes/My Shared Files/output/EGR-22/direct-connections'
-  direct = ['--resolve', "#{PROXY_HOST}:443:203.0.113.31"]
   FileUtils.cp(File.expand_path('../../fixture-cert.pem', __dir__), scratch)
-  smoke_proxy_request(scratch, *direct, expected: SMOKE_DIRECT_ORIGIN)
-  count = File.readlines(connections).length
-  check(count.positive?, 'The direct fixture did not count the control connection')
+  count = direct_control(scratch, 'EGR-22')
   smoke_with_only_proxy(scratch, protect: true) do |_address, fixture|
     smoke_proxy_request(scratch)
     check(!smoke_origin_events(scratch, 'trace').empty?, 'The proxy origin did not verify the allowed exit')
@@ -41,7 +53,7 @@ def case_egr_22(scratch)
     smoke_verify_socks_outage(fixture.fetch('proxy'))
     _, _, probe = proxy_curl(scratch, '--ipv4')
     check(!probe.success?, 'The protected request succeeded without its proxy')
-    after = File.readlines(connections).length
+    after = direct_connections('EGR-22')
     check(after == count, 'The protected request initiated a direct connection')
     { protected_request_exit: probe.exitstatus, direct_control_reached: true, direct_connections_in_fault: after - count }
   end

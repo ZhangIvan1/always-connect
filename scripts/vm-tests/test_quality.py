@@ -1,8 +1,9 @@
 import copy
 import unittest
+from unittest.mock import Mock, patch
 
 from quality_system_cases import _assert_perf
-from quality_ui_cases import _neighboring_caption, _parse_rate, _proxy_menu_health, _speed_regions
+from quality_ui_cases import GuestUI, _neighboring_caption, _parse_rate, _proxy_menu_health, _speed_regions
 
 
 def row(text, x, y):
@@ -52,6 +53,23 @@ class QualityObservations(unittest.TestCase):
         self.assertEqual(_parse_rate("O B/s"), 0)
         self.assertEqual(_speed_regions([r for r in screen if r["text"] != "直连"], frame), {})
 
+    def test_panel_survives_the_local_network_question(self):
+        asked = [row("Allow “AlwaysConnect” to find", 0.5, 0.29), row("devices on local networks?", 0.5, 0.31)]
+        panel = [row("网络仍处暂停", 0.7, 0.1)]
+        guest = Mock()
+        guest.approve_local_network_prompt.return_value = True
+        reads = iter([asked, panel])
+        with patch("quality_ui_cases._open_panel", return_value=lambda: next(reads)) as opened:
+            self.assertEqual(GuestUI(guest).panel()(), panel)
+        self.assertEqual(opened.call_count, 2)
+        # The question can also come before the panel is up. Without one, a
+        # panel that does not open stays a failure.
+        with patch("quality_ui_cases._open_panel", side_effect=[RuntimeError("closed"), lambda: panel]):
+            self.assertEqual(GuestUI(guest).panel()(), panel)
+        guest.approve_local_network_prompt.return_value = False
+        with patch("quality_ui_cases._open_panel", side_effect=RuntimeError("closed")), self.assertRaises(RuntimeError):
+            GuestUI(guest).panel()
+
     def test_proxy_health_is_associated_with_the_named_row(self):
         rows = [row("VM SOCKS5", 0.35, 0.27), row("正常", 0.33, 0.3),
                 row("VM second SOCKS5", 0.37, 0.36), row("连不上", 0.34, 0.39)]
@@ -63,15 +81,21 @@ class QualityObservations(unittest.TestCase):
         self.assertFalse(_proxy_menu_health(menu, "VM second SOCKS5", "连不上"))
 
     def test_performance_comparison_rejects_median_regression_and_growth(self):
-        metrics = {"footprint_bytes": 4 * 1024**2, "cpu_percent": 0.3, "idle_wakeups_per_second": 1}
-        idle = {"idle": {name: {"medians": metrics.copy(), "samples": [metrics.copy() for _ in range(4)]}
-                         for name in ("app", "background_service")}}
-        _assert_perf(idle, idle, "SVC-06")
-        regression = copy.deepcopy(idle)
-        regression["idle"]["app"]["medians"]["cpu_percent"] = 5
-        with self.assertRaisesRegex(RuntimeError, "cpu_percent"):
-            _assert_perf(idle, regression, "SVC-06")
-        growth = copy.deepcopy(idle)
-        growth["idle"]["background_service"]["samples"][-1]["footprint_bytes"] = 13 * 1024**2
+        metrics = {"footprint_bytes": 4 * 1024**2, "cpu_percent": 0.0, "idle_wakeups_per_second": 1}
+        run = {phase: {name: {"medians": metrics.copy(), "samples": [metrics.copy() for _ in range(4)]}
+                       for name in ("app", "background_service")}
+               for phase in ("disabled", "protected_idle", "protected_active", "recovered")}
+        _assert_perf(run, run)
+        for name, value in (("cpu_percent", 2), ("idle_wakeups_per_second", 11)):  # 11: a 10 Hz timer left running
+            regression = copy.deepcopy(run)
+            regression["disabled"]["app"]["medians"][name] = value
+            with self.assertRaisesRegex(RuntimeError, name):
+                _assert_perf(run, regression)
+        growth = copy.deepcopy(run)
+        growth["protected_idle"]["background_service"]["samples"][-1]["footprint_bytes"] = 13 * 1024**2
         with self.assertRaisesRegex(RuntimeError, "footprint did not settle"):
-            _assert_perf(idle, growth, "SVC-06")
+            _assert_perf(run, growth)
+        kept = copy.deepcopy(run)
+        kept["recovered"]["app"]["medians"]["footprint_bytes"] = 13 * 1024**2
+        with self.assertRaisesRegex(RuntimeError, "retained more than 8 MiB"):
+            _assert_perf(kept, kept)

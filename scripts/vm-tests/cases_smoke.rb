@@ -210,6 +210,8 @@ def smoke_with_site_catalog
   end
 end
 
+SMOKE_IDLE_ROWS = %w[connection.lan connection.neighbors connection.quality geodata.version helper.version router.reachable].freeze
+
 def smoke_idle_checkup
   status = cli_json('status')
   state = status.dig('connection', 'state')
@@ -218,7 +220,9 @@ def smoke_idle_checkup
   check(state == 'disconnected' && proxy == false && running == false, 'Idle checkup requires a disconnected guest with proxy off')
   rows = smoke_checkup_rows
   required = rows.reject { |row| row['informational'] }
-  check(!required.empty?, 'Idle checkup returned only informational rows')
+  # The App leaves out what it could not read, so the rows are named here.
+  missing = SMOKE_IDLE_ROWS - required.map { |row| row['id'] }
+  check(missing.empty?, "The idle checkup had no result for #{missing.join(', ')}")
   failed = required.reject { |row| row['passed'] }
   unless failed.empty?
     ids = failed.map { |row| row['id'] }

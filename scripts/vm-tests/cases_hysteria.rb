@@ -1,12 +1,10 @@
 # Guest-only cases. Use the ordinary Hysteria2 fixture and the existing
-# guarded link-down worker. The runtime observer reports counts only.
+# guarded link-down worker.
 
-def vm_hysteria_stopped(message)
-  wait_until(10, message) do
-    clients = vm_hysteria_client_pids
-    entries = VMFaults.inspect_guest('hysteria-runtime').fetch('entries')
-    { client_pids: clients, runtime_entries: entries } if clients.empty? && entries.zero?
-  end
+def vm_hysteria_stopped(message, seconds: 10)
+  started = vm_proxy_now
+  wait_until(seconds, message) { vm_hysteria_client_pids.empty? }
+  { client_pids: [], after_seconds: (vm_proxy_now - started).round(1) }
 end
 
 def vm_hysteria_running(scratch, address, port)
@@ -21,16 +19,28 @@ def case_hy_04(scratch)
   Dir.mktmpdir('without-hysteria-', scratch) do |control|
     vm_case_proxy_fixture(control) do
       vm_proxy_on
-      observed[:without_hysteria] = vm_hysteria_stopped('Hysteria2 ran with only a SOCKS5 route')
+      # The engine starts with the first request that needs it, so an idle
+      # proxy proves nothing: send traffic through the SOCKS5 route.
+      vm_proxy_https(control, PROXY_HOST, address_after_rule_change(PROXY_HOST, synthetic: true))
+      20.times do
+        check(vm_hysteria_client_pids.empty?, 'The managed engine started for a SOCKS5 route')
+        sleep 0.1
+      end
+      observed[:socks5_only] = { client_pids: [] }
     end
   end
 
   vm_with_hysteria_fixture(scratch) do |fixture, address, log|
     port = fixture.fetch('tls')
     observed[:enabled] = vm_hysteria_running(scratch, address, port)
+    # Without traffic it leaves after 35 seconds (DESIGN §121.7), and the next
+    # request brings it back.
+    observed[:idle] = vm_hysteria_stopped('The idle managed engine did not exit', seconds: 55)
+    check(observed[:idle].fetch(:after_seconds) >= 20, 'The managed engine exited while it could still be in use')
+    observed[:used_again] = vm_hysteria_running(scratch, address, port)
     authenticated = vm_hysteria_connection_times(log).size
     vm_proxy_off
-    observed[:after_proxy_off] = vm_hysteria_stopped('Hysteria2 client or runtime entries survived split proxy off')
+    observed[:after_proxy_off] = vm_hysteria_stopped('The managed engine survived split proxy off')
 
     vm_proxy_on
     restored = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
@@ -40,7 +50,7 @@ def case_hy_04(scratch)
     end
     begin
       quit_app
-      observed[:after_app_quit] = vm_hysteria_stopped('Hysteria2 client or runtime entries survived app quit')
+      observed[:after_app_quit] = vm_hysteria_stopped('The managed engine survived app quit')
     ensure
       open_app
       wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }

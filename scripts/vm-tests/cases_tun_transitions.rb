@@ -71,12 +71,12 @@ def vm_tun_observe_loopback_skip(scratch, address)
   check(runtime.values_at('filter_rules', 'nat_rules') == [0, 0], 'The legacy proxy PF anchor was not empty')
   VMFaults.with_fault('lo0-skip', seconds: 45) do |fault|
     check(fault.applied.fetch('lo0_skipped'), 'The guest loopback skip was not applied')
-    if !vm_fault_residue.fetch('skipped').include?('lo0')
+    unless vm_loopback_skipped?
       raise VMFaults::Error.new('inject-failed', 'Loopback filtering was restored before the sample')
     end
     check(vm_proxy_route_tun(address) == interface, 'The proxy route changed during the injected fault')
     visit = vm_proxy_routing_visit(scratch, 'socks5')
-    if !vm_fault_residue.fetch('skipped').include?('lo0')
+    unless vm_loopback_skipped?
       raise VMFaults::Error.new('inject-failed', 'Loopback filtering was restored before the end of the sample')
     end
     restored = fault.restore

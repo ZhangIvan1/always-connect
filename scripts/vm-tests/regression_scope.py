@@ -27,6 +27,7 @@ GROUPS_BY_PREFIX = (
     (("core/src/route_owner", "core/src/reroute", "core/src/direct_routes", "Sources/Helper/DirectRoutes"),
      ("reroute", "utun", "protection")),
     (("core/src/control/", "Sources/App/Control", "docs/cli-actions.txt"), ("cli-run",)),
+    (("core/src/control/run",), ("fallback",)),
     (("core/src/config_share", "core/src/diagnostics", "core/src/event_history", "core/src/network_snapshot",
       "Sources/App/ConfigShare", "Sources/App/Diagnostics", "Sources/Helper/HelperSession+Observability"),
      ("sharing-diag", "diagnostics")),
@@ -37,10 +38,11 @@ VM_TESTS = "scripts/vm-tests/"
 SHARED_TEST_FILES = {"host.py", "batch.py", "faults.rb", "fixtures.rb", "guest.rb", "tcp.rb"}
 # Some case entries point to a Python coordinator which calls a Ruby case.
 RUBY_CASE_GROUPS = {
-    "cases_cli_extra.rb": ("cli-run", "fallback"),
+    "cases_cli_extra.rb": ("fallback",),
     "cases_imm_04.rb": ("reroute",),
     "cases_lifecycle.rb": ("fallback", "lifecycle", "reboot"),
     "cases_protection.rb": ("protection", "network-faults"),
+    "cases_proxy_perf.rb": ("split-proxy", "system-edge"),
     "cases_recovery.rb": ("lifecycle", "reroute"),
     "cases_release_recovery.rb": ("cli-run", "lifecycle", "reboot"),
     "cases_service.rb": ("service-security",),

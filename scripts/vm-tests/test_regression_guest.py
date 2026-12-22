@@ -125,8 +125,8 @@ class RegressionGuestTests(unittest.TestCase):
             row("CLI-01", group="smoke"), row("PRX-01", required=["tls_cert"]),
             row("DNS-01", group="dns", required=["tls_cert"]),
             row("DROP-05", group="network-faults", isolation="fresh-clone", seconds=240),
-            row("UNI-01", group="service-security", isolation="fresh-base"),
             row("UNI-02", group="service-security", isolation="fresh-base"),
+            row("SVC-02", group="service-security", isolation="fresh-base"),
         ])
         self.assertEqual([item["id"] for item in smoke[0].rows], ["CLI-01"])
         self.assertEqual([item["id"] for item in parallel[0].rows], ["DROP-05"])

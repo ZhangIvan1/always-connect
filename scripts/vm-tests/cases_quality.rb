@@ -75,7 +75,7 @@ def case_od_02(scratch)
         cli_json('logs', '--source', 'app', '--since', '5m').dig('result', 'lines')
           .grep(/disconnected.*role=on.demand/i)
       end
-      baseline_stops = read_stops.call.size
+      baseline_stops = read_stops.call
       cli('config', 'set', 'local.on_demand', JSON.generate(enabled: true, rules: [match, fallback]))
       check(own_tun_state.last == 'disconnected', 'The baseline network started a connection')
       VMFaults.with_fault('search-domain', seconds: 30, parameters: [domain]) do |fault|
@@ -95,7 +95,7 @@ def case_od_02(scratch)
               'The matching DNS search domain did not start the saved connection')
         observed[:search_domain_restored] = !fault.wait.fetch('injected_value_present')
         wait_until(20, 'Removing the search domain did not stop the automatic connection') do
-          own_tun_state.last == 'disconnected' && read_stops.call.size > baseline_stops
+          own_tun_state.last == 'disconnected' && (read_stops.call - baseline_stops).any?
         end
         observed[:after] = own_tun_state
         observed[:connection_started] = own_attempts(own_new_log(baseline)).any?
@@ -129,8 +129,8 @@ def case_diag_08(scratch)
       baseline = own_helper_log
       cli('connect')
       wait_until(20, 'The background service did not process the log rotation login') do
-        lines = own_helper_log
-        lines != baseline && lines.any? { |line| line.include?('spawning openconnect') }
+        # The rotation may replace the log, so look for a line not seen before.
+        own_attempts(own_helper_log - baseline).any?
       end
     ensure
       cli('disconnect')
@@ -149,14 +149,10 @@ def quality_perf_samples(samples)
   samples
 end
 
-def case_svc_06(_scratch)
+def case_egr_20(scratch)
   state = cli_json('status')
   check(state.dig('connection', 'state') == 'disconnected' && !state.dig('split', 'proxy_running'),
-        'The service idle comparison did not start idle')
-  { idle: quality_perf_samples(vm_proxy_perf_read) }
-end
-
-def case_egr_20(scratch)
+        'The overhead comparison did not start idle')
   disabled = quality_perf_samples(vm_proxy_perf_read)
   samples = vm_proxy_restore_settings(scratch) do
     smoke_with_only_proxy(scratch, protect: true) do |address|

@@ -244,6 +244,54 @@ int main(void){sleep(20);return 0;}'
     wait "$RUNNING_PID" 2>/dev/null || true
 fi
 
+# 7b command-line processes share the App's executable. One of them running
+# `run` needs the App to put the network back, so an update has to wait for it
+# and say so. Others are no reason to wait. The quit request is a stub here:
+# the real one goes to the App by bundle identifier, whichever copy that is.
+mkdir -p "$WORK/quit-stub"
+cat >"$WORK/quit-stub/osascript" <<'STUB'
+#!/bin/bash
+case "$*" in *" to quit"*) echo quit >>"$AC_QUIT_LOG"; exit 0 ;; esac
+exec /usr/bin/osascript "$@"
+STUB
+chmod +x "$WORK/quit-stub/osascript"
+export AC_QUIT_LOG="$WORK/quit-requests"
+cc -x c -o "$WORK/waiter" - <<<'#include <unistd.h>
+int main(void){sleep(90);return 0;}'
+cli_running() { # args of the command-line process; its pid in $CLI_PID
+    run releases.json --version v0.1.0 --allow-downgrade
+    cp "$WORK/waiter" "$DEST/Contents/MacOS/AlwaysConnect"
+    "$DEST/Contents/MacOS/AlwaysConnect" ctl "$@" & CLI_PID=$!
+    sleep 0.5
+    : >"$AC_QUIT_LOG"
+}
+cli_ended() { kill "$CLI_PID" 2>/dev/null || true; wait "$CLI_PID" 2>/dev/null || true; }
+update_refused_during_run() { # name, install.sh args...
+    local name=$1 began; shift; : >"$AC_QUIT_LOG"
+    began=$(date +%s)
+    PATH="$WORK/quit-stub:$PATH" run releases.json "$@"
+    if [ "$ST" != 0 ] && echo "$OUT" | grep -q "^错误：.*alwaysconnect run" && ! echo "$OUT" | grep -q "^STAGED " \
+        && [ $(( $(date +%s) - began )) -le 10 ] && [ ! -s "$AC_QUIT_LOG" ] \
+        && kill -0 "$CLI_PID" 2>/dev/null && [ "$(version_of "$DEST")" = 0.1.0 ]; then
+        pass "$name"
+    else fail "$name ($ST, $(( $(date +%s) - began ))s, quit requests: $(wc -l <"$AC_QUIT_LOG")) $OUT"; fi
+}
+cli_running run --timeout 60 -- /usr/bin/true
+update_refused_during_run update-waits-for-run --version v0.2.0 --yes
+# The App asks for a staged copy first and quits only when it has one.
+update_refused_during_run app-update-waits-for-run --version v0.2.0 --stage "$WORK/stage-during-run"
+cli_ended
+cli_running --json run -- /usr/bin/true
+update_refused_during_run update-waits-for-json-run --version v0.2.0 --yes
+cli_ended
+cli_running watch
+BEGAN=$(date +%s)
+PATH="$WORK/quit-stub:$PATH" run releases.json --version v0.2.0 --yes
+if [ "$ST" = 0 ] && [ "$(version_of "$DEST")" = 0.2.0 ] && [ $(( $(date +%s) - BEGAN )) -le 15 ] && [ ! -s "$AC_QUIT_LOG" ]; then
+    pass other-commands-do-not-hold-an-update
+else fail "other-commands-do-not-hold-an-update ($ST, $(( $(date +%s) - BEGAN ))s) $OUT"; fi
+cli_ended
+
 # 8 the App's "更新" button: UpdateChecker + the Rust decision + install.sh
 (cd "$ROOT/core" && cargo build --release --quiet)
 swiftc -O -parse-as-library "$ROOT/Sources/Shared/PrivatePipe.swift" "$ROOT/Sources/App/UpdateChecker.swift" "$ROOT/Sources/App/AppQuit.swift" "$ROOT/core/scripts/UpdateInstallTest.swift" \

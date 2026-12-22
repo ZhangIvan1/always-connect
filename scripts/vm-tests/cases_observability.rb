@@ -124,14 +124,11 @@ end
 # reached through the unanswered router, so the login never leaves the Mac.
 OBS_NO_ROUTER = '这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi'.freeze
 
-def case_obs_07(scratch)
+def obs_lost_router(scratch, drop_protection:)
   obs_online
   observed = []
-  # With drop protection the service is told the gateway's address up front.
-  # Without it, and without a login certificate, it has no address to probe
-  # and cannot name the router (§108.14).
-  login = obs_guarded_login(scratch, protected_login: false, drop_protection: 'on', fault: 'router-lost',
-                            fault_seconds: 200, run_seconds: 260, offline: 220) do
+  obs_guarded_login(scratch, protected_login: false, drop_protection: drop_protection, fault: 'router-lost',
+                    fault_seconds: 200, run_seconds: 260, offline: 220) do
     started = Time.now
     status = nil
     begin
@@ -151,14 +148,24 @@ def case_obs_07(scratch)
     check(log.any? { |line| line.include?('path check (网关探测): 路由器地址解析不到') }, 'The service log did not name the lost router')
     { router_lost_reported: true, seconds_to_report: (Time.now - started).round, earlier_errors: observed.size - 1 }
   end
-  login
+end
+
+# With drop protection the service is told the gateway's address up front.
+def case_obs_07(scratch)
+  obs_lost_router(scratch, drop_protection: 'on')
+end
+
+# Without it, and without a login certificate, the service has no gateway
+# address to try. The router alone has to answer the question.
+def case_obs_09(scratch)
+  obs_lost_router(scratch, drop_protection: 'off')
 end
 
 def case_obs_02(scratch)
   obs_guarded_login(scratch) do
     snapshot = cli_json('diag', 'snapshot').fetch('result').fetch('text')
     check(snapshot.match?(/^pf .*kind=login rules=[1-9]/), 'The snapshot did not verify the installed login rules')
-    check(snapshot.match?(/^pf-holder=\S+ gateways=\d+ port=443$/), 'Login gateway count or port is missing')
+    check(snapshot.match?(/^pf-holder=\S+ gateways=[1-9]\d* port=443$/), 'The login rules let no gateway through')
     check(snapshot.include?("path role=vpn-gateway address=#{OBS_LOGIN_GATEWAY} "), 'The configured gateway path is missing')
     { login_rules: true, gateway_path: true }
   end
@@ -194,26 +201,75 @@ rescue RuntimeError => error
   raise VMFaults::Error.new('fail', safe_error(error.message), capture_reasons: reasons)
 end
 
-def case_obs_04(scratch)
+# The five-minute, hourly and daily windows are covered by unit tests
+# (core/src/network_snapshot/store.rs); here the first request is kept and the
+# next ones are refused, and what is on disk stays small and private.
+def case_obs_04(_scratch)
   previous = obs_incidents.map { |row| row['id'] }
-  receipt = vm_fault_run(scratch, seconds: 500, offline: 65) do |finish|
-    obs_proxy_failure(scratch) do
-      began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      until Process.clock_gettime(Process::CLOCK_MONOTONIC) - began > 360
-        stdout, _, status = Open3.capture3(CLI, '--json', 'diag', 'snapshot', '--redact')
-        result = JSON.parse(stdout)
-        check(status.success? || result.dig('error', 'message').to_s.include?('限频'), 'Unexpected snapshot refusal')
-        sleep 12
-      end
-    end
-    finish.call
+  replies = 3.times.map do
+    stdout, _, status = Open3.capture3(CLI, '--json', 'diag', 'snapshot', '--redact')
+    refusal = JSON.parse(stdout).dig('error', 'message').to_s
+    check(status.success? || refusal.include?('限频'), 'Unexpected snapshot refusal')
+    sleep 1
+    status.success? ? 'kept' : 'limited'
   end
-  incidents = obs_incidents
-  fresh = incidents.reject { |row| previous.include?(row['id']) || row['reason'] != 'manual' }
-  check(fresh.length.between?(1, 2), 'A repeated trigger escaped the five-minute limit')
+  check(replies == %w[kept limited limited], "Three quick requests were #{replies.join(', ')}")
+  fresh = obs_incidents.reject { |row| previous.include?(row['id']) || row['reason'] != 'manual' }
+  check(fresh.length == 1, "Three quick requests left #{fresh.length} records")
   sizes = VMFaults.inspect_guest('incident-disk')
-  check(sizes.fetch('files') <= 20 && sizes.fetch('largest_bytes') <= 32 * 1024, 'Incident retention exceeded its bound')
-  { consecutive_seconds: 360, manual_snapshots: fresh.length, retention: sizes, run_exit: receipt.fetch(:exit) }
+  check(sizes.fetch('files').between?(1, 20) && sizes.fetch('largest_bytes') <= 32 * 1024, 'Incident retention exceeded its bound')
+  { replies: replies, retention: sizes }
+end
+
+# A proxy that stops answering leaves the network state of that moment on disk.
+# A proxy that answers but cannot open one site does not.
+OBS_REFUSED_SITE = 'vm-refused.example'.freeze
+
+def case_obs_10(scratch)
+  previous = obs_incidents.map { |row| row['id'] }
+  captured = -> { obs_incidents.reject { |row| previous.include?(row['id']) }.map { |row| row['reason'] } }
+  stop = File.join(scratch, 'proxy-down')
+  observed = {}
+  vm_case_proxy_fixture(scratch, sites: [PROXY_RULE, "full:#{OBS_REFUSED_SITE}"]) do
+    vm_proxy_on
+    address = address_after_rule_change(PROXY_HOST, synthetic: true)
+    vm_proxy_https(scratch, PROXY_HOST, address)
+    asked = vm_proxy_routing_requests(scratch).size
+    vm_proxy_denied(scratch, OBS_REFUSED_SITE, address_after_rule_change(OBS_REFUSED_SITE, synthetic: true))
+    check(vm_proxy_routing_requests(scratch).drop(asked).any? { |row| row['host'] == OBS_REFUSED_SITE },
+          'The proxy never received the site that it refuses')
+    vm_proxy_https(scratch, PROXY_HOST, address)
+    sleep 3
+    observed[:after_refused_site] = captured.call
+    check(observed[:after_refused_site].empty?, 'A site that the working proxy refused was recorded as a network failure')
+
+    outage = lambda do
+      File.write(stop, '')
+      vm_proxy_denied(scratch, PROXY_HOST, address)
+    end
+    outage.call
+    begin
+      wait_until(10, 'The unreachable proxy left no network snapshot') { captured.call.include?('proxy-unreachable') }
+    ensure
+      observed[:after_first_outage] = captured.call
+    end
+    section = obs_section(obs_export(scratch, 'proxy-incident.txt'), 'network.incidents')
+    check(section.include?('proxy-unreachable'), 'The diagnostic export does not list the snapshot')
+    check(!section.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/) && [PROXY_HOST, PROXY_NAME].none? { |name| section.include?(name) },
+          'The exported snapshot names an address, a site or the proxy')
+
+    File.unlink(stop)
+    vm_proxy_https(scratch, PROXY_HOST, address)
+    outage.call
+    sleep 4
+    observed[:after_second_outage] = captured.call
+    check(observed[:after_second_outage] == ['proxy-unreachable'], 'The same reason was recorded twice within five minutes')
+  end
+  observed
+rescue VMFaults::Error => error
+  raise VMFaults::Error.new(error.status, safe_error(error.message), observed.merge(error.observed))
+rescue StandardError => error
+  raise VMFaults::Error.new('fail', safe_error(error.message), observed)
 end
 
 def case_obs_06(scratch)
@@ -260,12 +316,16 @@ def case_obs_06(scratch)
   quit_app
   open_app
   wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
-  events = obs_section(obs_export(scratch, 'after-restart.txt'), 'events')
+  report = obs_export(scratch, 'after-restart.txt')
+  events = obs_section(report, 'events')
   check((events.include?('gateway-unreachable') || events.include?('login-transport-failed')) &&
         %w[proxy-unreachable service-replaced].all? { |event| events.include?(event) },
         'At least one earlier failure was lost across restart')
-  check(!events.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/) &&
-        [PROXY_HOST, 'vm-fixture', 'VPN-A'].none? { |secret| events.include?(secret) }, 'The diagnostic history includes private fields')
+  # Every section of every export, not only the history: the failed login and
+  # the replaced service leave their traces elsewhere too.
+  exports = %w[login.txt proxy.txt replaced.txt after-restart.txt].map { |name| File.read(File.join(scratch, name)) }
+  leaked = [OBS_LOGIN_GATEWAY, PROXY_HOST, 'vm-fixture', 'VPN-A'].select { |secret| exports.any? { |text| text.include?(secret) } }
+  check(!events.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/) && leaked.empty?, 'A diagnostic export includes private fields')
   obs_online
   { gateway_failure: true, proxy_failure: true, service_restart: true, after_app_restart: true, redacted: true,
     reopened_for_login_cleanup: login.fetch(:reopened_for_cleanup) }
