@@ -5299,6 +5299,7 @@ Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、
   - 迟到的停止请求立即答复。
   - 体检能指出搁浅路由。
 - **macOS CI**：`proxy-redirect-check` 以 root 在 runner 的真实路由表上造一条搁浅的 TEST-NET 主机路由，验证独占添加被拒绝、接管后指向真实路由器、随会话删除。
+- **会话模拟**（2026-12-22 补，§108.15）：`session-test.sh update-after-disconnect` 在 openconnect 还没退出时停掉后台服务，核对服务先撤掉自己的直连路由才结束。去掉 80.4 的等待，这一条失败。
 - **本机检查**：`build-local.sh --tests`、Cisco 引擎和证书转接 harness 全部通过。
 - **开销**：在同一台 Mac 上做隔离的 release 对照。路由表读取用真实的 netstat 子进程，477 条路由，三轮取中位数：
 

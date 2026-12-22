@@ -500,6 +500,23 @@ struct SessionHarness {
             }
             check(!FileManager.default.fileExists(atPath: journal.path), "the route undone on disconnect")
             assertReleased("own-lan-direct")
+        case "update-after-disconnect":
+            // §80.4: the App updates the service right after a disconnect, so
+            // launchd's SIGTERM comes while openconnect still signs off. The
+            // service has to take its routes back first; ended before that it
+            // left hundreds that only a reboot removed.
+            setenv("FAKE_STOP_DELAY", "2", 1)
+            setenv("FAKE_CONNECT_HOOK",
+                   "connect tun=utun99 gateway=198.51.100.7 lanex=172.31.240.0/20 phys=en0 physgw=192.0.2.1", 1)
+            defer { unsetenv("FAKE_STOP_DELAY"); unsetenv("FAKE_CONNECT_HOOK") }
+            let ledger = TestSeam.supportDir!.appendingPathComponent("route-ledger")
+            let rows = { (try? String(contentsOf: ledger, encoding: .utf8)) ?? "" }
+            check(connect(session) == true, "own connection accepted")
+            check(waitFor(10) { rows().contains("172.31.240.0/20 192.0.2.1") }, "the session owns a route")
+            check(disconnect(session), "disconnect replied")
+            check(rows().contains("172.31.240.0/20 192.0.2.1"), "openconnect is still signing off")
+            session.shutdown()
+            check(!FileManager.default.fileExists(atPath: ledger.path), "its route is undone before the service ends")
         case "own-protection-off":
             // 断线保护关 (DESIGN.md §26.19): the own connection loads no pf
             // set, and a drop (the stand-in exits after 2 s up) leaves
