@@ -491,6 +491,54 @@ struct ConnectionsUITest {
         print("PASS input auto-trim cleans paste and blur without fighting normal typing")
     }
 
+    /// The panel never leaves the screen: what does not fit scrolls between the
+    /// switches and the toolbar, and nothing scrolls while everything fits.
+    @MainActor private static func checkPanelOnSmallScreen(_ client: HelperClient) {
+        let icon = NSRect(x: 780, y: 744, width: 30, height: 24)
+        let screen = NSRect(x: 0, y: 70, width: 1024, height: 674)
+        check(PanelController.frame(size: NSSize(width: 340, height: 420), under: icon, in: screen)
+                == NSRect(x: 625, y: 320, width: 340, height: 420), "a panel that fits keeps its size under the icon")
+        let tall = PanelController.frame(size: NSSize(width: 340, height: 900), under: icon, in: screen)
+        check(tall == NSRect(x: 625, y: 76, width: 340, height: 664), "a taller panel stays below the menu bar and above the Dock (got \(tall))")
+
+        client.applyRemoteSnapshot(#"{"state":4,"lastError":"示例错误","pfWarning":"示例警告"}"#)
+        let host = PanelHostingView(rootView: PanelView(
+            manager: client, profile: Profile(), onStart: {}, onStop: {},
+            preview: PanelPreview(speed: PanelSpeed.Totals(ready: true, total: [1, 1], vpn: [1, 1], direct: [0, 0], proxy: [0, 0]))))
+        host.sizingOptions = .intrinsicContentSize
+        let natural = host.fittingSize
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: natural), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        func scrollArea(_ height: CGFloat) -> (visible: CGFloat, content: CGFloat, above: CGFloat, below: CGFloat, sides: ClosedRange<CGFloat>) {
+            host.frame = NSRect(x: 0, y: 0, width: 340, height: height)
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            host.layoutSubtreeIfNeeded()
+            func find(_ view: NSView) -> NSScrollView? { (view as? NSScrollView) ?? view.subviews.lazy.compactMap(find).first }
+            guard let scroll = find(host) else { fail("the panel has no scrolling part") }
+            let area = scroll.convert(scroll.bounds, to: host)
+            let top = host.isFlipped ? area.minY : host.bounds.height - area.maxY
+            return (area.height, scroll.documentView?.frame.height ?? 0, top, height - top - area.height, area.minX...area.maxX)
+        }
+        let roomy = scrollArea(natural.height)
+        check(natural.height > 400 && abs(roomy.content - roomy.visible) <= 1,
+              "the panel asks for all of its content and does not scroll (\(natural.height): \(roomy))")
+        let tight = scrollArea(400)
+        check(tight.content > tight.visible + 20 && abs(tight.above - roomy.above) <= 1 && abs(tight.below - roomy.below) <= 1
+                && tight.above > 100 && tight.below > 40,
+              "on a small screen only the middle scrolls (\(tight), with room \(roomy))")
+        // 2026-12-23 in a guest: with scroll bars always shown, as macOS does
+        // with a mouse, the panel had one all the time and lost its right margin.
+        check(NSScroller.preferredScrollerStyle == .legacy, "the test runs with scroll bars always shown")
+        for area in [roomy, tight] {
+            check(abs(area.sides.lowerBound - 16) <= 1 && abs(area.sides.upperBound - 324) <= 1,
+                  "the scrolling part keeps the panel's margins (\(area.sides))")
+        }
+        print("PASS the panel stays on a small screen with its switches and toolbar in place")
+    }
+
     /// One source for the panel and Settings, and no sentence twice (§94.4).
     @MainActor private static func checkPanelWords(_ client: HelperClient) {
         check(StatusLook.line("未连接，网络仍处暂停", "未连接，网络仍处暂停（断开即恢复直连）") == "未连接，网络仍处暂停（断开即恢复直连）",
@@ -573,6 +621,8 @@ struct ConnectionsUITest {
             window.close()
             check(overflow == nil, "panel subviews stay inside 340 pt for server \(name): \(overflow ?? "")")
         }
+
+        checkPanelOnSmallScreen(client)
 
         // Emulate a grouped Form that trailing-aligns narrow footers:
         // a full-width leading footer must start at x=0 and fill the 600 pt container.
