@@ -42,7 +42,7 @@ module VMFaults
   TUN_CRASH_WINDOW = 25
   TUN_CRASH_HOLD = 34
   TUN_CRASH_INTERVAL = 0.05
-  PHYSICAL_FAULTS = %w[link-down no-address no-route blackhole slow dns-servers search-domain router-arp observability-gateway].freeze
+  PHYSICAL_FAULTS = %w[link-down no-address no-route blackhole slow dns-servers search-domain router-arp router-lost observability-gateway].freeze
   FAULTS = {
     'link-down' => :link_down, 'no-address' => :no_address, 'no-route' => :no_route,
     'blackhole' => :blackhole, 'slow' => :slow,
@@ -50,7 +50,7 @@ module VMFaults
     'clock-jump' => :clock_jump, 'disk-fill' => :disk_fill, 'lo0-skip' => :lo0_skip,
     'forwarding' => :forwarding, 'top-anchor' => :top_anchor, 'bridge' => :bridge,
     'tun-crash' => :tun_crash, 'tun-reserve' => :tun_reserve,
-    'router-arp' => :router_arp, 'observability-swap' => :observability_swap,
+    'router-arp' => :router_arp, 'router-lost' => :router_lost, 'observability-swap' => :observability_swap,
     'observability-gateway' => :observability_gateway, 'recovery-residue' => :recovery_residue
   }.freeze
 
@@ -462,7 +462,7 @@ module VMFaults
       assert(hold.between?(1, 330), 'Fault window must be 1–330 seconds')
       log = open_log(account)
       resource = case name
-                 when 'link-down', 'no-address', 'no-route', 'blackhole', 'slow', 'lo0-skip', 'top-anchor', 'router-arp',
+                 when 'link-down', 'no-address', 'no-route', 'blackhole', 'slow', 'lo0-skip', 'top-anchor', 'router-arp', 'router-lost',
                       'observability-gateway' then 'network-path'
                  when 'dns-servers', 'search-domain' then 'resolver'
                  else name
@@ -847,10 +847,12 @@ module VMFaults
       end
     end
 
-    def router_arp
+    # An address in the guest's own subnet that nobody answers ARP for.
+    def unanswered_router
       mask = read(IFCONFIG, @interface)[/\binet #{Regexp.escape(@address)} netmask (0x[0-9a-f]+)\b/i, 1]
       verify(mask, 'The guest IPv4 subnet is unreadable')
-      subnet = IPAddr.new(@address).mask(IPAddr.new(Integer(mask, 16), Socket::AF_INET).to_s)
+      netmask = IPAddr.new(Integer(mask, 16), Socket::AF_INET).to_s
+      subnet = IPAddr.new(@address).mask(netmask)
       verify(subnet.private? && subnet.include?(@gateway), 'Expected an isolated guest NAT subnet')
       recorded = read('/usr/sbin/arp', '-an')
       # gvproxy answers ARP for its own host mapping (the top address of the
@@ -866,12 +868,33 @@ module VMFaults
         host unless answered
       end.reject(&:nil?).first
       verify(peer, 'No unanswered address in the guest NAT subnet')
+      [peer, netmask]
+    end
+
+    def router_arp
+      peer, = unanswered_router
       @checks << -> { physical_restored }
       restore = -> { execute('undo:restore-default-gateway', ROUTE, '-n', 'change', 'default', @gateway) }
       change('replace-default-gateway', restore, ROUTE, '-n', 'change', 'default', peer)
       @observe = lambda do
         verify(default_route == [@interface, peer], 'The guest did not select the unused router')
         { router_replaced: true }
+      end
+    end
+
+    # The network settings name a router that never answers, as on an office
+    # network whose router is gone. router_arp changes the routing table only:
+    # the service reads its router from the settings and rightly sees no loss.
+    def router_lost
+      peer, netmask = unanswered_router
+      service = network_service
+      @checks << -> { physical_restored }
+      restore = -> { execute('undo:dhcp-service', DNS, '-setdhcp', service) }
+      change('manual-router', restore, DNS, '-setmanual', service, @address, netmask, peer, limit: 20)
+      @observe = lambda do
+        # macOS checks a manual address for conflicts first; that took up to 21 s.
+        VMFaults.poll(40, 'The guest did not adopt the unanswered router') { default_route == [@interface, peer] }
+        { configured_router_unanswered: true }
       end
     end
 
@@ -1460,7 +1483,7 @@ def vm_fault_proxy_denial(address, error, status)
 
   # Curl can drop the underlying socket errno from its error message.
   # Confirm a generic connect failure directly against the same address.
-  Socket.tcp(address.to_s, 443, connect_timeout: 5) { nil }
+  guest_tcp(address.to_s, 443, 5) { nil }
   [nil, nil]
 rescue Errno::EHOSTUNREACH
   ['no-route', 'EHOSTUNREACH']

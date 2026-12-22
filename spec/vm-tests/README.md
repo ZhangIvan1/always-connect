@@ -293,6 +293,7 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
 | `dns-servers <地址>` | `networksetup -setdnsservers "$SVC" <地址>` | `scutil --dns` 里出现该地址 | `networksetup -setdnsservers "$SVC" Empty` |
 | `search-domain <域>` | `networksetup -setsearchdomains "$SVC" <域>` | `scutil --dns` 里出现该域 | `networksetup -setsearchdomains "$SVC" Empty` |
 | `clock-jump <+秒>` | `systemsetup -setusingnetworktime off; date $(date -v+<秒>S +%m%d%H%M%Y.%S)` | `date +%s` 比注入前大约多出设定秒数 | `systemsetup -setusingnetworktime on; sntp -sS time.apple.com` |
+| `router-lost` | `networksetup -setmanual <服务> <原地址> <掩码> <同网段不回 ARP 的地址>` | 默认路由指向该地址 | `networksetup -setdhcp <服务>` |
 | `disk-fill <保留 MB>` | `mkfile $(( $(df -m / \| awk 'NR==2{print $4}') - <保留 MB> ))m /Users/Shared/vmtest-fill` | `df -m /` 可用空间不超过保留值加 50 | `rm -f /Users/Shared/vmtest-fill` |
 | `lo0-skip` | `printf 'set skip on lo0\n' \| pfctl -O -f -` | `pfctl -s Interfaces -v` 显示 `lo0 (skip)` | `pfctl -O -f /etc/pf.conf` |
 | `forwarding` | `sysctl -w net.inet.ip.forwarding=1` | `sysctl -n net.inet.ip.forwarding` 为 1 | `sysctl -w net.inet.ip.forwarding=0` |
