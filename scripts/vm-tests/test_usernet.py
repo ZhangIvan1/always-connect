@@ -1,3 +1,4 @@
+import ipaddress
 import socket
 import subprocess
 import sys
@@ -21,6 +22,15 @@ class UserNetworkTests(unittest.TestCase):
         # Nothing listens on the host's other interfaces.
         self.assertTrue(all(key.startswith("127.0.0.1:") for key in stack["forwards"]))
 
+    def test_a_second_router_answers_beside_the_host_mapping(self):
+        stack = usernet.configuration("86:95:e7:17:c6:8c", 50123)["stack"]
+        # Whatever the guest reaches by another address is host loopback.
+        self.assertEqual(stack["nat"], {usernet.HOST_ADDRESS: "127.0.0.1", usernet.SECOND_HOP: "127.0.0.1"})
+        self.assertEqual(stack["gatewayVirtualIPs"], [usernet.HOST_ADDRESS, usernet.SECOND_ROUTER])
+        # The guest's router-switch fault counts back from the broadcast address.
+        subnet = ipaddress.ip_network(f"{usernet.GUEST_ADDRESS}/24", strict=False)
+        self.assertEqual(str(subnet.broadcast_address - 2), usernet.SECOND_ROUTER)
+
     def test_the_frame_socket_greets_gvproxy_and_carries_datagrams(self):
         with tempfile.TemporaryDirectory(prefix="acvm-", dir="/tmp") as directory:
             peer = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -39,10 +49,12 @@ class UserNetworkTests(unittest.TestCase):
     def test_a_slow_gvproxy_exit_is_left_to_the_host_check(self):
         network = usernet.UserNetwork("/w", "/w/log", "86:95:e7:17:c6:8c")
         network.process = subprocess.Popen((sys.executable, "-c",
-                                            "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"))
+                                            "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                                            "print(flush=True); time.sleep(30)"), stdout=subprocess.PIPE)
+        self.addCleanup(network.process.stdout.close)
         self.addCleanup(network.process.wait, timeout=3)
         self.addCleanup(network.process.kill)
-        time.sleep(0.3)  # let the child install its handler
+        network.process.stdout.readline()  # its handler is in place
         with patch.object(usernet, "STOP_GRACE", 0.2), \
              patch.object(network.process, "kill") as kill:  # stands in for a process that will not exit
             network.close()

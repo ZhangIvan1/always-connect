@@ -1,0 +1,756 @@
+# The VPN is already up when something goes wrong. These cases use the staged
+# gateway with the signed App's own relay, engine, routes and firewall. Each
+# runs detached inside the guest's alwaysconnect run (GUARDED_FIXTURE_CASES);
+# connected_cases.py holds the fixtures and the root observer on the host side.
+
+# From the fault, or from the network's return, to a working VPN.
+CONNECTED_BACK = 60
+# A public-looking address that no rule or fixture knows.
+CONNECTED_UNLISTED = '203.0.113.77'.freeze
+
+ConnectedSession = Struct.new(:id, :directory, :options, :endpoint, :address, :router, :tunnel, keyword_init: true)
+
+# nil while the App is away, so a case can poll across a crash or a relaunch.
+def connected_state
+  own_tun_state.last
+rescue GuestCommandFailed, JSON::ParserError
+  nil
+end
+
+def connected_counts(directory)
+  %w[login-complete connected].to_h { |name| [name, own_tun_events(directory, name).size] }
+end
+
+# Back on the session it already had: a new tunnel but no new login, so a real
+# gateway would not ask for another approval on the phone.
+def connected_again(session, before, started: lifecycle_now, logins: 0, within: CONNECTED_BACK)
+  wait_until([within - (lifecycle_now - started), 1].max, "The VPN did not come back within #{within} seconds") do
+    own_tun_events(session.directory, 'connected').size > before.fetch('connected') && connected_state == 'connected'
+  end
+  seconds = (lifecycle_now - started).round(2)
+  own_tun_connected(session.directory, connects: before.fetch('connected') + 1)
+  own_tun_dns(session.directory, session.options)
+  added = connected_counts(session.directory).fetch('login-complete') - before.fetch('login-complete')
+  check(added == logins, "Coming back took #{added} logins at the gateway instead of #{logins}")
+  seconds
+end
+
+# en0 is watched from before the fault until the VPN is back, while probes keep
+# asking for a public site. Only LAN, DHCP and link-local traffic may leave
+# (the staged gateway is on the LAN); the two pings prove both that the capture
+# sees packets and that the LAN stays reachable.
+def connected_without_leaks(session)
+  gateway = protection_capture_start(session.id)
+  protection_ping(gateway)
+  outcome = protection_with_active_probes(session.address) do
+    observed = yield
+    protection_ping(gateway)
+    lifecycle_mark(session.id, 'capture-stop.request')
+    observed.merge(capture: protection_capture_result(session.id, seconds: 15))
+  end
+  check(outcome.dig(:capture, 'gateway_ping_packets') >= 2, 'The capture missed the pings at its start and end')
+  outcome
+end
+
+def connected_direct_again(session, baseline)
+  wait_until(15, 'Routes, interface or system DNS did not return to direct mode') do
+    own_tun_state.last == 'disconnected' && !own_tun_interface && own_tun_network == baseline &&
+      protection_https(session.address).zero?
+  end
+  released = protection_request(session.id, 'released-9', seconds: 8)
+  check(released.fetch('rules').zero?, 'Protection rules were left behind after a manual disconnect')
+end
+
+# Connects the way the App does for a user, hands the live session to the block
+# and always leaves the guest on its direct network. The gateway serves one of
+# the sites the App tries after connecting; without it the App would end the
+# VPN after 30 seconds (OWN-TUN-06). connect: replaces the command that starts
+# the connection.
+def connected_case(scratch, id, protection: true, before_connect: nil, during_login: nil, connect: nil)
+  lifecycle_require_host(id)
+  protection_message(id, 'observer')
+  directory = own_tun_dir(id)
+  baseline = nil
+  observed = {}
+  own_tun_gateway(directory) do |endpoint, options, probe_handshakes|
+    own_tun_configure(scratch, endpoint)
+    own_tun_preflight(directory, options, observed)
+    session = ConnectedSession.new(id: id, directory: directory, options: options, endpoint: endpoint,
+                                   address: IPAddr.new(options.fetch('public_probe')))
+    before_connect&.call(session)
+    baseline = own_tun_network
+    session.router = baseline.first.first
+    begin
+      FileUtils.touch(File.join(directory, 'serve-web'))
+      connect ? connect.call(session) : cli('connect')
+      during_login&.call(session)
+      session.tunnel = own_tun_connected(directory)
+      own_tun_dns(directory, options)
+      if protection
+        cli('drop-protection', 'on')
+        wait_until(8, 'Drop protection did not turn on while connected') do
+          cli_json('status').dig('drop_protection', 'on') == true
+        end
+        sleep 1
+        protection_block_rules(id, 'held-0')
+      end
+      observed.merge!(yield(session))
+    rescue StandardError
+      observed.merge!(own_tun_failure_evidence(directory, probe_handshakes))
+      raise
+    ensure
+      failure = $!
+      begin
+        connected_cleanup(session, baseline)
+      rescue StandardError => cleanup
+        observed[:cleanup_failure] = safe_error(cleanup.message)
+        raise unless failure
+      end
+    end
+  end
+  observed.merge(direct_network_restored: true)
+rescue VMFaults::Error => error
+  raise VMFaults::Error.new(error.status, error.message, (observed || {}).merge(error.observed || {}))
+rescue StandardError => error
+  raise VMFaults::Error.new('fail', safe_error(error.message), observed || {})
+end
+
+def connected_cleanup(session, baseline)
+  unless protection_app_pid
+    open_app
+    wait_until(25, 'The App did not reopen for the cleanup') { Open3.capture3(CLI, 'version').last.success? }
+  end
+  cli('disconnect')
+  cli('wait', '--until', 'direct', '--timeout', '20')
+  connected_direct_again(session, baseline)
+end
+
+# The network goes away for ten seconds and comes back, as when Wi-Fi drops.
+# Then it does so four more times: its address returns a moment after the link,
+# and a route written in between once kept the VPN down for good, about every
+# third time (DESIGN §125.16).
+def case_own_tun_03(scratch)
+  connected_case(scratch, 'OWN-TUN-03') do |session|
+    before = connected_counts(session.directory)
+    first = connected_without_leaks(session) do
+      away = nil
+      restored = VMFaults.with_fault('link-down', seconds: 10) do |fault|
+        check(fault.applied.values_at('interface_up', 'physical_default_present') == [false, false],
+              'The guest link did not go down')
+        started = lifecycle_now
+        wait_until(8, 'The App still reported a working VPN with the network gone') do
+          status = cli_json('status')
+          status.dig('connection', 'state') == 'reconnecting' && status.dig('drop_protection', 'holding') == true
+        end
+        away = (lifecycle_now - started).round(2)
+        fault.wait
+      end
+      check(restored.values_at('trigger', 'same_default_route', 'ipv4_present') == ['deadline', true, true],
+            'The guest link did not come back at the end of the fault')
+      { reported_down_after: away, back_after_link: connected_again(session, before) }
+    end
+    again = [6, 9, 7, 8].map do |seconds|
+      sleep 3
+      before = connected_counts(session.directory)
+      VMFaults.with_fault('link-down', seconds: seconds, &:wait)
+      connected_again(session, before)
+    end
+    first.merge(back_after_four_more: again)
+  end
+end
+
+# The App dies while connected. Its relay carries the tunnel, so the tunnel
+# dies with it; the background service must keep the network closed, reopen the
+# App and get back on the saved session.
+def case_own_tun_04(scratch)
+  connected_case(scratch, 'OWN-TUN-04') do |session|
+    before = connected_counts(session.directory)
+    previous = protection_app_pid
+    check(previous, 'The App was not running before the crash')
+    connected_without_leaks(session) do
+      started = lifecycle_now
+      Process.kill('KILL', previous)
+      wait_until(40, 'The background service did not reopen the crashed App') do
+        current = protection_app_pid
+        current && current != previous
+      end
+      reopened = (lifecycle_now - started).round(2)
+      { app_sigkill: true, reopened_after: reopened, back_after: connected_again(session, before, started: started) }
+    end
+  end
+end
+
+# The background service dies while connected.
+def case_own_tun_05(scratch)
+  connected_case(scratch, 'OWN-TUN-05') do |session|
+    before = connected_counts(session.directory)
+    outcome = connected_without_leaks(session) do
+      started = lifecycle_now
+      replaced = protection_request(session.id, 'restart-helper', seconds: 34)
+      check(replaced == { 'pid_changed' => true, 'signal' => 9 }, 'launchd did not replace the killed background service')
+      { service_sigkill: true, back_after: connected_again(session, before, started: started) }
+    end
+    processes = protection_request(session.id, 'own-clean').fetch('openconnect_processes')
+    check(processes == 1, "#{processes} OpenConnect processes were running after the service came back")
+    outcome.merge(openconnect_processes: processes)
+  end
+end
+
+# Connected, but nothing gets through: the App gives up after 30 seconds and
+# hands the direct network back, the one time it ends a VPN on its own
+# (DESIGN §26.11). First the same session with one of its test sites answering
+# inside the tunnel, which has to stay up well past those 30 seconds.
+def case_own_tun_06(scratch)
+  connected_case(scratch, 'OWN-TUN-06') do |session|
+    healthy_until = lifecycle_now + 40
+    while lifecycle_now < healthy_until
+      check(own_tun_state.last == 'connected', 'The App ended a VPN whose traffic was getting through')
+      sleep 1
+    end
+    answered = own_tun_events(session.directory, 'web-request').size
+    check(answered.positive?, 'The App never asked for a test site through the tunnel')
+
+    cli('disconnect')
+    cli('wait', '--until', 'direct', '--timeout', '20')
+    File.unlink(File.join(session.directory, 'serve-web'))
+    before = connected_counts(session.directory)
+    cli('connect')
+    own_tun_connected(session.directory, connects: before.fetch('connected') + 1)
+    started = lifecycle_now
+    wait_until(60, 'The App kept a VPN that carried no traffic') { connected_state == 'disconnected' }
+    ended = (lifecycle_now - started).round(2)
+    check(ended >= 20, "The App ended the VPN after only #{ended} seconds")
+    cli('wait', '--until', 'direct', '--timeout', '10')
+    wait_until(8, 'Public HTTPS did not come back after the App ended the VPN') do
+      protection_https(session.address).zero?
+    end
+    check(protection_request(session.id, 'released-1').fetch('rules').zero?, 'Protection rules outlived the ended VPN')
+    reason = cli_json('status')['last_error']
+    check(reason.to_s.include?('上不了网'), "status did not say why the App ended the VPN: #{reason.inspect}")
+    lifecycle_mark(session.id, 'ended')
+    lifecycle_wait(session.id, 'panel-verified', 60)
+    check(own_tun_state.last == 'disconnected' &&
+          connected_counts(session.directory).fetch('connected') == before.fetch('connected') + 1,
+          'The App connected again on its own after ending the VPN')
+    { healthy_seconds: 40, test_site_requests: answered, ended_after: ended, panel_explains: true, status_reason: reason }
+  end
+end
+
+# The DNS fixture listens on the guest's own address, so its answers pass lo0,
+# where drop protection rightly lets no lookup through. A site on the direct
+# list needs a resolver on the network, as at home: the router.
+def connected_with_router_dns(session)
+  VMFaults.with_fault('dns-servers', seconds: 150, parameters: [session.router]) { yield }
+end
+
+# The listed site resolves through the local network, leaves by the physical
+# card and opens, while an address nobody listed stays in the VPN.
+def connected_listed_site(session, step, router: nil, seconds: 15)
+  started = lifecycle_now
+  seen = {}
+  begin
+    wait_until(seconds, "#{step}: the listed site did not leave by the physical network") do
+      site = system_ipv4(PROBE_HOST).first&.to_s
+      gateway, interface = site ? own_tun_route(site) : []
+      seen = { resolved: !site.nil?, interface: interface, router: gateway }
+      seen[:https] = interface == 'en0' && (router.nil? || gateway == router) && online?
+    end
+  rescue StandardError => error
+    raise VMFaults::Error.new('fail', safe_error(error.message), seen)
+  end
+  tunnel = own_tun_interface
+  check(tunnel && own_tun_route(CONNECTED_UNLISTED).last == tunnel, "#{step}: an unlisted address left the VPN")
+  { seconds: (lifecycle_now - started).round(2), router: seen[:router] }
+end
+
+# The direct list while connected: a listed site leaves by the physical
+# network with drop protection on, everything else stays in the VPN, and
+# existing connections follow the switch.
+def case_own_tun_07(scratch)
+  stream = nil
+  connected_case(scratch, 'OWN-TUN-07') do |session|
+    check(own_tun_route(session.address.to_s).last == session.tunnel && protection_https(session.address) != 0,
+          'The public site did not use the VPN before it was listed')
+    connected_with_router_dns(session) do
+      cli('config', 'set', 'split.direct.rules', JSON.generate(["full:#{PROBE_HOST}"]))
+      cli('split', 'direct', 'on')
+      first = connected_listed_site(session, 'first use')
+      own_tun_dns(session.directory, session.options)
+      site = system_ipv4(PROBE_HOST).first.to_s
+      stream = public_net_stream(PROBE_HOST, site)
+
+      cli('split', 'direct', 'off')
+      ended = public_net_stream_state(stream, 6)
+      check(%i[reset eof].include?(ended), 'A direct connection survived turning the direct list off')
+      wait_until(8, 'The site kept its direct route after the list was turned off') do
+        own_tun_route(site).last == session.tunnel
+      end
+      check(protection_https(IPAddr.new(site), seconds: 3) != 0, 'The site still opened outside the VPN')
+
+      cli('split', 'direct', 'on')
+      { listed_after: first.fetch(:seconds), old_connection: ended.to_s,
+        listed_again_after: connected_listed_site(session, 'switched back on').fetch(:seconds) }
+    end
+  ensure
+    stream&.close
+  end
+end
+
+# Opening the App connects without another click, and asks for one login only.
+def case_own_tun_08(scratch)
+  connected_case(scratch, 'OWN-TUN-08') do |session|
+    before = connected_counts(session.directory)
+    cli('config', 'set', 'general.auto_connect_on_launch', 'on')
+    cli('app', 'quit')
+    wait_for_app_quit
+    wait_until(12, 'Quitting the App did not give the direct network back') do
+      !own_tun_interface && own_tun_route.last == 'en0' && protection_https(session.address).zero?
+    end
+    check(protection_request(session.id, 'released-1').fetch('rules').zero?, 'Protection rules survived quitting the App')
+    started = lifecycle_now
+    open_app
+    { back_after_launch: connected_again(session, before, started: started, logins: 1) }
+  end
+end
+
+# Drop protection off: when the tunnel process ends, the direct network is
+# usable at once, and the traffic goes back into the VPN when that returns.
+def case_own_tun_09(scratch)
+  connected_case(scratch, 'OWN-TUN-09', protection: false) do |session|
+    before = connected_counts(session.directory)
+    check(protection_https(session.address) != 0, 'A public site opened outside the VPN while connected')
+    reject = File.join(session.directory, 'reject-connect')
+    FileUtils.touch(reject)
+    started = lifecycle_now
+    protection_request(session.id, 'kill-openconnect-1')
+    wait_until(15, 'The direct network was not usable after the VPN dropped with drop protection off') do
+      connected_state == 'reconnecting' && protection_https(session.address).zero?
+    end
+    direct_after = (lifecycle_now - started).round(2)
+    status = cli_json('status').fetch('drop_protection')
+    check(status == { 'on' => false, 'holding' => false }, 'The App reported a hold with drop protection off')
+    check(protection_anchor(session.id, 'sample-0').fetch('block_rules').zero?, 'Rules blocked the network with drop protection off')
+    wait_until(20, 'The App did not keep trying to reconnect') do
+      own_tun_events(session.directory, 'connect-rejected').any?
+    end
+    File.unlink(reject)
+    # The gateway turned the saved session down, so this login is due.
+    back = connected_again(session, before, logins: 1)
+    check(own_tun_route(CONNECTED_UNLISTED).last == own_tun_interface && protection_https(session.address) != 0,
+          'Public traffic stayed on the local network after the VPN came back')
+    # The drop is on record as recovered, and clearing the history works on a
+    # history that has something in it.
+    records = wait_until(8, 'The recovered drop was not recorded') do
+      drops = cli_json('drops').dig('result', 'drops')
+      drops if drops.any? { |row| row['outcome'] == 'recovered' }
+    end
+    cli('drops', 'clear')
+    check(cli_json('drops').dig('result', 'drops') == [], 'Clearing the drop history left records')
+    { direct_after: direct_after, back_after: back, recorded_drops: records.size, recorded_outcome: 'recovered' }
+  end
+end
+
+# Drop protection off and a gateway that is gone. openconnect tries again for
+# five minutes, and every packet went into the dead tunnel meanwhile (DESIGN
+# §125.1). Then it goes while protection holds the network: turning protection
+# off has to open it at once. Both times the saved session has to survive, or
+# coming back would take another approval on the phone.
+def case_own_tun_19(scratch)
+  connected_case(scratch, 'OWN-TUN-19', protection: false) do |session|
+    gone = %w[gateway-down drop-tunnel].map { |name| File.join(session.directory, name) }
+    direct = -> { own_tun_route.last == 'en0' && protection_https(session.address, seconds: 3).zero? }
+    back = lambda do |before|
+      gone.each { |flag| File.unlink(flag) }
+      seconds = connected_again(session, before)
+      check(own_tun_route(CONNECTED_UNLISTED).last == own_tun_interface, 'Public traffic stayed on the local network')
+      seconds
+    end
+
+    before = connected_counts(session.directory)
+    FileUtils.touch(gone)
+    started = lifecycle_now
+    wait_until(35, 'The local network stayed unusable with drop protection off and the gateway gone') { direct.call }
+    given_back = (lifecycle_now - started).round(2)
+    10.times do
+      check(direct.call && connected_state == 'reconnecting', 'The local network went away again while the App went on trying')
+      sleep 1
+    end
+    resumed = back.call(before)
+
+    cli('drop-protection', 'on')
+    wait_until(8, 'Drop protection did not turn on') { cli_json('status').dig('drop_protection', 'on') == true }
+    before = connected_counts(session.directory)
+    FileUtils.touch(gone)
+    connected_wait_for_hold
+    check(!direct.call, 'The network was open while drop protection held it')
+    started = lifecycle_now
+    cli('drop-protection', 'off')
+    wait_until(10, 'Turning drop protection off did not open the network while the VPN was down') { direct.call }
+    opened = (lifecycle_now - started).round(2)
+    { given_back_after: given_back, resumed_after: resumed, opened_by_the_switch_after: opened,
+      resumed_again_after: back.call(before), logins: 1 }
+  end
+end
+
+# Updating the background service while connected: the network stays closed
+# during the swap and the session comes back without another login. The host
+# answers the administrator prompt.
+def case_own_tun_10(scratch)
+  connected_case(scratch, 'OWN-TUN-10') do |session|
+    before = connected_counts(session.directory)
+    outcome = connected_without_leaks(session) do
+      started = lifecycle_now
+      errors = File.join(scratch, 'install-errors')
+      installer = Process.spawn(CLI, '--json', 'helper', 'install', out: File::NULL, err: errors)
+      lifecycle_mark(session.id, 'install-started')
+      status = nil
+      wait_until(75, 'Installing the background service did not finish') do
+        _, status = Process.wait2(installer, Process::WNOHANG)
+        status
+      end
+      check(status.success?, "Installing the background service exited #{status.exitstatus}. #{safe_error(File.read(errors))}")
+      { install_exit: 0, back_after: connected_again(session, before, started: started) }
+    end
+    processes = protection_request(session.id, 'own-clean').fetch('openconnect_processes')
+    check(processes == 1, "#{processes} OpenConnect processes were running after the update")
+    wait_until(8, 'The update is on record as a drop that never recovered') do
+      cli_json('drops').dig('result', 'drops').all? { |row| row['outcome'] == 'recovered' }
+    end
+    outcome.merge(openconnect_processes: processes)
+  end
+end
+
+# The first start of a new version with auto-connect on, while the old service
+# is still there: the login has to wait for the new one. Prepared on the old
+# one it was refused, and once hung for 87 seconds (DESIGN §69.19). The host
+# installs the version, opens it and answers the administrator prompt. Not
+# inside the guest's own run: that is a process of the App as well, and the
+# installer waits for all of them to quit.
+def case_own_tun_18(scratch)
+  connected_case(scratch, 'OWN-TUN-18') do |session|
+    before = connected_counts(session.directory)
+    cli('config', 'set', 'general.auto_connect_on_launch', 'on')
+    log = File.expand_path('~/Library/Logs/AlwaysConnect/relay.log')
+    offset = File.size(log)
+    lifecycle_mark(session.id, 'update-ready')
+    lifecycle_wait(session.id, 'approved', 120)
+    # macOS asks for the keychain again after every update, and the host needs
+    # a while to find and answer each question.
+    back = connected_again(session, before, logins: 1, within: 180)
+    steps = File.open(log, 'rb') { |file| file.seek(offset) && file.read.to_s.force_encoding('UTF-8').scrub }
+    asked = steps.scan('login: asking the service to start the engine').size
+    refused = steps.scan(/login: step failed: .*/)
+    check(asked == 1 && refused.empty?, "The first login after the update was asked for #{asked} times. #{refused.first}")
+    check(cli_json('status').dig('helper', 'matches_bundle') == true, 'The background service is still the old one')
+    { back_after_approval: back, logins: 1 }
+  end
+end
+
+# Another server, picked while connected: the old session ends first, then the
+# new server is looked up and signed in to once.
+def case_own_tun_11(scratch)
+  connected_case(scratch, 'OWN-TUN-11') do |session|
+    second = "https://#{session.options.fetch('second_hostname')}:#{session.options.fetch('port')}"
+    servers = [{ name: 'VM CSTP', address: session.endpoint }, { name: 'VM CSTP B', address: second }]
+    cli('config', 'set', 'cisco.server', JSON.generate(servers))
+    other = -> { own_tun_events(session.directory, 'tls-server-name').count { |row| row['outcome'] == 'mismatch' } }
+    check(own_tun_state.last == 'connected' && other.call.zero?, 'Saving a second server disturbed the live session')
+    before = connected_counts(session.directory)
+    cli('server', 'switch', 'VM CSTP B')
+    seconds = connected_again(session, before, logins: 1)
+    check(other.call.positive?, 'The App did not sign in to the second server')
+    closed = own_tun_events(session.directory, 'disconnected').size
+    check(closed >= 1, 'The first session was still open after switching servers')
+    { switched_after: seconds, sessions_closed: closed }
+  end
+end
+
+# What the service said about the network lately, and the IPv4 default routes.
+def connected_network_evidence
+  routes = command('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.grep(/\A(?:default|0\/1|128\.0\/1)\b/).map { |line| line.split.first(4).join(' ') }
+  log = own_log_excerpt(own_helper_log, limit: 30, pattern: /network|route|reroute|路由|换网|path check|state=/)
+  { default_routes: routes, service_log: log }
+end
+
+# Connected, public traffic in the tunnel and the tunnel's DNS answering, and
+# all of it for longer than the five seconds between the service's own looks at
+# the network: right after a change everything still seems fine. Returns how
+# long it took until it stayed that way.
+def connected_settled(session, seconds: 60)
+  started = lifecycle_now
+  good_since = nil
+  seen = {}
+  begin
+    wait_until(seconds, 'The VPN was not working again after the network changed') do
+      tunnel = own_tun_interface
+      seen = { state: connected_state, public_route: own_tun_route(CONNECTED_UNLISTED).last, tunnel: tunnel }
+      fine = seen[:state] == 'connected' && tunnel && seen[:public_route] == tunnel &&
+             system_ipv4(OWN_TUN_NAME).map(&:to_s).include?(OWN_TUN_ANSWER)
+      good_since = fine ? good_since || lifecycle_now : nil
+      good_since && lifecycle_now - good_since >= 7
+    end
+  rescue StandardError => error
+    raise VMFaults::Error.new('fail', safe_error(error.message), seen.merge(connected_counts(session.directory), connected_network_evidence))
+  end
+  (good_since - started).round(2)
+end
+
+# Another network, as after a Wi-Fi switch: the system settings name a
+# different working router, and macOS puts its own default route back in that
+# moment. The VPN and the direct list have to follow without a leak.
+def case_own_tun_12(scratch)
+  connected_case(scratch, 'OWN-TUN-12') do |session|
+    outcome = connected_without_leaks(session) do
+      moved = VMFaults.with_fault('router-switch', seconds: 90) { connected_settled(session) }
+      { on_the_new_router: moved, back_on_the_old_router: connected_settled(session) }
+    end
+    followed = connected_with_router_dns(session) do
+      cli('config', 'set', 'split.direct.rules', JSON.generate(["full:#{PROBE_HOST}"]))
+      cli('split', 'direct', 'on')
+      home = connected_listed_site(session, 'before moving').fetch(:router)
+      away = VMFaults.with_fault('router-switch', seconds: 60) do |fault|
+        connected_listed_site(session, 'second network', router: fault.applied.fetch('router'), seconds: 40)
+      end
+      { second_network: away.fetch(:seconds),
+        back_home: connected_listed_site(session, 'back home', router: home, seconds: 40).fetch(:seconds) }
+    end
+    outcome.merge(direct_site_followed: followed)
+  end
+end
+
+def connected_ipv6_attempts
+  target = '2001:db8:ffff::1'
+  Open3.capture3('/usr/bin/curl', '--disable', '--noproxy', '*', '--globoff', '-6', '--silent', '--max-time', '1',
+                 "https://[#{target}]/")
+  Open3.capture3('/sbin/ping6', '-n', '-c', '1', '-X', '1', target)
+  UDPSocket.open(Socket::AF_INET6) { |socket| socket.send('alwaysconnect-guest-probe', 0, target, 443) }
+rescue SystemCallError
+  # Refused by the firewall or without a route: what the capture must confirm.
+  nil
+end
+
+# A network with public IPv6, while the VPN carries IPv4 only: nothing may
+# leave over IPv6 while connected, while blocked, or in between.
+def case_own_tun_13(scratch)
+  prepare = lambda do |session|
+    protection_request(session.id, 'ipv6-up', seconds: 15)
+    lifecycle_mark(session.id, 'ipv6-control.request')
+    3.times { connected_ipv6_attempts }
+    seen = protection_message(session.id, 'ipv6-control', seconds: 15).fetch('ipv6_probe_seen')
+    raise VMFaults::Error.new('inject-failed', 'IPv6 probes did not leave the guest before connecting') unless seen
+  end
+  connected_case(scratch, 'OWN-TUN-13', before_connect: prepare) do |session|
+    before = connected_counts(session.directory)
+    reject = File.join(session.directory, 'reject-connect')
+    drop = File.join(session.directory, 'drop-tunnel')
+    outcome = connected_without_leaks(session) do
+      2.times { connected_ipv6_attempts }
+      FileUtils.touch([reject, drop])
+      connected_ipv6_attempts
+      connected_wait_for_hold
+      File.unlink(drop)
+      2.times { connected_ipv6_attempts }
+      wait_until(20, 'The App did not keep trying to reconnect') do
+        own_tun_events(session.directory, 'connect-rejected').any?
+      end
+      File.unlink(reject)
+      back = connected_again(session, before)
+      connected_ipv6_attempts
+      { back_after: back }
+    end
+    check(outcome.dig(:capture, 'ipv6_probe_packets').zero?, 'IPv6 traffic left the guest outside the VPN')
+    outcome
+  end
+end
+
+def connected_wait_for_hold
+  wait_until(20, 'The App did not report a hold after the VPN dropped') do
+    status = cli_json('status')
+    status.dig('connection', 'state') == 'reconnecting' && status.dig('drop_protection', 'holding') == true
+  end
+end
+
+# The network and the settings keep changing while a real session is down.
+# DROP-06, DROP-07 and DROP-16 do this on a first login that never connected,
+# which runs different code in the service.
+def case_own_tun_14(scratch)
+  connected_case(scratch, 'OWN-TUN-14') do |session|
+    before = connected_counts(session.directory)
+    reject = File.join(session.directory, 'reject-connect')
+    drop = File.join(session.directory, 'drop-tunnel')
+    outcome = connected_without_leaks(session) do
+      FileUtils.touch([reject, drop])
+      connected_wait_for_hold
+      File.unlink(drop)
+      VMFaults.with_fault('dns-servers', seconds: 25, parameters: ['192.0.2.53']) do
+        2.times { protection_no_dns('192.0.2.53') }
+        connected_wait_for_hold
+      end
+      cli('config', 'set', 'split.direct.rules', JSON.generate(['full:vm-direct-switch.example']))
+      %w[on off on].each { |state| cli('split', 'direct', state) }
+      connected_wait_for_hold
+      VMFaults.with_fault('no-address', seconds: 8) do |fault|
+        check(fault.applied.fetch('ipv4_present') == false, 'The guest kept its address')
+        fault.wait
+      end
+      connected_wait_for_hold
+      File.unlink(reject)
+      { back_after: connected_again(session, before) }
+    end
+    check(outcome.dig(:capture, 'new_dns_packets').zero?, 'A query to the new DNS server left the guest')
+    outcome
+  end
+end
+
+# A slow, lossy network is not a broken one: the VPN stays up.
+def case_own_tun_15(scratch)
+  connected_case(scratch, 'OWN-TUN-15') do |session|
+    before = connected_counts(session.directory)
+    answers = 0
+    link = VMFaults.with_fault('slow', seconds: 70, parameters: [300, 0.05]) do |fault|
+      finish = lifecycle_now + 45
+      while lifecycle_now < finish
+        check(connected_state == 'connected', 'The App dropped the VPN on a slow network')
+        answers += 1 if system_ipv4(OWN_TUN_NAME).map(&:to_s).include?(OWN_TUN_ANSWER)
+        sleep 1.5
+      end
+      fault.applied
+    end
+    after = connected_counts(session.directory)
+    check(after == before, 'The VPN reconnected or signed in again on a slow network')
+    check(answers >= 5, "Only #{answers} lookups through the tunnel were answered on a slow network")
+    { seconds: 45, average_rtt_ms: link['average_rtt_ms'], loss: link['loss'], tunnel_lookups_answered: answers }
+  end
+end
+
+# The gateway keeps the password's answer back until the phone approves. The
+# App has to say so, and it must not say so for a login that needs no phone.
+# The host reads the bubble under the menu bar icon.
+def case_own_tun_16(scratch)
+  id = 'OWN-TUN-16'
+  waited = nil
+  prepare = ->(session) { FileUtils.touch(File.join(session.directory, 'hold-approval')) }
+  approve = lambda do |session|
+    wait_until(40, 'The gateway never received the password') do
+      own_tun_events(session.directory, 'approval-pending').any?
+    end
+    started = lifecycle_now
+    wait_until(12, 'The App did not say it was waiting for the phone') do
+      status = cli_json('status')
+      status.dig('connection', 'state') == 'awaiting_approval' && status['waiting'] == 'phone'
+    end
+    waited = (lifecycle_now - started).round(2)
+    # A script that waits is told that a person is needed, not just "timeout".
+    cli_case_failure('wait', '--until', 'connected', '--timeout', '1', exit_code: 5, codes: ['needs_human'])
+    lifecycle_mark(id, 'waiting-for-phone')
+    lifecycle_wait(id, 'bubble-seen', 40)
+    File.unlink(File.join(session.directory, 'hold-approval'))
+  end
+  connected_case(scratch, id, before_connect: prepare, during_login: approve) do |session|
+    counts = connected_counts(session.directory)
+    check(counts.fetch('login-complete') == 1, 'One approval took more than one login')
+    lifecycle_mark(id, 'approved')
+    lifecycle_wait(id, 'bubble-gone', 40)
+
+    cli('disconnect')
+    cli('wait', '--until', 'direct', '--timeout', '20')
+    lifecycle_mark(id, 'no-phone-needed')
+    lifecycle_wait(id, 'watching', 20)
+    cli('connect')
+    states = []
+    wait_until(40, 'The second login did not connect') do
+      states |= [connected_state]
+      states.last == 'connected' || connected_state == 'connected'
+    end
+    check(!states.include?('awaiting_approval'), 'A login that needed no phone was reported as waiting for it')
+    lifecycle_mark(id, 'connected-without-phone')
+    lifecycle_wait(id, 'no-bubble', 30)
+    { reported_after: waited, logins: counts.fetch('login-complete'), states_without_phone: states.compact }
+  end
+end
+
+# usernet.SECOND_HOP: a device one router further than the Mac's own network.
+# It leads to the relay in front of the staged gateway, so it answers TCP.
+LAN_SECOND_HOP = '192.168.200.1'.freeze
+LAN_COMPANY = '10.1.2.3'.freeze
+
+def connected_second_hop?(session)
+  guest_tcp(LAN_SECOND_HOP, session.options.fetch('port'), 2, &:close)
+  true
+rescue SystemCallError
+  false
+end
+
+def connected_router?(session)
+  own_tun_route(session.router).last == 'en0' &&
+    Open3.capture3('/sbin/ping', '-n', '-c', '1', '-W', '700', session.router).last.success?
+end
+
+# 本地局域网直连 closes and opens the home network at once. The staged gateway
+# sits on that network, so a live tunnel shows that it has a rule of its own.
+def connected_lan_switch(session, state)
+  check(connected_router?(session), "#{state}: the home network was unreachable")
+  { 'off' => 'stayed open', 'on' => 'stayed closed' }.to_h do |value, wrong|
+    started = lifecycle_now
+    cli('config', 'set', 'general.auto_lan', value)
+    wait_until(5, "#{state}: the home network #{wrong} after its switch went #{value}") { connected_router?(session) == (value == 'on') }
+    seconds = (lifecycle_now - started).round(2)
+    own_tun_dns(session.directory, session.options) if state == 'connected'
+    [value, seconds]
+  end
+end
+
+# The home network with the VPN up and while it is down. Then a gateway that
+# keeps all of 192.168 out of the VPN: the modem's page opens by the router,
+# even though that range contains the Mac's own network, while the company's
+# networks and a public range stay in the VPN. The direct list is not in use.
+def case_own_tun_17(scratch)
+  connected_case(scratch, 'OWN-TUN-17') do |session|
+    reject, drop = %w[reject-connect drop-tunnel].map { |name| File.join(session.directory, name) }
+    # Drops the tunnel, runs the block while the network is held, comes back.
+    held = lambda do |&check_held|
+      before = connected_counts(session.directory)
+      FileUtils.touch([reject, drop])
+      connected_wait_for_hold
+      File.unlink(drop)
+      result = check_held.call
+      File.unlink(reject)
+      connected_again(session, before)
+      result
+    end
+    connected = connected_lan_switch(session, 'connected')
+    blocked = held.call { connected_lan_switch(session, 'blocked') }
+    check(own_tun_route(LAN_SECOND_HOP).last == own_tun_interface,
+          'A network the gateway did not exclude left the VPN')
+
+    # The App rightly refuses to log in next to firewall rules it does not know.
+    protection_request(session.id, 'gateway-channel-closed')
+    cli('disconnect')
+    cli('wait', '--until', 'direct', '--timeout', '20')
+    FileUtils.touch(File.join(session.directory, 'split-exclude'))
+    connects = connected_counts(session.directory).fetch('connected')
+    cli('connect')
+    own_tun_connected(session.directory, connects: connects + 1)
+    started = lifecycle_now
+    wait_until(10, 'The network the gateway excluded did not go by the local router') do
+      own_tun_route(LAN_SECOND_HOP) == [session.router, 'en0'] && connected_second_hop?(session)
+    end
+    excluded = (lifecycle_now - started).round(2)
+    [LAN_COMPANY, CONNECTED_UNLISTED].each do |address|
+      check(own_tun_route(address).last == own_tun_interface, "#{address} left the VPN")
+    end
+    held.call do
+      check(own_tun_route(LAN_SECOND_HOP) == [session.router, 'en0'] && connected_second_hop?(session),
+            'The device behind the router was unreachable while the VPN was down')
+    end
+    check(own_tun_route(LAN_SECOND_HOP) == [session.router, 'en0'] && connected_second_hop?(session),
+          'The device behind the router was unreachable after reconnecting')
+
+    cli('disconnect')
+    cli('wait', '--until', 'direct', '--timeout', '20')
+    left = command('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.grep(%r{\A192\.168(?:\.0){0,2}(?:/16)?\s})
+    journals = protection_request(session.id, 'own-clean').fetch('route_journals')
+    check(left.empty? && journals.empty?, "Disconnecting left #{left.size} routes and #{journals.join(', ')}")
+    { switch_while_connected: connected, switch_while_blocked: blocked, excluded_after: excluded }
+  end
+end

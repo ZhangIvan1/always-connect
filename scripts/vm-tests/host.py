@@ -45,11 +45,15 @@ import service_cases
 import release_recovery_cases
 import dns_picker_cases
 import sharing_cases
+import connected_cases
+import cisco_import_cases
 import usernet
 import security_cases
 import proxy_input_cases
 import quality_system_cases
 import quality_ui_cases
+import ui_flow_cases
+import ui_settings_cases
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -68,20 +72,23 @@ DNS_PEER_START_SECONDS = 30
 DNS_SWITCH_JOB = "com.alwaysconnect.vm-tests.dns-switch"
 DNS_SWITCH_ADDRESS = "192.0.2.54"
 DIRECT_ORIGIN_IP = "203.0.113.31"
+# The direct origin counts connections for these (DIRECT_COUNTERS in fixtures.rb).
+DIRECT_COUNTER_CASES = ("EGR-22", "PRX-22", "PRX-23")
 GUEST_PROBE_HOST = "example.org"
 FIXTURE_CERTIFICATE_NAME = "AlwaysConnect VM fixture"
 SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain"
 FALLBACK_PROBE_HOST = "www.apple.com"
-HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07")
+HYSTERIA_VAULT_CASES = ("HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
-CSTP_KEY_CASES = OWN_TUN_CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23"}
+CSTP_KEY_CASES = OWN_TUN_CASES | connected_cases.CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-02", "UI-04", "UI-05", "UI-07"}
 CSTP_GATEWAY_NAME = "vm-cstp.example"
+CSTP_SECOND_NAME = "vm-cstp-b.example"
 CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
 CSTP_FIXTURE_PASSWORD = "synthetic-cstp-fixture"
 CSTP_CLIENT_LABEL = "AlwaysConnect CSTP fixture client"
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07", *sorted(OWN_TUN_CASES))
-ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11", "PRX-19",
-                  "SEC-06", "CFG-12", "DNS-21", "DNS-23"}
+ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "DIAG-11",
+                  "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-03"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
 GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
 
@@ -262,7 +269,8 @@ class Guest:
         """Open the App, waiting out macOS 27's refusal (-600) right after it quit."""
         def opened():
             try:
-                self.graphical_call("/usr/bin/open", "-g", "/Applications/AlwaysConnect.app")
+                # The first launch after a restart waits for a busy session.
+                self.graphical_call("/usr/bin/open", "-g", "/Applications/AlwaysConnect.app", timeout=45)
             except subprocess.CalledProcessError as error:
                 if "error -600" not in (error.stderr or ""):
                     raise
@@ -402,7 +410,8 @@ class Guest:
 
     def approve_cstp_key(self):
         return self.approve_password_prompt(
-            lambda text: ("alwaysconnect wants to sign using key" in text
+            # macOS says "access" when only the version of the App is new to it.
+            lambda text: (re.search(r"alwaysconnect wants to (?:sign using|access) key", text)
                           and (CSTP_CLIENT_LABEL.casefold() in text or re.search(r'["“]client["”]', text))
                           and re.search(r"\bcstp-[a-f0-9]{10}\b", text)),
             input_password=CSTP_KEYCHAIN_PASSWORD, confirm_labels=("always allow", "始终允许"), require_button=True)
@@ -856,7 +865,7 @@ def direct_origin(guest, case_id):
             args += (f"{OUTPUT}/{case_id}",)
         if case_id == "EGR-08":
             sockets["VMDirectUDP"] = guest_socket(DIRECT_ORIGIN_IP, 443, "dgram")
-        if case_id == "EGR-22":
+        if case_id in DIRECT_COUNTER_CASES:
             args += (f"{OUTPUT}/{case_id}/direct-connections",)
         with guest_socket_job(guest, "com.alwaysconnect.vm-tests.direct-origin", args, sockets):
             yield
@@ -938,7 +947,8 @@ def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None,
         # Independent HTTPS preflights; each keeps its own time limit.
         baseline = dict(zip(hosts, probes.map(lambda name: probe_guest_https(guest, name), hosts)))
     if cstp_gateway is not None:
-        baseline[CSTP_GATEWAY_NAME] = str(ipaddress.IPv4Address(cstp_gateway))
+        # Two server names for one fixture, so a case can switch servers.
+        baseline[CSTP_GATEWAY_NAME] = baseline[CSTP_SECOND_NAME] = str(ipaddress.IPv4Address(cstp_gateway))
     order = guest.root("/usr/sbin/networksetup", "-listnetworkserviceorder").stdout
     service = re.search(r"^\(\d+\) ([^\n]+)\n\(Hardware Port: [^\n]+, Device: en0\)$", order, re.M)
     if service is None:
@@ -1051,8 +1061,8 @@ def stage_cstp_identities(directory, address):
     options.write_text(
         "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
         "authorityKeyIdentifier=keyid:always\n"
-        f"extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{CSTP_GATEWAY_NAME},IP:{address},"
-        "DNS:vm-proxy.example,DNS:vm-dns-primary.example,DNS:vm-dns-backup.example\n"
+        f"extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{CSTP_GATEWAY_NAME},DNS:{CSTP_SECOND_NAME},IP:{address},"
+        "DNS:vm-proxy.example,DNS:vm-dns-primary.example,DNS:vm-dns-backup.example,DNS:www.gstatic.com\n"
     )
     openssl("req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=CSTP fixture server",
             "-keyout", "server.key", "-out", "server.csr")
@@ -1321,6 +1331,7 @@ def own_tunnel_fixture(guest, output, case_id):
                              hashlib.sha256(certificate_der).hexdigest(), timeout=60)
         port, gateway_port = cleanup.enter_context(cstp_nat_relay(guest, address))
         batch.write_report(local / "options.json", {"address": address, "hostname": CSTP_GATEWAY_NAME,
+                                                   "second_hostname": CSTP_SECOND_NAME,
                                                    "port": port, "gateway_port": gateway_port,
                                                    "physical_dns": dns_dir,
                                                    "public_probe": baseline[GUEST_PROBE_HOST]})
@@ -1384,12 +1395,23 @@ def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
             guest.graphical_call("/usr/bin/security", "delete-generic-password", *item)
 
 
+def keychain_item_present(guest, *attributes):
+    """Look for the App's keychain items without reading a secret, which would ask for permission."""
+    try:
+        guest.graphical_call("/usr/bin/security", "find-generic-password", "-s", "com.alwaysconnect.app", *attributes)
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 44:  # item not found
+            raise
+        return False
+    return True
+
+
 def wait_for_guest_case(guest, case_id, done, *, ready=None, timeout=None):
     approved = False
     next_approval = 0.0
     cstp = case_id in CSTP_KEY_CASES or case_id in ("ROUTE-01", "CLI-11")
     needs_vault = (case_id in HYSTERIA_VAULT_CASES or case_id in protection_cases.OWN_VAULT_CASES
-                   or cstp or case_id in ("PRX-07", "OBS-06", "OBS-07", "OD-02", "DIAG-08"))
+                   or cstp or case_id in ("PRX-07", "OBS-06", "OBS-07", "OBS-09", "OD-02", "DIAG-08"))
 
     def completed():
         nonlocal approved, next_approval
@@ -1645,28 +1667,38 @@ def fallback_reboot(guest, output):
     print(json.dumps(result, indent=2))
 
 
-def case_svc_04(guest, _output):
+def verify_installed_service(guest):
+    """The service directory belongs to root alone and the install record names the installed binary."""
     directory = "/Library/PrivilegedHelperTools"
     helper = f"{directory}/com.alwaysconnect.app.helper"
     receipt = "/Library/LaunchDaemons/com.alwaysconnect.app.helper.plist"
-    try:
+    with lifecycle_cases._product_failure("Could not read the guest service directory, signature or install record"):
         metadata = guest.root("/usr/bin/stat", "-f", "%Lp %u %HT", directory).stdout.split()
         installed = guest.root("/usr/bin/codesign", "-d", "--verbose=4", helper).stderr
         recorded = guest.root("/usr/bin/plutil", "-extract", "AlwaysConnectHelperCDHash",
                               "raw", "-o", "-", receipt).stdout.strip()
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError("Could not read the guest service directory, signature or install record") from error
     code_hashes = re.findall(r"^CDHash=([a-f0-9]{40})$", installed, re.M)
     private_directory = metadata == ["700", "0", "Directory"]
     matches = len(code_hashes) == 1 and code_hashes[0] == recorded
     observed = {"private_directory_mode_0700": private_directory,
                 "installed_cdhash_matches_receipt": matches}
     if not private_directory or not matches:
-        raise lifecycle_cases.GuestCaseFailure("SVC-04", {
+        raise lifecycle_cases.GuestCaseFailure("SEC-05", {
             "status": "fail", "observed": observed,
             "notes": "Expected a root-owned 0700 service directory and a matching installed CDHash",
         })
     return observed
+
+
+def require_client_rejection(guest, check):
+    """The background service must not answer a client with another signature."""
+    try:
+        guest.call(f"{guest.inputs}/system-check", check, timeout=12)
+    except subprocess.CalledProcessError as error:
+        # Exit 1 is an answer from the service. With exit 2 the check could not ask it.
+        if error.returncode != 1:
+            raise
+        raise RuntimeError("The background service answered a client with another signature") from error
 
 
 def case_svc_03(guest, _output):
@@ -1676,19 +1708,21 @@ def case_svc_03(guest, _output):
                    for line in log.splitlines())
 
     before = rejected_peers()
-    guest.call(f"{guest.inputs}/system-check", "verify-helper-rejection", timeout=12)
+    require_client_rejection(guest, "verify-helper-rejection")
     await_condition(8, "The service did not record the unsigned client rejection", lambda: rejected_peers() > before)
     return {"ad_hoc_client_rejected": True, "logged_signature_rejection": True}
 
 
-def case_uni_01(guest, output, *, before_uninstall=None):
+def uninstall_app(guest, output, *, before_uninstall=None):
+    """Uninstall from the command line and compare what is left with the dry run's list."""
     def reported_actions(text):
         return [line.removeprefix("• remove ").removeprefix("the App ").strip()
                 for line in text.splitlines() if line.startswith("• remove ")]
 
     candidate = Path(guest.inputs).name
     inputs = WORK / "input" / candidate
-    dry_run = guest.root("/bin/bash", "-c", (inputs / "uninstall-dry-run").read_text(), timeout=80).stdout
+    with lifecycle_cases._product_failure("The uninstall dry run failed"):
+        dry_run = guest.root("/bin/bash", "-c", (inputs / "uninstall-dry-run").read_text(), timeout=80).stdout
     if "dry-run done" not in dry_run:
         raise RuntimeError("Uninstall did not produce a completed dry-run plan")
     planned = [line.partition("[dry-run] rm -rf ")[2].strip() for line in dry_run.splitlines()
@@ -1697,7 +1731,8 @@ def case_uni_01(guest, output, *, before_uninstall=None):
         raise RuntimeError("Uninstall dry run did not include the staged App")
     if before_uninstall is not None:
         before_uninstall()
-    actual = guest.root("/bin/bash", "-c", (inputs / "uninstall-script").read_text(), timeout=80).stdout
+    with lifecycle_cases._product_failure("The uninstall failed"):
+        actual = guest.root("/bin/bash", "-c", (inputs / "uninstall-script").read_text(), timeout=80).stdout
     actions = reported_actions(actual)
     removed = [action for action in actions if action.startswith("/")]
     non_file = sorted(action for action in actions if not action.startswith("/"))
@@ -1711,7 +1746,7 @@ def case_uni_01(guest, output, *, before_uninstall=None):
     if non_file != planned_non_file:
         raise RuntimeError("Uninstall reported non-file actions outside the dry-run plan")
     home = guest.call("/bin/sh", "-c", 'printf "%s" "$HOME"', capture_output=True, timeout=8).stdout
-    for path in (
+    expected_gone = (
         "/Applications/AlwaysConnect.app",
         "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper",
         "/Library/LaunchDaemons/com.alwaysconnect.app.helper.plist",
@@ -1720,8 +1755,11 @@ def case_uni_01(guest, output, *, before_uninstall=None):
         "/Library/Application Support/AlwaysConnect-proxy-engine",
         "/Library/Application Support/AlwaysConnect-hysteria-client",
         f"{home}/Library/Application Support/AlwaysConnect/control",
-    ):
-        guest.root("/bin/test", "!", "-e", path)
+        *planned,
+    )
+    left = [path for path in dict.fromkeys(expected_gone) if not lifecycle_cases._file_absent(guest, path)]
+    if left:
+        raise RuntimeError(f"Uninstall left {', '.join(left)}")
     for label in ("system/com.alwaysconnect.app.helper", FALLBACK_JOB):
         try:
             guest.root("/bin/launchctl", "print", label)
@@ -1730,10 +1768,7 @@ def case_uni_01(guest, output, *, before_uninstall=None):
                 raise
         else:
             raise RuntimeError("An AlwaysConnect job was still loaded after uninstall")
-    guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail", "--output", "/dev/null",
-               "--max-time", "6", f"https://{GUEST_PROBE_HOST}/", timeout=9)
-    for path in planned:
-        guest.root("/bin/sh", "-c", 'test ! -e "$1" && test ! -L "$1"', "sh", path)
+    lifecycle_cases._https(guest)
     anchor = guest.root("/sbin/pfctl", "-a", PROTECTION_ANCHOR, "-sr").stdout.strip()
     if anchor:
         raise RuntimeError("Uninstall did not clear the guest protection anchor")
@@ -1760,6 +1795,8 @@ def _verify_active_uninstall_start(guest):
     binary = "/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy"
     pids = guest.root("/usr/bin/pgrep", "-f", f"^{re.escape(binary)} run -c stdin( |$)").stdout.split()
     lifecycle_cases._require(len(pids) == 1 and pids[0].isdecimal(), "Expected one running managed proxy engine")
+    lifecycle_cases._require(keychain_item_present(guest, "-a", "vault"),
+                             "The synthetic keychain item was missing before uninstall")
 
 
 def _verify_active_uninstall_cleanup(guest):
@@ -1788,6 +1825,8 @@ def _verify_active_uninstall_cleanup(guest):
         protection_anchor_empty=not guest.root("/sbin/pfctl", "-a", PROTECTION_ANCHOR, "-sr").stdout.strip(),
         proxy_filter_empty=not guest.root("/sbin/pfctl", "-a", proxy_anchor, "-sr").stdout.strip(),
         proxy_redirect_empty=not guest.root("/sbin/pfctl", "-a", proxy_anchor, "-sn").stdout.strip(),
+        # The uninstaller announces this removal before it tries and ignores a failure.
+        keychain_items_absent=not keychain_item_present(guest),
     )
     if not all(observed.values()):
         raise lifecycle_cases.GuestCaseFailure("UNI-02", {
@@ -1795,6 +1834,19 @@ def _verify_active_uninstall_cleanup(guest):
             "notes": "An uninstall residue was observed in the guest",
         })
     return observed
+
+
+def _reinstall(guest, output):
+    """Install again on the cleaned guest and hold it to the installation criteria of SVC-01."""
+    guest.installed_version = install(guest)
+    with test_dns(guest, product_probe=True):
+        service = run_case(guest, output.parent, "SVC-01")
+    if service["status"] != "pass":
+        raise lifecycle_cases.GuestCaseFailure("UNI-02", {
+            "status": service["status"], "observed": {"install": service},
+            "notes": f"The App installed after the uninstall failed SVC-01: {service.get('notes', '')}",
+        })
+    return {"app_version": guest.installed_version, "install": service["observed"]}
 
 
 def case_uni_02(guest, output):
@@ -1809,47 +1861,29 @@ def case_uni_02(guest, output):
                     lifecycle_cases._guest_result(output, 1)
                     raise RuntimeError("The active fixture ended before uninstall")
                 # Confirm the live prerequisites after the dry-run, before removing anything.
-                uninstall = case_uni_01(guest, output, before_uninstall=lambda: _verify_active_uninstall_start(guest))
+                uninstall = uninstall_app(guest, output, before_uninstall=lambda: _verify_active_uninstall_start(guest))
                 (output / "uninstall-complete").touch()
                 before = lifecycle_cases._guest_result(output, 30)
             after = _verify_active_uninstall_cleanup(guest)
+        reinstalled = _reinstall(guest, output)
     except lifecycle_cases.GuestCaseFailure as error:
         error.stop_clone = True
         raise
     except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        lost_link = isinstance(error, subprocess.CalledProcessError) and error.returncode == 255
+        reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__
         raise lifecycle_cases.GuestCaseFailure(case_id, {
-            "status": "fail", "stop_clone": True,
-            "notes": f"The guarded active uninstall did not complete ({type(error).__name__})",
+            "status": "blocked" if lost_link else "fail", "stop_clone": True,
+            "notes": f"The active uninstall and reinstall did not complete: {reason}",
         }) from error
-    return {"before_uninstall": before, "live_guest_fallback": True, **uninstall, **after}
-
-
-def case_uni_03(guest, output):
-    uninstall = run_case(guest, output.parent, "UNI-02")
-    if uninstall["status"] != "pass":
-        raise lifecycle_cases.GuestCaseFailure("UNI-03", {
-            "status": uninstall["status"], "stop_clone": True,
-            "notes": "The active uninstall prerequisite did not pass",
-            "observed": {"uninstall": uninstall},
-        })
-
-    guest.installed_version = install(guest)
-    with test_dns(guest, product_probe=True):
-        service = run_case(guest, output.parent, "SVC-01")
-    if service["status"] != "pass":
-        raise lifecycle_cases.GuestCaseFailure("UNI-03", {
-            "status": service["status"], "stop_clone": True,
-            "notes": "The reinstalled App and service did not meet the installation criteria",
-            "observed": {"uninstall": uninstall, "install": service},
-        })
-    return {"uninstall": uninstall, "app_version": guest.installed_version, "install": service}
+    return {"before_uninstall": before, "live_guest_fallback": True, **uninstall, **after, "reinstalled": reinstalled}
 
 
 def uninstall_test(guest, output):
     rejection = case_svc_03(guest, output)
     guest.call(*guest.runner, "fallback-abandon", f"{OUTPUT}/uninstall-armed", "150", timeout=15)
     guest.root("/bin/test", "-e", FALLBACK_FILE)
-    result = case_uni_01(guest, output)
+    result = uninstall_app(guest, output)
     batch.write_report(output / "uninstall.json", {"sha": source_sha(), **rejection, **result,
                                                 "pending_fallback_removed": True})
 
@@ -2417,6 +2451,11 @@ def prepare_idle_checkup(guest):
         finally:
             if probe.poll() is None:
                 probe.terminate()
+    if not approved:
+        # The probe can be over before a busy host has read the screen. The
+        # prompt stays, and the next checkup fails unless it is answered.
+        with suppress(RuntimeError):
+            approved = await_condition(10, "No local network prompt", guest.approve_local_network_prompt)
     return approved
 
 
@@ -2476,7 +2515,7 @@ def case_obs_05(guest, _directory):
                                   "--redact", capture_output=True, timeout=9).stdout)
     if not result.get("ok") or result.get("result", {}).get("source") != "helper":
         raise RuntimeError("The signed login user could not read the service log")
-    guest.call(f"{guest.inputs}/system-check", "verify-observability-rejection", timeout=12)
+    require_client_rejection(guest, "verify-observability-rejection")
     peer = (
         "owner = Etc.getpwnam('vmtest'); stranger = Etc.getpwnam('_www'); "
         "raise 'bad fixture account' unless stranger.uid.positive? && stranger.uid != owner.uid; "
@@ -2498,11 +2537,13 @@ def case_obs_05(guest, _directory):
 def run_case(guest, output, case_id, dns_control=None):
     case_dir = output / case_id
     case_dir.mkdir()
+    guest.evidence_dir = case_dir
     method = "case_" + case_id.lower().replace("-", "_")
     host_case = next((getattr(module, method) for module in
                       (protection_cases, lifecycle_cases, startup_cases, cli_extra_cases, service_cases,
-                       release_recovery_cases, sharing_cases, dns_picker_cases, security_cases, proxy_input_cases,
-                       quality_system_cases, quality_ui_cases)
+                       release_recovery_cases, sharing_cases, connected_cases, cisco_import_cases,
+                       dns_picker_cases, security_cases, proxy_input_cases,
+                       quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases)
                       if hasattr(module, method)), globals().get(method))
     if host_case is not None:
         attachments = ()
@@ -2510,17 +2551,19 @@ def run_case(guest, output, case_id, dns_control=None):
             attachments = ("dns-picker.png", "dns-picker-failure.png")
         if case_id == "DIAG-11":
             attachments = (*UI_DIAGNOSTIC_REPORTS, "panel-discovery.png", "save-name.png", "ui-failure.png")
-        quality_case = any(hasattr(module, method) for module in (quality_system_cases, quality_ui_cases))
+        quality_case = any(hasattr(module, method) for module in (quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases))
         if quality_case:
             attachments = ("quality-observation.json", "quality-ui.png", "result.json",
                            "previous/result.json", "candidate/result.json")
 
         def evidence_paths(*names):
-            return [str((case_dir / name).relative_to(WORK)) for name in (*names, *attachments)
+            steps = sorted(path.name for path in case_dir.glob("step-*.png"))
+            return [str((case_dir / name).relative_to(WORK)) for name in (*names, *attachments, *steps)
                     if (case_dir / name).is_file()]
 
         def capture_quality_failure():
-            if hasattr(quality_ui_cases, method) and not (case_dir / "quality-ui.png").is_file():
+            if (any(hasattr(module, method) for module in (quality_ui_cases, ui_flow_cases, ui_settings_cases))
+                    and not (case_dir / "quality-ui.png").is_file()):
                 with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     with quality_ui_cases.GuestUI(guest).screen() as screen:
                         (case_dir / "quality-ui.png").write_bytes(screen.screenshot())
@@ -2533,8 +2576,8 @@ def run_case(guest, output, case_id, dns_control=None):
             # A failed fallback test may leave a stopped App, altered settings,
             # or an armed deadline. Preserve the evidence and retire the clone.
             stop_clone = (unsettled or case_id in service_cases.ISOLATED or
-                          case_id in ("FB-01", "FB-02", "FB-03", "FB-06", "DROP-13"))
-            evidence = evidence_paths("result.json", "panel-observation.json", "fallback-observation.json",
+                          case_id in ("FB-01", "FB-03", "FB-06", "RUN-08", "DROP-13"))
+            evidence = evidence_paths("result.json", "panel-not-open.png", "panel-observation.json", "fallback-observation.json",
                                       "uninstall-observation.json", "snapshot-permissions.json",
                                       "fallback-permissions.json", "disconnect-trace.json",
                                       "service-observation.json", "route-observation.json", "run-observation.json",
@@ -2564,13 +2607,13 @@ def run_case(guest, output, case_id, dns_control=None):
     network_permission = (prepare_idle_checkup(guest)
                           if case_id in ("DIAG-01", "DIAG-05", "DIAG-12", "OBS-01") or case_id in OWN_TUN_CASES
                           else None)
-    if case_id in ("OBS-02", "OBS-06", "OBS-07"):
+    if case_id in ("OBS-02", "OBS-06", "OBS-07", "OBS-09"):
         try:
             lifecycle_cases._seed_hold_account(guest)
-            if case_id == "OBS-07":
+            if case_id in ("OBS-02", "OBS-07"):
                 # A protected login needs a gateway address it has seen before.
                 startup_cases.seed_gateway_cache(guest, "192.0.2.29")
-            if case_id in ("OBS-06", "OBS-07"):
+            if case_id in ("OBS-06", "OBS-07", "OBS-09"):
                 guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
                                      "-a", "vault", "-w", json.dumps({"vm-fixture@account": "synthetic-vm-password"}),
                                      "-T", batch.APP_EXECUTABLE)
@@ -2595,7 +2638,8 @@ def run_case(guest, output, case_id, dns_control=None):
         if case_id == "EGR-21":
             cleanup.enter_context(test_dns(guest, product_probe=True))
             trust_fixture_certificate(guest)
-        if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-04", "EGR-06", "EGR-08", "EGR-22"):
+        if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-04", "EGR-06", "EGR-08",
+                       *DIRECT_COUNTER_CASES):
             cleanup.enter_context(direct_origin(guest, case_id))
         if case_id in OWN_TUN_CASES:
             cleanup.enter_context(own_tunnel_fixture(guest, case_dir, case_id))
@@ -2655,6 +2699,8 @@ def run_case(guest, output, case_id, dns_control=None):
         evidence["evidence"].append(str((case_dir / "dns-queries.jsonl").relative_to(WORK)))
     if case_id == "PRX-09" and (case_dir / "startup-dns-released").is_file():
         evidence["evidence"].append(str((case_dir / "startup-dns-released").relative_to(WORK)))
+        if (case_dir / "panel-not-open.png").is_file():
+            evidence["evidence"].append(str((case_dir / "panel-not-open.png").relative_to(WORK)))
     if evidence["status"] == "inject-failed" and (output / "faults.jsonl").is_file():
         evidence["evidence"].append(str((output / "faults.jsonl").relative_to(WORK)))
     if case_id == "HY-02":
@@ -2696,8 +2742,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
             report["cases"][case["id"]]["notes"] = "No individual batch entry"
     if not pending:
         return report
-    fault_case_ids = {"DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14", "PUB-06",
-                      "UPD-02"}
+    fault_case_ids = {"DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "PRX-14", "PUB-06", "UPD-02"}
     # A fresh-base case may consume the guest (uninstall, recovery), so it
     # never shares its clone with the cases after it. Smoke deliberately
     # runs on one clone and orders such cases last.
@@ -2718,8 +2763,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
         with ExitStack() as cleanup:
             dns_control = None
             declared_fixtures = (not service_cases.ISOLATED.isdisjoint(selected) or
-                                 any(case_id in {"DROP-13", "OD-02", "CLI-11", "PRX-16",
-                                                 "EGR-16", "EGR-17", "TRF-02"} for case_id in selected))
+                                 any(case_id in {"DROP-13", "OD-02", "CLI-11", "PRX-16", "RUN-18",
+                                                 "EGR-16", "EGR-17", "TRF-02", "UI-03", "NQ-03"} for case_id in selected))
             if declared_fixtures:
                 dns_control = cleanup.enter_context(regression_guest.prepare_fixtures(
                     sys.modules[__name__], guest, [row for row in rows if row["id"] in selected]))
@@ -2732,16 +2777,13 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                     raise RuntimeError("Expected a dedicated guest DNS fixture directory")
             if declared_fixtures:
                 pass
-            elif selected == ["PRX-19"]:
-                cleanup.enter_context(test_dns(guest))
-                trust_fixture_certificate(guest)
-            elif selected in (["SEC-06"], ["CFG-12"], ["DNS-21"], ["DNS-23"]):
+            elif len(selected) == 1 and "own_cstp" in by_id[selected[0]]["requires"]:
                 # The isolated CSTP cases install their own controlled DNS.
                 probe_guest_https(guest, GUEST_PROBE_HOST, use_system_dns=True)
-            elif group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue", "sharing-diag"):
-                cleanup.enter_context(test_dns(guest, product_probe=group in ("smoke", "cli-run", "residue"),
+            elif group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "sharing-diag"):
+                cleanup.enter_context(test_dns(guest, product_probe=group in ("smoke", "cli-run"),
                                                control_dir=dns_control))
-                if group not in ("cli-run", "residue", "sharing-diag") or "DIAG-12" in selected:
+                if group not in ("cli-run", "sharing-diag") or "DIAG-12" in selected:
                     trust_fixture_certificate(guest)
                 if group == "hysteria":
                     cleanup.enter_context(hysteria_vault(guest, include_rejections="HY-03" in selected))
@@ -2831,7 +2873,7 @@ def main():
     regression_cli.options(parser)
     parser.add_argument("--groups", nargs="+")
     parser.add_argument("--slots", choices=(1, 2), type=int, default=2)
-    parser.add_argument("--case", help="batch or regress run: select one registered guest case")
+    parser.add_argument("--case", nargs="+", help="select registered guest cases: one for batch, any number for regress run")
     regress_mode = parser.add_mutually_exclusive_group()
     regress_mode.add_argument("--all", dest="regress_mode", action="store_const", const="all",
                               help="regress: schedule every registered guest entry (default)")
@@ -2852,6 +2894,9 @@ def main():
     if args.regression_worker and (args.action != "_batch-worker" or args.case):
         parser.error("Expected a regression batch worker")
     if args.case and args.action != "regress":
+        if len(args.case) != 1:
+            parser.error("Use regress run to select several guest cases")
+        args.case = args.case[0]
         if args.action not in ("batch", "_batch-worker") or (args.action == "batch" and args.groups):
             parser.error("--case selects a single guest case without --groups")
         try:

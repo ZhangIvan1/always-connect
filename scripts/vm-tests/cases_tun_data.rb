@@ -36,7 +36,7 @@ def vm_tun_data_requests(scratch, before, transport, port)
   end
 end
 
-def case_tun_01(scratch)
+def vm_tun_https_visit(scratch)
   vm_tun_data_path(scratch) do |address, observed|
     before = vm_proxy_routing_requests(scratch)
     output, _, status = proxy_curl(scratch, '--ipv4', '--resolve', "#{PROXY_HOST}:443:#{address}",
@@ -52,7 +52,7 @@ def case_tun_01(scratch)
           'The running utun candidate must pass the proxy.tun checkup row')
     observed.merge!(connected_address: connected_address, http_status: 200, origin_body_matched: true,
                     checkup_id: 'proxy.tun')
-    yield observed if block_given?
+    yield observed
   end
 end
 
@@ -77,7 +77,7 @@ end
 
 def case_tun_09(scratch)
   # The host runner installs the old route before starting this case.
-  case_tun_01(scratch) do |observed|
+  vm_tun_https_visit(scratch) do |observed|
     covers = vm_tun_pool_routes.select do |row|
       row.first.match?(%r{\A198\.19\.(128|192)(\.0)?/(17|18)\z})
     end

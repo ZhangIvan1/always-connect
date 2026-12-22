@@ -450,16 +450,18 @@ end
 
 GUARDED_FIXTURE_CASES = %w[
   CLI-11 PRX-16 EGR-16 EGR-17 EGR-20 TRF-01 TRF-02
-  PRX-19 PRX-21
-  CFG-01 CFG-10 CFG-12
+  PRX-21 PRX-22 PRX-23
+  CFG-01 CFG-12
   PRX-01 PRX-02 PRX-03 PRX-04 PRX-05 PRX-06 PRX-07 PRX-08 PRX-09 PRX-10 PRX-11 PRX-12 PRX-13 PRX-14 PRX-15
-  DIAG-02 DIAG-05 DIAG-12 DIAG-13
+  DIAG-02 DIAG-05 DIAG-12 DIAG-13 OBS-10
   EGR-01 EGR-02 EGR-03 EGR-04 EGR-05 EGR-06 EGR-07 EGR-08 EGR-09 EGR-10 EGR-11 EGR-15 EGR-21 EGR-22 EGR-23
-  HY-01 HY-02 HY-03 HY-04 HY-05 HY-06 IMM-01 IMM-02 IMM-03 IMM-04 IMM-06 IMM-09 RCV-03
-  DNS-01 DNS-02 DNS-03 DNS-04 DNS-05 DNS-06 DNS-10 DNS-11 DNS-12 DNS-13 DNS-14 DNS-15 DNS-16 DNS-17 DNS-18 DNS-21 DNS-22 DNS-23
-  TUN-01 TUN-02 TUN-06 TUN-08 TUN-09 TUN-10
-  OWN-02 OWN-TUN-01 OWN-TUN-02 SEC-06
+  HY-02 HY-03 HY-04 HY-05 HY-06 IMM-01 IMM-02 IMM-03 IMM-04 IMM-06 IMM-09 RCV-03
+  DNS-01 DNS-02 DNS-04 DNS-05 DNS-06 DNS-07 DNS-08 DNS-09 DNS-10 DNS-11 DNS-12 DNS-13 DNS-14 DNS-15 DNS-16 DNS-17 DNS-18 DNS-21 DNS-22 DNS-23
+  TUN-02 TUN-06 TUN-08 TUN-09 TUN-10
+  OWN-02 OWN-TUN-01 OWN-TUN-02 OWN-TUN-03 OWN-TUN-04 OWN-TUN-05 OWN-TUN-06 OWN-TUN-07 OWN-TUN-08
+  OWN-TUN-09 OWN-TUN-10 OWN-TUN-11 OWN-TUN-12 OWN-TUN-13 OWN-TUN-14 OWN-TUN-15 OWN-TUN-16 OWN-TUN-17 OWN-TUN-19 SEC-06
   PUB-01 PUB-02 PUB-03 PUB-04 PUB-05 PUB-06 PUB-07 PUB-08
+  UI-02 UI-03 UI-04 UI-05 UI-07 NQ-03
 ].freeze
 
 # These reach the real internet (cases_public_net.rb). They check it before
@@ -482,9 +484,8 @@ def run_registered_case(output, id, system_dns_dir = nil, batch: false)
         if GUARDED_FIXTURE_CASES.include?(id)
           evidence = File.join(scratch, 'observed.json')
           begin
-            child_mode = batch ? ['batch'] : []
             cli('run', '--timeout', '360', '--max-offline', '50', '--', RUBY, __FILE__,
-                'registered-child', id, scratch, evidence, *child_mode, check_failed_run_cleanup: batch)
+                'registered-child', id, scratch, evidence, check_failed_run_cleanup: batch)
           rescue GuestCleanupIncomplete
             begin
               before_cleanup = JSON.parse(File.read(evidence)) if File.file?(evidence)
@@ -503,21 +504,18 @@ def run_registered_case(output, id, system_dns_dir = nil, batch: false)
         end
       end
     rescue GuestCleanupIncomplete => error
-      notes = batch ? 'Guest guarded run did not complete cleanup' : safe_error(error.message)
-      result = { 'status' => 'fail', 'stop_clone' => true, 'notes' => notes }
+      result = { 'status' => 'fail', 'stop_clone' => true, 'notes' => safe_error(error.message) }
       result['observed'] = { 'before_cleanup' => before_cleanup } if before_cleanup
       result['command_exit_code'] = error.command_exit_code if batch && error.command_exit_code
     rescue VMFaults::Error => error
-      notes = batch ? 'Guest case reported a classified failure' : safe_error(error.message)
-      result = { 'status' => error.status, 'notes' => notes, 'observed' => error.observed }
+      result = { 'status' => error.status, 'notes' => safe_error(error.message), 'observed' => error.observed }
     rescue SystemExit => error
       raise unless batch
 
       result = { 'status' => 'fail', 'stop_clone' => true, 'notes' => 'Guest case exited before reporting',
                  'case_process_exit' => error.status }
     rescue StandardError => error
-      notes = batch ? 'Guest case raised an execution error' : safe_error(error.message)
-      result = { 'status' => 'fail', 'notes' => notes }
+      result = { 'status' => 'fail', 'notes' => safe_error(error.message) }
       if batch
         result['error_type'] = error.class.name
         if error.is_a?(GuestCommandFailed)
@@ -651,7 +649,7 @@ when 'batch-worker'
   end
   exit code
 when 'registered-child'
-  id, scratch, evidence, mode = ARGV
+  id, scratch, evidence = ARGV
   check(GUARDED_FIXTURE_CASES.include?(id), 'Expected a guarded guest case')
   load_registered_cases
   begin
@@ -659,10 +657,9 @@ when 'registered-child'
     result = { 'status' => 'pass', 'observed' => observed }
   rescue VMFaults::Error => error
     # Let run finish rollback before the parent reports a classified failure.
-    notes = mode == 'batch' ? 'Guest case reported a classified failure' : safe_error(error.message)
-    result = { 'status' => error.status, 'notes' => notes, 'observed' => error.observed }
+    result = { 'status' => error.status, 'notes' => safe_error(error.message), 'observed' => error.observed }
   rescue StandardError => error
-    warn(mode == 'batch' ? 'Guest case raised an execution error' : safe_error(error.message))
+    warn safe_error(error.message)
     exit 1
   end
   File.write(evidence, JSON.generate(result))

@@ -36,10 +36,11 @@ struct ProcessSweepTest {
         // `exec sleep` replaces the polite shell, so its command line stops
         // carrying the marker; the stubborn shell's still does. A slow
         // runner (the Intel one, DESIGN.md §79.3) may not have reached the
-        // exec after 0.5 s: wait for it, at most 5 s.
+        // exec after 0.5 s, and each `sleep` the stubborn shell forks shows
+        // the shell's own command line until its exec: wait, at most 5 s.
         var byMarker = ProcessSweep.pids(commandContaining: marker)
         let execDeadline = Date().addingTimeInterval(5)
-        while byMarker.contains(polite.processIdentifier) && Date() < execDeadline {
+        while byMarker != [stubborn.processIdentifier] && Date() < execDeadline {
             Thread.sleep(forTimeInterval: 0.1)
             byMarker = ProcessSweep.pids(commandContaining: marker)
         }

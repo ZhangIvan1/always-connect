@@ -20,6 +20,11 @@ SERVICE_BINARY = "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"
 EMBEDDED_HELPER = "Contents/Library/LaunchDaemons/AlwaysConnectHelper"
 SWAP_LOG = "/Library/Logs/AlwaysConnect/service-update.log"
 BUNDLE_INFO = "Contents/Info.plist"
+# A published release that connects through Cisco Secure Client by default. The
+# settings it leaves behind move to the own connection (DESIGN §124.3). From
+# 0.7.24 on there is nothing to move, so this upgrade stays pinned.
+CISCO_RELEASE = "v0.7.21"
+OWN_CONNECTION_ONLY = (0, 7, 24)
 
 
 def _status(guest):
@@ -72,13 +77,30 @@ def _release(guest, tag):
     return f"/Volumes/My Shared Files/input/release-fixtures/{tag}"
 
 
+def _components(version):
+    return tuple(map(int, version.removeprefix("v").split(".")))
+
+
 def _lower_release(version):
-    tags = _host().command("git", "tag", "--list", "--sort=-version:refname", capture_output=True).stdout
-    components = tuple(map(int, version.split(".")))
-    for tag in tags.splitlines():
-        if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) and tuple(map(int, tag[1:].split("."))) < components:
-            return tag
-    raise RuntimeError("A preceding stable version is required for the upgrade")
+    """The newest published release below a version. A tag may have no release behind it."""
+    try:
+        listed = json.loads(_host().command(
+            "gh", "release", "list", "-R", "weiazm/always-connect", "--limit", "100",
+            "--json", "tagName,isDraft,isPrerelease", capture_output=True, timeout=30).stdout)
+    except (subprocess.SubprocessError, OSError, ValueError) as error:
+        raise GuestCaseFailure(version, {"status": "blocked",
+                                         "notes": "The list of published releases is unavailable"}) from error
+    lower = [row["tagName"] for row in listed if not row["isDraft"] and not row["isPrerelease"]
+             and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", row["tagName"])
+             and _components(row["tagName"]) < _components(version)]
+    if not lower:
+        raise GuestCaseFailure(version, {"status": "blocked", "notes": f"No release below {version} is published"})
+    return max(lower, key=_components)
+
+
+def _upgrade_sources(version):
+    """The pinned release and, when it is another one, the newest below the candidate."""
+    return list(dict.fromkeys((CISCO_RELEASE, _lower_release(version))))
 
 
 def _bundle_installer(guest, source, version, *, expected=0):
@@ -96,7 +118,9 @@ def _bundle_installer(guest, source, version, *, expected=0):
                                 "/usr/bin/sudo", "-u", "vmtest", "-H", "/bin/bash", "-c",
                                 script, "bash", source, f'certificate leaf = H"{_pin(guest)}"')
     result = subprocess.run(root_args, input=_host().password() + "\n", capture_output=True, text=True, timeout=100)
-    _require(result.returncode == expected, f"Local-bundle installer exited {result.returncode}, expected {expected}")
+    said = (result.stderr or result.stdout).strip().splitlines()[-1:]
+    _require(result.returncode == expected,
+             f"Local-bundle installer exited {result.returncode}, expected {expected}: {' '.join(said)}")
     return result.stdout + result.stderr
 
 
@@ -194,46 +218,62 @@ def _fixture_password_fingerprint(guest):
     return output.split()[0]
 
 
-def case_upd_03(guest, output):
+def _user_data(guest):
+    """The settings and the keychain item an upgrade has to hand over."""
+    data = {"keychain item": _fixture_password_fingerprint(guest)}
+    for name in ("general.approval_card", "split.direct.rules", "local.direct_paused"):
+        answer = guest.call(guest.cli, "--json", "config", "get", name, capture_output=True, timeout=8)
+        data[name] = json.loads(answer.stdout)["result"]["value"]
+    return data
+
+
+def _upgrade_from(guest, output, tag, version):
+    """Install a release, use it like its user, and put the candidate in its place."""
     host = _host()
-    version = _candidate(guest).joinpath("app-version").read_text().strip()
-    previous_tag = _lower_release(version)
-    previous = _release(guest, previous_tag)
-    _bundle_installer(guest, previous, previous_tag[1:])
+    release = tag[1:]
+    _bundle_installer(guest, _release(guest, tag), release)
     _open(guest)
-    host.await_condition(25, "The preceding release did not open its signed control channel",
+    host.await_condition(25, f"Release {release} did not open its signed control channel",
                          lambda: _app_control_available(guest))
-    _require(host.install(guest, app_already_open=True) == previous_tag[1:],
-             "The guest did not start with the preceding release")
+    _require(host.install(guest, app_already_open=True) == release, f"The guest did not start with release {release}")
     guest.call(guest.cli, "config", "set", "general.approval_card", "off", timeout=10)
     guest.call(guest.cli, "config", "set", "split.direct.rules", '["203.0.113.0/24"]', timeout=10)
     guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
                          "-a", "vm-upgrade-fixture", "-w", "synthetic-vm-upgrade-password",
                          "-T", APP_EXEC, "-T", "/usr/bin/security")
-    # Up to 0.7.23 a second connection method existed and was the default: its
-    # settings move to the own connection, whose direct list never applied (§124).
-    retired = tuple(map(int, previous_tag[1:].split("."))) < (0, 7, 24)
     fingerprint = _fixture_password_fingerprint(guest)
     _require(re.fullmatch(r"[0-9a-f]{64}", fingerprint), "The guest test keychain item could not be read")
     previous_pid = _job_pid(guest, HELPER)
     _bundle_installer(guest, guest.inputs, version)
     observed = _automatic_update(guest, version, output, previous_pid=previous_pid)
-    reason = _bundle_installer(guest, previous, previous_tag[1:], expected=1)
+    # The direct list never applied to the retired connection, so it arrives switched off.
+    moved = _components(tag) < OWN_CONNECTION_ONLY
+    expected = {"keychain item": fingerprint, "general.approval_card": False,
+                "split.direct.rules": ["203.0.113.0/24"], "local.direct_paused": moved}
+    actual = _user_data(guest)
+    wrong = [name for name in expected if actual[name] != expected[name]]
+    _require(not wrong, f"The upgrade from {release} did not hand over: {', '.join(wrong)}")
+    return {**observed, "settings_preserved": True, "connection_moved": moved, "keychain_preserved": True}
+
+
+def case_upd_03(guest, output):
+    host = _host()
+    version = _candidate(guest).joinpath("app-version").read_text().strip()
+    observed = {"version": version, "upgrades": {}}
+    for tag in _upgrade_sources(version):
+        if observed["upgrades"]:
+            # The next release has to start with settings of its own.
+            host.uninstall_app(guest, output)
+        observed["upgrades"][tag[1:]] = _upgrade_from(guest, output, tag, version)
+        host.batch.write_report(output / "service-observation.json", observed)
+    before = _user_data(guest)
+    reason = _bundle_installer(guest, _release(guest, tag), tag[1:], expected=1)
     _require("拒绝降级" in reason and _version(guest) == version, "The default downgrade refusal did not preserve the upgrade")
-
-    def read_setting(name):
-        answer = guest.call(guest.cli, "--json", "config", "get", name, capture_output=True, timeout=8)
-        return json.loads(answer.stdout)["result"]["value"]
-
-    _require(read_setting("general.approval_card") is False and read_setting("split.direct.rules") == ["203.0.113.0/24"],
-             "The upgrade did not preserve the selected settings")
-    _require(read_setting("local.direct_paused") is retired,
-             "The upgrade did not hand over the direct list as documented")
-    _require(fingerprint == _fixture_password_fingerprint(guest), "The upgrade changed the test keychain item")
-    _require(_status(guest)["helper"]["matches_bundle"], "The refused downgrade changed the matching service")
-    observed.update(previous=previous_tag[1:], settings_preserved=True, connection_moved=retired, keychain_preserved=True, downgrade_refused=True)
+    _require(_user_data(guest) == before and _status(guest)["helper"]["matches_bundle"],
+             "The refused downgrade changed the settings, the keychain item or the service")
+    observed.update(downgrade_refused=True, public_https_status=_https(guest))
     host.batch.write_report(output / "service-observation.json", observed)
-    return {**observed, "public_https_status": _https(guest)}
+    return observed
 
 
 def case_svc_02(guest, output):

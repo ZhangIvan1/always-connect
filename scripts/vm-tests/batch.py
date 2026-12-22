@@ -648,7 +648,10 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     # Longest work first, by measured durations where a past batch has them.
     history = duration_history(host.WORK)
     if use_pool:
-        smoke, parallel, tail = regression_plan.waves([row for row in data["case"] if row["id"] in case_ids], history)
+        # Hand-picked cases are few; run each isolated one as its own unit so both slots stay busy.
+        picked = regression_state.get("options", {}).get("per_case", False)
+        smoke, parallel, tail = regression_plan.waves([row for row in data["case"] if row["id"] in case_ids], history,
+                                                      per_case=picked)
     else:
         smoke = [group for group in groups if group == "smoke"]
         parallel = sorted((group for group in groups if group not in ("smoke", "service-security")),

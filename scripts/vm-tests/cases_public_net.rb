@@ -317,6 +317,15 @@ def public_net_hints(records)
   records.map { |_, _, value| vm_dns_https_hints(value).size }.inject(0, :+)
 end
 
+# The forwarder has to keep every real HTTPS record and drop its address hints.
+def public_net_https_answers(name, server)
+  direct, forwarded = public_net_compare(name, 'TYPE65', server) do |d, f|
+    d[:rcode] == f[:rcode] && public_net_https_records(d).size == public_net_https_records(f).size
+  end.map { |reply| public_net_https_records(reply) }
+  check(public_net_hints(forwarded).zero?, "The forwarded HTTPS record of #{name} kept its address hints (DESIGN §42)")
+  { records: forwarded.size, real_hints: public_net_hints(direct), forwarded_hints: 0 }
+end
+
 # A cached answer can expire between the two queries, so compare up to three times.
 def public_net_compare(name, type, server, options: [])
   pair = nil
@@ -358,11 +367,7 @@ def case_pub_04(scratch)
       aaaa = vm_dns_dig(host, 'AAAA')
       check(aaaa[:rcode] == 'NOERROR' && aaaa[:answers].empty?, 'The forwarder returned AAAA records (DESIGN §28.3)')
 
-      https_direct, https = public_net_compare(host, 'TYPE65', server) do |d, f|
-        d[:rcode] == f[:rcode] && public_net_https_records(d).size == public_net_https_records(f).size
-      end
-      check(public_net_hints(public_net_https_records(https)).zero?,
-            'A forwarded HTTPS record kept its address hints (DESIGN §42)')
+      https = [PUBLIC_TEST_ENDPOINTS.fetch(:trace), host].map { |name| [name, public_net_https_answers(name, server)] }.to_h
 
       passthrough = PUBLIC_NET_PASSTHROUGH_TYPES.map do |type|
         _, forwarded = public_net_compare(host, type, server) { |d, f| public_net_same(d, f) }
@@ -376,12 +381,16 @@ def case_pub_04(scratch)
       system = system_ipv4(host)
       check(!system.empty? && system.all? { |address| public_ipv4?(address) },
             'The system resolver did not return public addresses for the unmatched name')
-      { dns_from_dhcp: true, forwarder_in_system_resolver: true, a_records: addresses.size, tcp_a_records: tcp.size,
+      observed = {
+        dns_from_dhcp: true, forwarder_in_system_resolver: true, a_records: addresses.size, tcp_a_records: tcp.size,
         dnssec_types: public_net_types(signed),
         aaaa: { real_records: aaaa_direct[:answers].size, forwarded_records: 0 },
-        https: { records: public_net_https_records(https).size,
-                 real_hints: public_net_hints(public_net_https_records(https_direct)), forwarded_hints: 0 },
-        passthrough_records: passthrough, missing_name: 'NXDOMAIN', system_ipv4: system.size }
+        https: https, passthrough_records: passthrough, missing_name: 'NXDOMAIN', system_ipv4: system.size
+      }
+      # The host's resolver can drop the hints before they get here, as
+      # AlwaysConnect does. DNS-12 proves their removal with its own record.
+      offered = https.fetch(PUBLIC_TEST_ENDPOINTS.fetch(:trace))[:real_hints].positive?
+      observed.merge(https_hints: offered ? 'removed' : 'none offered here, see DNS-12')
     end
   end
 end

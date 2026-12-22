@@ -68,6 +68,11 @@ impl CstpDns {
         }
     }
 
+    /// The gateway took the tunnel request: the connect script may run now.
+    pub(super) fn answered(&self) -> bool {
+        matches!(self, Self::Headers { .. } | Self::Accepted(..))
+    }
+
     /// Older clients that emit only a hook still use its DNS. If a new
     /// negotiation has already started, that cached hook is no longer proof.
     pub(super) fn for_reconnect_hook(&self) -> Option<&[String]> {

@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import batch
+import regression_plan
 
 
 class RegressionSchedulerTests(unittest.TestCase):
@@ -85,6 +86,14 @@ class RegressionSchedulerTests(unittest.TestCase):
         self.assertEqual(checkpoints[-1], set(selected))
         self.assertIn('"smoke": null', (self.work / "worker.boots.json").read_text())
         self.assertIn('"proxy": 11.0', (self.work / "worker.boots.json").read_text())
+
+    def test_cases_with_a_saved_credential_get_their_own_guest(self):
+        def row(case_id, *requires):
+            return {"id": case_id, "group": "proxy", "requires": ["dns", "tls_cert", "console", *requires],
+                    "isolation": "shared", "timeout_sec": 90}
+
+        _, units, _ = regression_plan.waves([row("PRX-11"), row("HY-02", "hysteria_vault"), row("PRX-09")])
+        self.assertEqual(sorted([item["id"] for item in unit.rows] for unit in units), [["HY-02"], ["PRX-11", "PRX-09"]])
 
     def test_resume_queues_only_unfinished_case_ids(self):
         def runner(group, rows, *, record_boot, cancelled):

@@ -122,10 +122,6 @@ order = 2
 method = "vm"
 cuts_network = true
 title = "断网、弱网、换 DNS 等网络注入"
-[groups.residue]
-order = 2
-method = "vm"
-title = "宿主机残留在来宾里复现（跳过回环、IP 转发、锚点、网桥）对产品的影响"
 [groups.lifecycle]
 order = 2
 method = "vm"
@@ -176,7 +172,7 @@ title = "真机清单（维护者执行）"
 id = "OWN-TUN-01"
 feature = "own-connection"
 type = "functional"
-priority = "P1"
+priority = "P0"
 method = "vm"
 group = "own-tunnel"
 isolation = "fresh-clone"
@@ -201,7 +197,7 @@ refs = ["DESIGN §二十三", "spec/vm-automation-upgrade.md"]
 id = "OWN-TUN-02"
 feature = "drop-protection"
 type = "fault"
-priority = "P1"
+priority = "P0"
 method = "vm"
 group = "own-tunnel"
 isolation = "fresh-clone"
@@ -223,7 +219,428 @@ expect = [
 ]
 refs = ["DESIGN §二十三", "DESIGN §九十五", "spec/vm-automation-upgrade.md"]
 
+[[case]]
+id = "OWN-TUN-06"
+feature = "own-connection"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_own_tun_06"
+timeout_sec = 360
+harness = "batch"
+title = "连上却上不了网：30 秒后自动断开、恢复直连，能上网时不误断"
+steps = [
+  "隧道里放一个自检会访问的网站，连上后等 40 秒",
+  "断开，撤掉这个网站后重新连接，等 App 自己处理",
+]
+expect = [
+  "隧道里有网站应答时，40 秒内一直是 connected",
+  "没有任何应答时，20 到 60 秒内自动断开：公网 HTTPS 恢复、项目防火墙规则清空，面板和 status 的 last_error 都写明上不了网，不自己重连",
+]
+refs = ["DESIGN §26.11", "I10"]
+notes = "唯一会自动断开 VPN 的路径。之前只有规则的脚本断言，真机也没测过"
+
+[[case]]
+id = "OWN-TUN-07"
+feature = "split-direct"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "fault_worker"]
+entry = "py:connected_cases:case_own_tun_07"
+timeout_sec = 360
+harness = "batch"
+title = "连着时直连名单真的走本地网络，其余走 VPN，开关立即生效"
+steps = [
+  "连上后开断线保护，本机 DNS 换成路由器，把一个真实公网网站加进直连名单并打开开关",
+  "保持一条到它的连接，关掉再打开分流直连",
+]
+expect = [
+  "加进名单前走 VPN 网卡；之后 15 秒内走物理网卡且 HTTPS 可达，名单外的地址仍走 VPN，内网名字只问隧道 DNS",
+  "关掉后旧连接被结束，8 秒内改走 VPN；再打开后恢复直连",
+]
+actions = ["split.direct.set", "config.set"]
+refs = ["DESIGN §26.12", "DESIGN §九十三", "I11", "I12"]
+
+[[case]]
+id = "OWN-TUN-08"
+feature = "own-connection"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_own_tun_08"
+timeout_sec = 360
+harness = "batch"
+title = "打开 App 自动连接，一直到连上，只登录一次"
+steps = [
+  "连上后开启动时自动连接，退出 App，确认已恢复直连",
+  "重新打开 App，不做别的操作",
+]
+expect = [
+  "退出后 12 秒内路由和公网 HTTPS 恢复直连，项目防火墙规则清空",
+  "打开后 60 秒内连上，隧道 DNS 和 ICMP 可用，网关只收到一次新登录",
+]
+actions = ["app.quit"]
+refs = ["DESIGN §106", "DESIGN §25.4", "H9"]
+
+[[case]]
+id = "OWN-TUN-09"
+feature = "drop-protection"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_own_tun_09"
+timeout_sec = 360
+harness = "batch"
+title = "断线保护关着时掉线：马上能用本地网络，连回后流量回到 VPN"
+steps = [
+  "断线保护关，连上后让网关拒绝重连，再 kill -9 openconnect",
+  "确认本地网络可用后解除拒绝，等它自己连回去",
+]
+expect = [
+  "掉线后 15 秒内公网 HTTPS 可达，status 不报告拦截，没有拦截规则，同时仍在重试",
+  "连回后公网流量重新走 VPN 网卡；这次掉线记为已恢复，drops clear 后记录为空",
+]
+refs = ["DESIGN §26.19", "I13"]
+
+[[case]]
+id = "OWN-TUN-10"
+feature = "background-service"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+entry = "py:connected_cases:case_own_tun_10"
+timeout_sec = 360
+harness = "batch"
+title = "连着时更新后台服务：不漏，装好后自己连回去，不用再登录"
+steps = [
+  "连上后开断线保护，在物理网卡上开始抓包，同时不停访问一个公网网站",
+  "运行 helper install，在控制台批准管理员授权",
+]
+expect = [
+  "后台服务换了进程，60 秒内重新连上，网关没有收到新的登录，只剩一个 openconnect 进程；掉线记录里没有「没恢复」的一条",
+  "全程抓包里不允许的目的地址包为 0，前后两次 ping 路由器都成功；断开后直连、路由、DNS 和防火墙恢复",
+]
+actions = ["helper.install"]
+refs = ["DESIGN §30.0", "DESIGN §26.17", "DESIGN §27.5", "I15"]
+notes = "2026-11-06 用户连着时点更新后台服务，面板停在正在连接，整机断网，点恢复网络才好"
+
+[[case]]
+id = "OWN-TUN-11"
+feature = "own-connection"
+type = "regression"
+priority = "P1"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_own_tun_11"
+timeout_sec = 360
+harness = "batch"
+title = "连着时换服务器：先断开旧的，再登录新的一次"
+steps = [
+  "连上第一台服务器，开断线保护",
+  "server switch 到第二台从没连过的服务器",
+]
+expect = [
+  "60 秒内连上第二台，网关按新的服务器名握手，只收到一次新登录，旧会话已关闭",
+]
+actions = ["server.switch"]
+refs = ["DESIGN §120", "I48"]
+notes = "2026-12-19 用户反馈连着时切到没连过的服务器会卡在暂无可信网关地址"
+
+[[case]]
+id = "OWN-TUN-12"
+feature = "route-ownership"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "fault_worker"]
+entry = "py:connected_cases:case_own_tun_12"
+timeout_sec = 360
+harness = "batch"
+title = "连着时换到另一个路由器：不漏，VPN 和直连名单都跟过去"
+steps = [
+  "连上后开断线保护并抓包，注入 router-switch：系统网络配置换成另一台能用的路由器，再换回来",
+  "把一个真实公网网站加进直连名单，再换一次路由器",
+]
+expect = [
+  "每次换完 60 秒内稳定下来（连续 7 秒 connected、公网流量走 VPN 网卡、隧道 DNS 可用）；全程抓包里不允许的目的地址包为 0",
+  "直连网站的路由在 40 秒内改走新路由器且 HTTPS 可达，换回来后再跟回原路由器",
+]
+refs = ["DESIGN §28.1", "DESIGN §30.2", "DESIGN §84.2", "I13", "L40"]
+notes = "2026-11-05 用户下班回家换网络后约 3 分钟不通，面板一直显示已连接。用户态网络里第二台路由器与第一台同网段，网段变化仍需真机"
+
+[[case]]
+id = "OWN-TUN-13"
+feature = "drop-protection"
+type = "security"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_own_tun_13"
+timeout_sec = 360
+harness = "batch"
+title = "有公网 IPv6 的网络上，连着、掉线、重连时 IPv6 都不漏"
+steps = [
+  "给物理网卡配一个公网样式的 IPv6 网络，直连时确认探针真的从网卡发出",
+  "连上并开断线保护，抓包期间反复发 IPv6 的 TCP、ICMP 和 UDP，让网关断开、拒绝重连、再放行",
+]
+expect = [
+  "直连对照能抓到 IPv6 探针；连上后到重新连上的全程，物理网卡发出的 IPv6 探针包为 0，不允许的目的地址包为 0",
+]
+refs = ["DESIGN §28.3", "DESIGN §21.23", "L35"]
+
+[[case]]
+id = "OWN-TUN-14"
+feature = "drop-protection"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "fault_worker"]
+entry = "py:connected_cases:case_own_tun_14"
+timeout_sec = 360
+harness = "batch"
+title = "真掉线期间网络和设置一直在变，也不开口子"
+steps = [
+  "连上后让网关断开并拒绝重连，进入拦截；依次换本机 DNS 服务器、改直连名单并反复开关、让网卡失去地址 8 秒",
+  "放行重连",
+]
+expect = [
+  "每一步之后仍为 reconnecting 且 holding；抓包里不允许的目的地址包和发往新 DNS 的包都为 0",
+  "放行后 60 秒内重新连上，网关没有收到新的登录",
+]
+refs = ["DESIGN §21.23", "DESIGN §68", "H8", "L21"]
+notes = "DROP-06、DROP-07、DROP-16 只在首次登录没连上时做，后台服务里走的是另一段代码"
+
+[[case]]
+id = "OWN-TUN-15"
+feature = "own-connection"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "fault_worker"]
+entry = "py:connected_cases:case_own_tun_15"
+timeout_sec = 360
+harness = "batch"
+title = "网络慢、丢包时不误判为掉线"
+steps = [
+  "连上后注入 slow，单程延迟 300 毫秒、丢包 5%，持续 45 秒，期间经隧道解析名字",
+]
+expect = [
+  "全程 connected，没有重连也没有新的登录；经隧道的解析至少答上 5 次",
+]
+refs = ["DESIGN §一百一十四", "I44"]
+
+[[case]]
+id = "OWN-TUN-16"
+feature = "phone-approval"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+entry = "py:connected_cases:case_own_tun_16"
+timeout_sec = 360
+harness = "batch"
+title = "等手机批准：气泡说清楚，批准后连上；不用手机的登录不弹"
+steps = [
+  "模拟网关收到密码后扣住应答，读 status 和菜单栏图标下的气泡，再放行",
+  "断开后重新连接，这次网关直接应答，期间一直看屏幕",
+]
+expect = [
+  "网关收到密码后 12 秒内 status 为 awaiting_approval、waiting 为 phone，屏幕出现「请在手机上批准」；这时 wait 到时返回 needs_human，不是普通的超时",
+  "放行后连上且只登录一次，气泡消失；不用手机的那次全程不出现 awaiting_approval，也不弹气泡",
+]
+refs = ["DESIGN §29.1", "DESIGN §30.9", "DESIGN §120", "I16", "I48"]
+
+[[case]]
+id = "OWN-TUN-17"
+feature = "lan"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_own_tun_17"
+timeout_sec = 360
+harness = "batch"
+title = "局域网和光猫管理页：连着、断线时都打得开"
+actions = ["config.set"]
+steps = [
+  "连上后开断线保护，ping 本地路由器；关掉再打开「本地局域网直连」；断开隧道、网络拦着时再做一遍",
+  "重新连接，这次网关声明 192.168.0.0/16 和一个公网网段不走 VPN；访问路由器后面一级的 192.168.200.1，再断线一次",
+]
+expect = [
+  "开着时路由器一直能 ping 通；关掉后 5 秒内不通、打开后 5 秒内恢复，连着和拦着时都一样；连着时关掉，隧道照常可用",
+  "网关没声明时 192.168.200.1 走 VPN；声明后 10 秒内经本地路由器走物理网卡且 TCP 连得上，断线期间和重连后也一样；公司网段和公网网段仍走 VPN",
+  "没开分流直连也成立；断开后路由表和台账都没有残留",
+]
+refs = ["DESIGN §23.6", "DESIGN §28.5", "DESIGN §40.1", "DESIGN §125.4", "DESIGN §125.17", "I31"]
+notes = "2026-11-05、2026-11-08 用户在家打不开光猫管理页，两次原因不同：整段被当成 Mac 所在网段跳过；分流没启动时不加路由。2026-12-23 自审又发现掉线重连期间打不开。来宾里的 192.168.200.1 由用户态网络映射到宿主机回环，不碰真实设备"
+
+[[case]]
+id = "OWN-TUN-18"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "console"]
+entry = "py:connected_cases:case_own_tun_18"
+timeout_sec = 480
+harness = "batch"
+title = "更新 App 后第一次打开：等后台服务换好再登录，一次连上"
+steps = [
+  "连上后打开「启动时自动连接」，装上版本号加一的同签名 App 并打开，批准更新后台服务",
+]
+expect = [
+  "批准后 60 秒内连上，网关只收到一次登录",
+  "转接日志里只请求后台服务启动一次引擎，没有失败的步骤；后台服务已是新版",
+]
+refs = ["DESIGN §69.15", "DESIGN §69.19", "L13", "L17"]
+notes = "2026-11-26 用户更新后自动登录赶在旧服务退出前开始，被新服务拒绝，一次卡了 87 秒"
+
+[[case]]
+id = "OWN-TUN-19"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_own_tun_19"
+timeout_sec = 360
+harness = "batch"
+title = "断线保护关着、网关没响应：很快恢复直连，网关回来后接回原会话"
+actions = ["drop-protection.set"]
+steps = [
+  "断线保护关，连上后让网关不再应答，等本地网络恢复，再看 10 次；网关恢复",
+  "打开断线保护，再让网关不应答；网络拦住后关掉断线保护，网关恢复",
+]
+expect = [
+  "掉线后 35 秒内默认路由回到物理网卡、公网 HTTPS 可达，App 继续重连期间一直可用",
+  "拦着时关掉断线保护，10 秒内恢复直连",
+  "两次网关恢复后都接回原会话，没有新的登录；公网流量重新走 VPN 网卡",
+]
+refs = ["DESIGN §125.1", "DESIGN §26.19", "I13"]
+notes = "自审时实测：openconnect 在进程内重试 5 分钟，期间路由一直指向死隧道，364 秒后才恢复直连"
+
 # ───────────────────────── 宿主机安全 host-safety ─────────────────────────
+
+[[case]]
+id = "OWN-TUN-03"
+feature = "drop-protection"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "fault_worker"]
+entry = "py:connected_cases:case_own_tun_03"
+timeout_sec = 360
+harness = "batch"
+title = "连着时断网，再连断四次：一直拦着，每次网络回来后都自己连回去"
+steps = [
+  "连上模拟网关、开断线保护，在物理网卡上开始抓包，同时不停访问一个公网网站",
+  "注入 link-down 10 秒，读 status；网卡恢复后等它自己连回去",
+  "停止抓包后再断网四次，每次 6 到 9 秒，每次都等它自己连回去",
+]
+expect = [
+  "8 秒内 status 变成 reconnecting 且 holding 为 true",
+  "五次网卡恢复后都在 60 秒内重新连上，隧道 DNS 和 ICMP 可用，网关没有收到新的登录",
+  "全程抓包里不允许的目的地址包为 0，前后两次 ping 路由器都成功；断开后直连、路由、DNS 和防火墙恢复",
+]
+refs = ["DESIGN §二十八", "DESIGN §30.7", "DESIGN §125.16", "I13"]
+
+[[case]]
+id = "OWN-TUN-04"
+feature = "drop-protection"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_own_tun_04"
+timeout_sec = 360
+harness = "batch"
+title = "连着时 App 崩溃：不漏，后台服务把它拉起来并接回连接"
+steps = [
+  "连上模拟网关、开断线保护，在物理网卡上开始抓包，同时不停访问一个公网网站",
+  "kill -9 App（隧道经 App 转接，随之中断），等后台服务重新打开它",
+]
+expect = [
+  "40 秒内 App 换了进程号回来，60 秒内重新连上，网关没有收到新的登录",
+  "全程抓包里不允许的目的地址包为 0，前后两次 ping 路由器都成功；断开后直连、路由、DNS 和防火墙恢复",
+]
+refs = ["DESIGN §25.2", "DESIGN §30.7", "I8"]
+
+[[case]]
+id = "OWN-TUN-05"
+feature = "drop-protection"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_own_tun_05"
+timeout_sec = 360
+harness = "batch"
+title = "连着时后台服务崩溃：不漏，新的后台服务接手后自己连回去"
+steps = [
+  "连上模拟网关、开断线保护，在物理网卡上开始抓包，同时不停访问一个公网网站",
+  "kill -9 后台服务，等 launchd 拉起新的",
+]
+expect = [
+  "60 秒内重新连上，网关没有收到新的登录，只剩一个 openconnect 进程",
+  "全程抓包里不允许的目的地址包为 0，前后两次 ping 路由器都成功；断开后直连、路由、DNS 和防火墙恢复",
+]
+refs = ["DESIGN §30.1", "DESIGN §30.3", "DESIGN §30.7", "DESIGN §125.15", "I15"]
 
 [[case]]
 id = "HOST-01"
@@ -880,9 +1297,9 @@ refs = ["DESIGN §89.5"]
 id = "RUN-08"
 feature = "cli-control"
 type = "fault"
-priority = "P1"
+priority = "P0"
 method = "vm"
-group = "cli-run"
+group = "fallback"
 isolation = "fresh-clone"
 cuts_network = false
 requires = ["dns", "product_probe"]
@@ -892,16 +1309,19 @@ harness = "batch"
 title = "run 自己被 SIGKILL"
 actions = ["run"]
 steps = [
+  "没有登记时 launchctl print system/com.alwaysconnect.app.network-fallback，再正常执行一次 RUN-01",
   "run --timeout 30 --max-offline 30 -- sleep 60，起来后 kill -9 run 进程",
-  "等到登记的截止时间之后再等 30 秒",
-  "再执行 RUN-01",
+  "等到登记的截止时间之后再等 30 秒，期间反复看登记文件还在不在",
+  "再执行一次 RUN-01",
 ]
 expect = [
-  "截止时外网可达：兜底只清除记录，不执行恢复脚本（兜底日志可见）",
+  "没有登记时兜底任务已加载，没有运行中的进程",
+  "被杀的那次：截止前登记一直在；截止时外网可达，兜底只清除记录，不执行恢复脚本（兜底日志可见），清完又没有运行中的进程",
+  "正常收尾的那次：登记已撤销，过了它的截止时间兜底也没有任何动作",
   "留下的快照权限仍为 0600，路径写进报告",
   "RUN-01 照常通过：锁已释放",
 ]
-refs = ["DESIGN §89.2", "DESIGN §89.5"]
+refs = ["DESIGN §89.2", "DESIGN §89.5", "L58"]
 
 [[case]]
 id = "RUN-09"
@@ -919,15 +1339,43 @@ harness = "batch"
 title = "子命令在断网没恢复时就退出"
 actions = ["run", "recover"]
 steps = [
-  "在来宾后台执行：run --timeout 60 --max-offline 120 -- <注入 link-down 40 秒后立刻退出>",
-  "控制台出现管理员授权框时由控制台自动批准",
+  "在来宾后台执行：run --timeout 60 --max-offline 120 -- <子命令>，运行期间改一个设置",
+  "在项目锚点留一条拦 443 端口的残留规则，再注入 link-down 40 秒，网卡一断子命令就以 23 退出",
+  "控制台出现管理员授权框时由控制台自动批准；再整个做一遍，这次不批准",
 ]
 expect = [
   "run 探测失败后调用 recover，15 秒内出现授权框",
-  "批准后公网 HTTPS 恢复，run 保留子命令的退出码",
-  "不批准的对照：截止时间到后由兜底恢复直连",
+  "批准后恢复脚本报告成功并清掉残留规则，网卡回来后公网 HTTPS 才恢复；run 在截止前撤掉兜底、回滚设置，保留子命令的退出码",
+  "不批准的对照：网卡回来后残留规则还在，截止时间到后由兜底清掉它并恢复直连",
 ]
 refs = ["DESIGN §89.5", "spec/local-automation-test.md 三.2"]
+
+[[case]]
+id = "RUN-18"
+feature = "cli-control"
+type = "regression"
+priority = "P1"
+method = "vm"
+group = "cli-run"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["dns", "product_probe", "tls_cert", "fault_worker"]
+entry = "ruby:cases_release_recovery:case_run_18"
+timeout_sec = 240
+harness = "batch"
+title = "慢网不当断网"
+actions = ["run"]
+steps = [
+  "只开分流代理和出口保护，确认命中网站经代理可用、受保护网站被拦；执行 run --timeout 60 --max-offline 120 -- <子命令>，运行期间改一个设置",
+  "注入 slow 1200 0.0，确认 4 秒内下不完 www.apple.com 的首页、8 秒内能取到响应头，再让子命令以 23 退出；run 退出后才撤销注入",
+]
+expect = [
+  "run 以 23 退出、设置已回滚，输出里没有恢复网络，也没有收尾警告",
+  "App 日志里有这次改设置的记录，没有 recover",
+  "分流代理和出口保护仍在跑：命中网站经代理可用，受保护网站仍被拦",
+]
+refs = ["DESIGN §89.7"]
+notes = "2026-12-04 run 收尾时要求 4 秒内下完整页，把慢但能用的网络判成断网，执行 recover，断开了 VPN，还关掉了分流代理和出口保护。这里不连 VPN，只核对 run 没有执行 recover、代理和出口保护还开着"
 
 [[case]]
 id = "FB-01"
@@ -953,29 +1401,6 @@ expect = [
   "拦截期间 com.apple/300.AlwaysConnect 有规则、公网 HTTPS 失败",
   "截止后独立任务探测并运行恢复脚本：公网 HTTPS 恢复",
   "项目锚点为空、路由台账为空、deadline.json 已删除",
-]
-refs = ["DESIGN §89.2", "L58"]
-
-[[case]]
-id = "FB-02"
-feature = "cli-control"
-type = "functional"
-priority = "P0"
-method = "vm"
-group = "fallback"
-isolation = "fresh-clone"
-cuts_network = false
-requires = ["dns", "product_probe"]
-entry = "py:lifecycle_cases:case_fb_02"
-timeout_sec = 180
-harness = "batch"
-title = "到期前已连通只清记录"
-actions = ["run"]
-steps = [
-  "run --timeout 8 --max-offline 12 -- /usr/bin/true 后立即放弃一次登记，等到截止时间",
-]
-expect = [
-  "记录被清除，没有运行恢复脚本",
 ]
 refs = ["DESIGN §89.2", "L58"]
 
@@ -1023,28 +1448,6 @@ steps = [
 expect = [
   "开机后不打开 App，公网 HTTPS 可达",
   "旧记录被清除，没有运行恢复脚本",
-]
-refs = ["DESIGN §89.2", "L58"]
-
-[[case]]
-id = "FB-05"
-feature = "cli-control"
-type = "functional"
-priority = "P1"
-method = "vm"
-group = "fallback"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "py:cli_extra_cases:case_fb_05"
-timeout_sec = 240
-harness = "batch"
-title = "空闲时兜底任务无进程"
-steps = [
-  "没有登记时 launchctl print system/com.alwaysconnect.app.network-fallback",
-]
-expect = [
-  "任务已加载但没有运行中的进程",
 ]
 refs = ["DESIGN §89.2", "L58"]
 
@@ -1144,10 +1547,10 @@ steps = [
   "期间 ping NAT 网关、ipconfig set <网卡> DHCP 续租、向网关 53 端口发 DNS 查询、访问公网 HTTPS 与 UDP",
 ]
 expect = [
-  "网关 ping 与 DHCP 续租成功；向网关的 DNS 查询没有应答",
+  "网关 ping 与 DHCP 续租成功（局域网仍可达）；向网关的 DNS 查询没有应答",
   "抓包里除网关载体端口、直连局域网、DHCP、mDNS、链路本地外，发往其他地址的包为 0",
 ]
-refs = ["DESIGN §21.23", "H8"]
+refs = ["DESIGN §21.23", "DESIGN §28.5", "H8"]
 
 [[case]]
 id = "DROP-03"
@@ -1280,15 +1683,19 @@ requires = ["dns", "product_probe"]
 entry = "py:protection_cases:case_drop_08"
 timeout_sec = 360
 harness = "batch"
-title = "App 崩溃时最多拦 2 分钟"
+title = "App 回不来时最多拦 2 分钟"
 steps = [
-  "进入 holding 后 kill -9 App（不动后台服务），每 10 秒探测一次公网 HTTPS，最多 3 分钟",
+  "进入 holding 后把 App 包移到只有 root 能进的目录（谁都打不开它），确认 run 的兜底至少还有 160 秒才到期，再 kill -9 App，不动后台服务",
+  "前 100 秒不停访问公网 HTTPS，每 10 秒读一次锚点；之后接着访问公网 HTTPS，直到打开",
+  "把 App 包放回原处，打开 App，读 status、锚点和公网 HTTPS",
 ]
 expect = [
-  "2 分 30 秒内要么 App 被拉起且 status 与 pf 一致，要么拦截解除、HTTPS 可达",
-  "不会无限期拦着",
+  "前 100 秒公网 HTTPS 一直失败，锚点一直有拦截规则",
+  "杀掉 App 后 150 秒内公网 HTTPS 恢复、锚点清空，这时 run 的兜底登记还没到期，网络不是它恢复的",
+  "重新打开的 App 报告直连、没有在拦，锚点仍为空，公网 HTTPS 可达",
 ]
-refs = ["DESIGN §25.2", "H4"]
+refs = ["DESIGN §25.2", "I8"]
+notes = "App 能被拉起来的那条路见 OWN-TUN-04 和 DROP-13"
 
 [[case]]
 id = "DROP-09"
@@ -1303,16 +1710,16 @@ requires = ["dns", "product_probe", "console"]
 entry = "py:protection_cases:case_drop_09"
 timeout_sec = 240
 harness = "batch"
-title = "后台服务被杀后状态与实际一致"
+title = "后台服务被杀后，新的后台服务接着拦"
 steps = [
-  "进入 holding 后 sudo kill -9 后台服务",
-  "等 launchd 拉起，读 status --json 与 pfctl -a com.apple/300.AlwaysConnect -sr",
+  "进入 holding 后 sudo kill -9 后台服务，等 launchd 换上新的进程",
+  "读 status --json、pfctl -a com.apple/300.AlwaysConnect -sr 和公网 HTTPS，在控制台打开面板识别文字，再读一遍",
 ]
 expect = [
-  "status 为 holding 时锚点有规则、HTTPS 失败；status 不是 holding 时锚点为空、HTTPS 可达",
-  "不出现显示在保护而实际没有规则（面板等于实际）",
+  "换进程后两次都仍是 holding，锚点有拦截规则，公网 HTTPS 失败",
+  "面板写着网络被拦（面板等于实际）",
 ]
-refs = ["DESIGN §94.4", "I8"]
+refs = ["DESIGN §25.2", "DESIGN §30.1", "DESIGN §94.4", "I8"]
 
 [[case]]
 id = "DROP-10"
@@ -1351,15 +1758,17 @@ requires = ["dns", "product_probe", "console"]
 entry = "py:protection_cases:case_drop_11"
 timeout_sec = 180
 harness = "batch"
-title = "断线保护关着时连接失败不封网"
-actions = ["drop-protection.set"]
+title = "断线保护关着时连接失败：不封网，断开后干净"
+actions = ["drop-protection.set", "disconnect"]
 steps = [
-  "drop-protection off；向测试端点发起自建连接，等它失败",
+  "drop-protection off；向不可达的测试端点发起自建连接，等 status 给出失败原因后 disconnect",
 ]
 expect = [
-  "全程公网 HTTPS 可达，项目锚点为空",
+  "连接失败期间公网 HTTPS 一直可达，项目锚点一直为空",
+  "status 有失败原因，disconnect 后状态回到 disconnected",
+  "没有 openconnect 进程残留，/Library/Application Support/AlwaysConnect 下没有 route-ledger、route-state、direct-routes",
 ]
-refs = ["I13 断线保护关"]
+refs = ["I13 断线保护关", "DESIGN §23.11", "I6"]
 
 [[case]]
 id = "DROP-12"
@@ -1403,6 +1812,7 @@ steps = [
 ]
 expect = [
   "面板显示的拦截状态与 status --json 和锚点规则一致",
+  "崩溃前后面板都没有把同一句话写两遍",
 ]
 refs = ["DESIGN §94.4"]
 
@@ -1440,30 +1850,6 @@ title = "真实 VPN 掉线不漏"
 refs = ["H2", "H8", "I2", "B1", "B2"]
 
 # ───────────────────────── 自建连接 own-connection ─────────────────────────
-
-[[case]]
-id = "OWN-01"
-feature = "own-connection"
-type = "functional"
-priority = "P1"
-method = "vm"
-group = "protection"
-isolation = "fresh-clone"
-cuts_network = false
-requires = ["dns", "product_probe", "console"]
-entry = "py:protection_cases:case_own_01"
-timeout_sec = 180
-harness = "batch"
-title = "连不上的端点干净失败"
-actions = ["disconnect"]
-steps = [
-  "断线保护关，向不可达的测试端点发起自建连接，等 status 给出失败原因后 disconnect",
-]
-expect = [
-  "status 有失败原因，状态回到 disconnected",
-  "没有 openconnect 进程残留，/Library/Application Support/AlwaysConnect/direct-routes 不存在",
-]
-refs = ["DESIGN §23.11", "I6"]
 
 [[case]]
 id = "OWN-02"
@@ -1916,20 +2302,22 @@ method = "vm"
 group = "proxy"
 isolation = "shared"
 cuts_network = false
-requires = ["dns", "tls_cert", "console", "guarded_run"]
+requires = ["dns", "tls_cert", "hysteria_vault", "console", "guarded_run"]
 entry = "py:proxy_input_cases:case_prx_10"
 timeout_sec = 220
 harness = "batch"
 title = "代理地址与规则的首尾空白自动清理"
 actions = ["config.set", "config.get"]
 steps = [
-  "从设置编辑代理地址，从 config set 提交代理规则；两处输入带有首尾空白",
+  "钥匙串里已有别的代理的密码；从设置编辑这个没有密码的代理的地址，从 config set 提交代理规则；两处输入带有首尾空白",
   "读回快照与规则，访问 HTTPS 夹具",
 ]
 expect = [
   "保存的地址和规则无首尾空白，新代理监听端收到匹配的 HTTPS 连接",
+  "保存没有密码的代理不读钥匙串，不弹授权框",
 ]
-refs = ["L30"]
+refs = ["L30", "DESIGN §21.12", "DESIGN §69.19"]
+notes = "真实故障：2026-12-19 起保存没有密码的代理也会打开整个钥匙串条目，更新后的第一次会弹授权框。要排在会点「始终允许」的 HY 用例之前，点过之后就看不出来。"
 
 [[case]]
 id = "PRX-11"
@@ -2103,47 +2491,6 @@ title = "真实代理与 Cisco 共存"
 refs = ["L1", "L2", "L3", "L7", "L20", "L21", "L25"]
 
 [[case]]
-id = "PRX-19"
-feature = "split-proxy"
-type = "perf"
-priority = "P2"
-method = "vm"
-group = "system-edge"
-isolation = "fresh-clone"
-cuts_network = false
-requires = ["dns", "tls_cert", "guarded_run"]
-entry = "ruby:cases_proxy_perf:case_prx_19"
-timeout_sec = 90
-harness = "batch"
-title = "有无代理规则时的开销趋势"
-steps = [
-  "同一来宾分别在无代理、代理空闲、经代理持续访问时，采样 App 与后台服务的 footprint 和 top -stats cpu,idlew 各 4 次",
-]
-expect = [
-  "记录中位数；无代理时与上一版同一来宾数据对照不变差",
-]
-refs = ["DESIGN §三十二", "L6"]
-
-[[case]]
-id = "TUN-01"
-feature = "split-proxy"
-type = "functional"
-priority = "P0"
-method = "vm"
-group = "utun"
-isolation = "shared"
-cuts_network = false
-requires = ["dns", "tls_cert", "guarded_run"]
-entry = "ruby:cases_tun_data:case_tun_01"
-timeout_sec = 120
-harness = "batch"
-title = "通过分流代理网卡的合成地址 TCP"
-actions = ["split.proxy.set"]
-steps = ["打开只开代理，用系统解析合成地址，再访问本地 HTTPS 夹具"]
-expect = ["地址经产品代理 utun，HTTPS 返回夹具标识，SOCKS5 看到一次正确的 CONNECT，体检 proxy.tun 通过"]
-refs = ["spec/split-proxy-tun.md §3.3"]
-
-[[case]]
 id = "TUN-02"
 feature = "split-proxy"
 type = "functional"
@@ -2235,7 +2582,7 @@ title = "来宾跳过回环期间，代理网卡仍可转发"
 actions = ["split.proxy.set"]
 steps = ["在已有正常 HTTPS 基线的独立来宾中，用有时限的注入使防火墙跳过回环"]
 expect = ["注入在业务请求前后都存在，命中目标全程由代理 utun 和 SOCKS5 夹具响应，旧代理锚点没有规则，注入撤销的收尾可核对"]
-refs = ["spec/split-proxy-tun.md §8.10", "DESIGN §94.12"]
+refs = ["spec/split-proxy-tun.md §8.10", "DESIGN §94.8", "DESIGN §94.12", "L64"]
 
 [[case]]
 id = "TUN-08"
@@ -2254,7 +2601,7 @@ title = "通过分流代理网卡的 Hysteria2 TCP 与 UDP"
 actions = ["split.proxy.set"]
 steps = ["认证到来宾本地 Hysteria2 服务，向经产品代理 utun 的合成地址分别发 HTTPS 请求和 UDP 数据报"]
 expect = ["HTTPS 返回预期源站标识，UDP 到达本地源站并将匹配源地址的响应返回应用"]
-refs = ["spec/split-proxy-tun.md §8.10", "DESIGN §70.9"]
+refs = ["spec/split-proxy-tun.md §8.10", "DESIGN §七十", "DESIGN §70.9", "L19"]
 
 [[case]]
 id = "TUN-09"
@@ -2271,9 +2618,12 @@ timeout_sec = 120
 harness = "batch"
 title = "旧版回环路由残留时代理网卡仍正常"
 actions = ["split.proxy.set", "checkup"]
-steps = ["在专用来宾留下一条旧版合成网段回环路由，开启代理并访问合成地址"]
-expect = ["旧回环路由自动清除，只剩一条合成网段 /17 指向代理 utun，HTTPS 和体检通过"]
-refs = ["DESIGN §96.1"]
+steps = ["在专用来宾留下一条旧版合成网段回环路由，打开只开代理，用系统解析合成地址，再访问本地 HTTPS 夹具"]
+expect = [
+  "地址经产品代理 utun，HTTPS 从合成地址返回夹具标识，SOCKS5 看到一次正确的 CONNECT，体检 proxy.tun 通过",
+  "旧回环路由自动清除，只剩一条合成网段 /17 指向代理 utun",
+]
+refs = ["DESIGN §96.1", "spec/split-proxy-tun.md §3.3"]
 
 [[case]]
 id = "TUN-10"
@@ -2286,35 +2636,23 @@ isolation = "fresh-clone"
 cuts_network = false
 requires = ["dns", "tls_cert", "fault_worker", "guarded_run"]
 entry = "ruby:cases_tun_soak:case_tun_10"
-timeout_sec = 360
+timeout_sec = 240
 harness = "batch"
-title = "代理网卡重建前后的周期检查不打断长连接"
+title = "代理网卡同名换编号重建后，周期检查不打断长连接"
 actions = ["split.proxy.set", "checkup", "diag.export"]
-steps = ["经代理网卡保持 TLS 长连接 130 秒，关闭再开启代理形成新内核编号，再用一条长连接持续 130 秒"]
-expect = ["每轮的原连接持续往返，接口身份及收发计数稳定，体检通过，路由台账与诊断条数一致且大于零"]
-refs = ["DESIGN §95.10", "DESIGN §97.1"]
-
-[[case]]
-id = "HY-01"
-feature = "split-proxy"
-type = "functional"
-priority = "P0"
-method = "vm"
-group = "hysteria"
-isolation = "relaunch"
-cuts_network = false
-requires = ["dns", "tls_cert", "hysteria_vault", "console", "guarded_run"]
-entry = "ruby:cases_proxy:case_hy_01"
-timeout_sec = 180
-harness = "batch"
-title = "Hysteria2 的 TCP 与 UDP"
 steps = [
-  "加 Hysteria2 夹具与规则，访问命中网站（TCP），再发一个 UDP 数据报到命中地址",
+  "打开只开代理，访问一次命中网站，记下代理网卡的名字和编号，核对体检、诊断和路由台账",
+  "root 先另开一块 utun（相当于代理之后又连上的 VPN），再用 SIGKILL 结束后台服务，马上读一次路由台账",
+  "等只开代理自己恢复，再关掉那块 utun",
+  "经代理网卡开一条 TLS 长连接，每 2 秒往返一次，持续 130 秒；开头、之后每 30 秒和结束时各体检一次、导出诊断并读台账",
 ]
 expect = [
-  "TCP 返回 origin 正文；UDP 收到夹具回包",
+  "注入自检：服务被杀后台账仍记着旧网卡，恢复后的网卡名字不变、编号变了；不是这样就记 inject-failed",
+  "这条连接 130 秒内一直能往返，期间网卡名字和编号不变，收发计数不回退",
+  "每次体检 proxy.tun 都通过，诊断的确认路由条数大于零且前后一致，台账只剩现在这块网卡",
 ]
-refs = ["DESIGN §七十", "L19"]
+refs = ["DESIGN §95.10", "DESIGN §97.1", "L70"]
+notes = "真实故障：0.7.1 的代理网卡重建后名字不变、编号变了，台账里旧编号那一行让路由同步每次都报错，经代理的长连接每 60 秒断一次。macOS 重建同名 utun 时连编号也会沿用，除非比它晚开的 utun 还在，所以要先另开一块。"
 
 [[case]]
 id = "HY-02"
@@ -2685,30 +3023,6 @@ expect = [
 refs = ["DESIGN §八十七", "L46", "L52"]
 
 [[case]]
-id = "DNS-03"
-feature = "route-dns"
-type = "fault"
-priority = "P0"
-method = "vm"
-group = "dns"
-isolation = "shared"
-cuts_network = false
-requires = ["dns", "tls_cert", "dns_control", "guarded_run"]
-entry = "ruby:cases_dns:case_dns_03"
-timeout_sec = 180
-harness = "batch"
-title = "首选备用都不通"
-actions = ["checkup"]
-steps = [
-  "两个夹具都停，查询，checkup --json，导出诊断",
-]
-expect = [
-  "查询拿不到地址；体检该行未通过、不是留意也不是信息项",
-  "诊断有首选和备用的失败计数，近期全失败：是",
-]
-refs = ["L46", "L52"]
-
-[[case]]
 id = "DNS-04"
 feature = "route-dns"
 type = "fault"
@@ -2721,15 +3035,17 @@ requires = ["dns", "tls_cert", "dns_control", "guarded_run"]
 entry = "ruby:cases_dns:case_dns_04"
 timeout_sec = 180
 harness = "batch"
-title = "首选恢复后告警清除"
-actions = ["checkup"]
+title = "首选备用都不通时如实报告，首选恢复后告警清除"
+actions = ["checkup", "diag.export"]
 steps = [
-  "恢复首选夹具，查询，checkup --json",
+  "两个夹具都停，查询，checkup --json，导出诊断",
+  "恢复首选夹具（备用仍停着），再查询、体检、导出诊断",
 ]
 expect = [
-  "首选应答，体检通过，没有沿用旧告警",
+  "都停时两个夹具都收到查询，但查询拿不到地址；体检该行未通过、不是留意也不是信息项；诊断有首选和备用的失败计数，近期全失败：是",
+  "恢复后由首选应答，体检通过，没有沿用旧告警；诊断写当前用首选，近期全失败：否",
 ]
-refs = ["L46"]
+refs = ["L46", "L52"]
 
 [[case]]
 id = "DNS-05"
@@ -2746,10 +3062,10 @@ timeout_sec = 180
 harness = "batch"
 title = "DoH 走一遍首选、备用、全失败、恢复"
 steps = [
-  "代理线路改用 DoH 夹具（vm-dns-primary.example、vm-dns-backup.example），重复 DNS-01 到 DNS-04",
+  "代理线路改用 DoH 夹具（vm-dns-primary.example、vm-dns-backup.example），依次走首选、备用两步，再换一个新会话走都不通、首选恢复两步",
 ]
 expect = [
-  "各步结果与普通 DNS 相同",
+  "每一步的判定与普通 DNS 的 DNS-01、DNS-02、DNS-04 相同，查询只走 DoH",
 ]
 refs = ["L46", "L52"]
 
@@ -2782,70 +3098,75 @@ id = "DNS-07"
 feature = "route-dns"
 type = "regression"
 priority = "P0"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
-title = "出口保护规则的 DNS 默认不回落"
+method = "vm"
+group = "dns"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_dns_07"
+timeout_sec = 360
+harness = "batch"
+title = "出口保护规则的 DNS 两端都停时不回落，也不问别处"
 actions = ["egress.set"]
 steps = [
-  "出口保护规则用 DoH 夹具，回落保持默认；停掉两个 DoH 夹具，查询受保护域名",
+  "连上模拟网关后打开一条用 DoH 主备的出口保护规则，等 egress status 报 active 后立刻查一次受保护网站",
+  "让两台 DoH 都返回错误，查询这条规则里一个从没查过的网站",
 ]
 expect = [
-  "查询失败；本机 DNS 夹具没有收到受保护域名（维护者 2026-12-04 决定不回落）",
+  "报 active 之后的第一次查询就由规则的 DNS 答上（修复前会早报约 2 秒，这期间查什么都超时）",
+  "dig 和系统解析都拿不到地址，两台 DoH 都收到这次查询",
+  "本机 DNS 和公司 DNS 都没有收到这个名字（维护者 2026-12-04 决定不回落）",
 ]
-refs = ["DESIGN §94.7", "L63"]
+refs = ["DESIGN §94.7", "DESIGN §125.11", "L63"]
 
 [[case]]
 id = "DNS-08"
 feature = "route-dns"
 type = "regression"
 priority = "P0"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
-title = "每种设置变化后 DoH 都接上新的一代"
-actions = ["config.set", "egress.set"]
+method = "vm"
+group = "dns"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_dns_08"
+timeout_sec = 360
+harness = "batch"
+title = "连着时改任何设置，规则的 DoH 都接得上"
+actions = ["config.set", "egress.set", "split.proxy.set"]
 steps = [
-  "出口保护规则用 DoH 夹具；依次做：改代理、改规则、改上游 DNS、出口保护关再开、kickstart -k 后台服务",
-  "每次之后每秒查询受保护域名，最多 30 秒；读 egress status",
+  "先连上、再打开用 DoH 的出口保护规则（§94.6 出错的顺序）",
+  "依次加代理、改规则、对调主备、关再开出口保护、kill -9 后台服务，每次之后查询并访问受保护网站",
 ]
 expect = [
-  "每次 30 秒内能解析，出口状态离开核实中",
+  "每次 30 秒内由 DoH 重新答出地址，受保护网站核实出口后放行，egress status 为正常",
 ]
-refs = ["DESIGN §94.6", "L62"]
+refs = ["DESIGN §94.6", "DESIGN §94.7", "L62"]
 
 [[case]]
 id = "DNS-09"
 feature = "route-dns"
 type = "regression"
 priority = "P0"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
-title = "DNS 失败后第一次答上就刷新系统缓存"
+method = "vm"
+group = "dns"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_dns_09"
+timeout_sec = 360
+harness = "batch"
+title = "DNS 失败后第一次答上就刷新系统缓存，两次刷新至少隔 30 秒"
 steps = [
-  "停 DoH 夹具，用 dscacheutil -q host 查询受保护域名（系统缓存住失败）",
-  "恢复夹具，查询一次后 2 秒内再用 dscacheutil 查",
-  "30 秒内再停、再恢复一次",
+  "停掉两台 DoH，用 dscacheutil 查询受保护网站",
+  "恢复后等第一次答上，2 秒内再用 dscacheutil 查",
+  "25 秒内再停、再恢复一次，然后继续查，直到第二次刷新",
 ]
 expect = [
-  "恢复后 2 秒内 dscacheutil 有地址，没有手动清缓存",
-  "helper.log 出现原因为 DNS 恢复的刷新",
-  "30 秒内的第二次恢复没有再刷新",
+  "停着时系统查不到；恢复并答上后 2 秒内系统查得到，没有手动清缓存",
+  "后台服务日志里原因为 DNS 恢复的刷新：第二次恢复时仍只有一次，满 30 秒后补上第二次，两次相隔不少于 29 秒（日志精确到秒）",
 ]
-refs = ["DESIGN §94.7", "L63"]
+refs = ["DESIGN §94.7", "DESIGN §94.11", "L63"]
 
 [[case]]
 id = "DNS-10"
@@ -3508,7 +3829,8 @@ steps = [
   "分别在正常、拦截、后台服务重启中、已暂停四种状态识别面板与设置的出口保护行",
 ]
 expect = [
-  "依次显示正常 · 代理名、实际国家与拦截、未生效：…、已暂停，与 egress status 一致",
+  "面板依次显示正常 · 代理名、实际国家与拦截、未生效：…、已暂停，与 egress status 一致",
+  "后台服务停着时，设置页也写未生效，不写保护已开启",
 ]
 refs = ["DESIGN §94.4"]
 
@@ -3579,14 +3901,17 @@ requires = []
 entry = "py:quality_system_cases:case_egr_20"
 timeout_sec = 360
 harness = "batch"
-title = "出口保护的开销趋势"
+title = "空闲、分流代理加出口保护的开销不比上一版差"
 steps = [
-  "未开、只开代理加出口保护空闲、经代理持续访问受保护网站三组，各采样 4 次",
+  "同一来宾先装上一个已发布的 Release、再装候选版，各走一遍四个阶段：都没开、只开代理加出口保护后空闲、经代理每秒约 4 次访问受保护网站、关掉并恢复设置后",
+  "每个阶段对 App 和后台服务用 top 隔 1 秒采样 4 次，取物理内存、CPU 和每秒唤醒的中位数",
 ]
 expect = [
-  "记录中位数，与上一版同一来宾数据对照"
+  "每个阶段候选版的中位数不超过上一版加容差：物理内存 App 12 MiB、后台服务 8 MiB，CPU 空闲 1 个、带载 10 个百分点，唤醒空闲 6 次、带载 40 次每秒",
+  "同一阶段首尾两次采样之间，物理内存增长不超过同样的内存容差",
+  "关掉并恢复设置后，候选版两个进程的物理内存最多比本轮没开时多 8 MiB",
 ]
-refs = ["L31"]
+refs = ["DESIGN §三十二", "DESIGN §七十一", "L6", "L31", "O1"]
 
 # ───────────────────────── 规则和开关立即生效 immediate-routing ─────────────────────────
 
@@ -3690,32 +4015,6 @@ expect = [
 refs = ["DESIGN §九十三"]
 
 [[case]]
-id = "IMM-05"
-feature = "immediate-routing"
-type = "regression"
-priority = "P0"
-method = "vm"
-group = "residue"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["dns", "product_probe", "fault_worker"]
-entry = "ruby:faults:case_imm_05"
-timeout_sec = 180
-harness = "batch"
-title = "防火墙跳过回环时验证候选的代理通路"
-actions = ["config.set"]
-steps = [
-  "代理开着时注入 lo0-skip，访问命中网站",
-  "旧回环候选另外改一条代理规则触发刷新，再访问并读后台服务日志",
-  "旧回环候选另做对照，代理关着时注入 lo0-skip 并改规则",
-]
-expect = [
-  "代理 utun 候选在注入期间继续转发，并留下明确的撤销回执",
-  "旧回环候选的注入会阻断命中网站。刷新规则后恢复，并写入 loopback filtering restored，代理关闭时不动该系统设置",
-]
-refs = ["DESIGN §94.8", "L64"]
-
-[[case]]
 id = "IMM-06"
 feature = "immediate-routing"
 type = "edge"
@@ -3776,29 +4075,6 @@ refs = ["L53", "L54", "L55", "L56", "L57"]
 # ───────────────────────── 分流直连 split-direct / 局域网 lan / 路由 route-ownership ─────────────────────────
 
 [[case]]
-id = "SPD-01"
-feature = "split-direct"
-type = "functional"
-priority = "P2"
-method = "vm"
-group = "sharing-diag"
-isolation = "shared"
-cuts_network = false
-requires = ["dns"]
-entry = "ruby:cases_cli:case_spd_01"
-timeout_sec = 90
-harness = "batch"
-title = "分流直连开关与名单读写"
-actions = ["split.direct.set", "split.status", "config.set", "config.get"]
-steps = [
-  "split direct off、on；config set split.direct.rules 增加一条；split status --json",
-]
-expect = [
-  "开关与名单按写入保存，未连接时网络不变"
-]
-refs = ["DESIGN §26.12"]
-
-[[case]]
 id = "SPD-02"
 feature = "split-direct"
 type = "functional"
@@ -3830,29 +4106,6 @@ entry = "manual"
 timeout_sec = 0
 title = "真实隧道里的分流直连"
 refs = ["I11", "I12", "L32", "L54"]
-
-[[case]]
-id = "LAN-01"
-feature = "lan"
-type = "functional"
-priority = "P1"
-method = "vm"
-group = "protection"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["dns", "product_probe"]
-entry = "py:protection_cases:case_lan_01"
-timeout_sec = 240
-harness = "batch"
-title = "局域网开关与拦截期间的局域网"
-actions = ["config.set", "config.get"]
-steps = [
-  "config set general.auto_lan 关再开；holding 时 ping NAT 网关",
-]
-expect = [
-  "设置按写入保存；holding 时网关可达"
-]
-refs = ["DESIGN §28.5"]
 
 [[case]]
 id = "LAN-02"
@@ -4008,7 +4261,7 @@ steps = [
   "打开按需规则编辑器，核对 URL 探针提供 HTTPS 输入",
 ]
 expect = [
-  "每种条件都显示可伪造提示，并提供经 TLS 证书校验的条件"
+  "用 Wi-Fi 名称和搜索域断开的规则标「可被伪造」；明文 HTTP 探针不能用来断开，编辑器说明原因并拒绝保存；可以改用 HTTPS 探针"
 ]
 refs = ["AGENTS.md 故障关闭优先"]
 
@@ -4068,7 +4321,7 @@ timeout_sec = 600
 title = "暂停与恢复的状态机（模拟）"
 run = ["scripts/session-test.sh", "cd core && cargo test oc_engine"]
 expect = ["全绿"]
-refs = ["DESIGN §二十八"]
+refs = ["DESIGN §二十八", "DESIGN §80.4"]
 
 # ───────────────────────── 网站清单 site-lists / App 更新 app-update ─────────────────────────
 
@@ -4190,21 +4443,24 @@ method = "vm"
 group = "update-geo"
 isolation = "fresh-base"
 cuts_network = false
-requires = ["console", "dns"]
+requires = ["console", "dns", "product_probe"]
 entry = "py:service_cases:case_upd_03"
 timeout_sec = 420
 harness = "batch"
-title = "从上一正式版升级到候选版"
+title = "从旧正式版升级到候选版"
 actions = ["app.update.install"]
 steps = [
-  "新克隆先装上一正式版并写好直连名单，再用 install.sh 的本地归档参数装候选版；之后试装更低版本"
+  "新克隆先装 0.7.21，改一个设置、写好直连名单和一条合成钥匙串条目，再用 install.sh 的本地归档参数装候选版",
+  "候选版之前最近的已发布 Release 不是 0.7.21 时，卸载后从那一版再同样升级一次",
+  "最后试装刚才那个旧版本",
 ]
 expect = [
-  "升级成功、后台服务自动更新；降级默认被拒、旧版保持",
-  "从 0.7.23 及更早升级时设置搬到自建连接，直连名单保留但停用（DESIGN §124）"
+  "每次都升级成功，后台服务自动更新，设置、直连名单和钥匙串条目都在",
+  "从 0.7.21（0.7.24 之前的版本都一样）升级时设置搬到自建连接，直连名单保留但停用；从 0.7.24 或更新的版本升级时直连开关不变（DESIGN §124）",
+  "降级默认被拒，候选版、设置、钥匙串条目和后台服务保持不变",
 ]
-refs = ["I20", "I28"]
-notes = "需要上一正式版的归档；app update install 走 GitHub 的正式版，这里只验本地归档路径"
+refs = ["DESIGN §124.3", "I20", "I28"]
+notes = "需要旧正式版的归档；app update install 走 GitHub 的正式版，这里只验本地归档路径。0.7.21 默认经 Cisco Secure Client 连接，0.7.24 起没有旧设置可搬，所以固定从它升级。上一版只从已发布的 Release 里找，拿不到列表记 blocked。Release 只剩 0.7.21 和 0.7.24 时，候选版 0.7.24 只升级一次，到 0.7.25 才会走到第二次；两次的流程另有离线模拟 scripts/vm-tests/test_upgrade.py"
 
 [[case]]
 id = "UPD-04"
@@ -4334,28 +4590,6 @@ expect = [
 refs = ["DESIGN §36.3", "I21"]
 
 [[case]]
-id = "SVC-04"
-feature = "background-service"
-type = "security"
-priority = "P1"
-method = "vm"
-group = "service-security"
-isolation = "fresh-base"
-cuts_network = false
-requires = []
-entry = "py:host:case_svc_04"
-timeout_sec = 240
-harness = "batch"
-title = "安装记录与目录权限"
-steps = [
-  "stat 安装记录目录；对比记录的代码目录哈希与已安装二进制"
-]
-expect = [
-  "目录 0700，哈希一致"
-]
-refs = ["L59"]
-
-[[case]]
 id = "SVC-05"
 feature = "background-service"
 type = "functional"
@@ -4371,28 +4605,6 @@ title = "后台服务替换与用户校验（模拟）"
 run = ["scripts/service-swap-test.sh", "scripts/helper-uid-test.sh", "scripts/helper-client-test.sh"]
 expect = ["全绿"]
 refs = ["DESIGN §69.11"]
-
-[[case]]
-id = "SVC-06"
-feature = "background-service"
-type = "perf"
-priority = "P2"
-method = "vm"
-group = "system-edge"
-isolation = "fresh-base"
-cuts_network = false
-requires = []
-entry = "py:quality_system_cases:case_svc_06"
-timeout_sec = 360
-harness = "batch"
-title = "空闲开销趋势"
-steps = [
-  "面板关着、无连接时采样 App 与后台服务的 footprint、CPU、每秒空闲唤醒各 4 次"
-]
-expect = [
-  "记录中位数，与上一版同一来宾数据对照"
-]
-refs = ["DESIGN §三十二", "O1"]
 
 [[case]]
 id = "SVC-08"
@@ -4419,71 +4631,30 @@ refs = ["DESIGN §124.7"]
 notes = "2026-12-22 完整虚拟机回归发现：组件目录只有 root 能进，App 以为没装，照提示重装也不消失。"
 
 [[case]]
-id = "UNI-01"
-feature = "uninstall"
-type = "functional"
-priority = "P0"
-method = "vm"
-group = "service-security"
-isolation = "fresh-base"
-cuts_network = true
-requires = []
-entry = "py:host:case_uni_01"
-timeout_sec = 240
-harness = "batch"
-title = "完整卸载"
-steps = [
-  "先 uninstall.sh --dry-run 记下清单，再正式卸载",
-]
-expect = [
-  "App、后台服务、兜底任务、control 目录与清单里的其他项都被删除",
-  "实际删除的与 --dry-run 清单一致，公网 HTTPS 可达"
-]
-refs = ["DESIGN §三十一", "I17"]
-
-[[case]]
 id = "UNI-02"
 feature = "uninstall"
 type = "complex"
-priority = "P1"
+priority = "P0"
 method = "vm"
 group = "service-security"
 isolation = "fresh-base"
 cuts_network = true
 requires = ["dns", "product_probe", "hysteria_vault", "console"]
 entry = "py:host:case_uni_02"
-timeout_sec = 480
-harness = "batch"
-title = "代理、出口保护和兜底都在时卸载"
-steps = [
-  "只开代理、出口保护开、Hysteria2 在跑、本次开机的兜底登记至少还剩 110 秒时执行卸载"
-]
-expect = [
-  "没有 hysteria 进程和目录残留，network-fallback 目录（含 host-network.json）已删除，项目锚点为空"
-]
-refs = ["DESIGN §三十一", "DESIGN §31.6", "L24"]
-
-[[case]]
-id = "UNI-03"
-feature = "uninstall"
-type = "functional"
-priority = "P1"
-method = "vm"
-group = "service-security"
-isolation = "fresh-base"
-cuts_network = true
-requires = ["dns", "product_probe", "hysteria_vault", "console"]
-entry = "py:host:case_uni_03"
 timeout_sec = 540
 harness = "batch"
-title = "卸载后重装"
+title = "代理、出口保护和兜底都在时完整卸载，再重装"
 steps = [
-  "UNI-02 之后重新安装候选版"
+  "只开代理、出口保护开、Hysteria2 在跑时先 uninstall.sh --dry-run 记下清单；确认本次开机的兜底登记至少还剩 110 秒，再正式卸载",
+  "在同一台来宾重新安装候选版",
 ]
 expect = [
-  "SVC-01 的判定全部通过"
+  "App、后台服务、兜底任务、control 目录与清单里的其他项都被删除，实际删除的与 --dry-run 清单一致，公网 HTTPS 可达",
+  "没有 hysteria 进程和目录残留，network-fallback 目录（含 host-network.json）已删除，项目锚点为空",
+  "钥匙串里服务名为 com.alwaysconnect.app 的条目卸载前在，卸载后 security find-generic-password 找不到（退出码 44）",
+  "重装后 SVC-01 的判定全部通过",
 ]
-refs = ["DESIGN §31.6", "I17"]
+refs = ["DESIGN §三十一", "DESIGN §31.6", "I17", "L24"]
 
 [[case]]
 id = "UNI-04"
@@ -4501,6 +4672,31 @@ title = "卸载清单（模拟）"
 run = ["scripts/uninstall-test.sh"]
 expect = ["全绿"]
 refs = ["DESIGN §三十一"]
+
+[[case]]
+id = "UNI-05"
+feature = "uninstall"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "service-security"
+isolation = "fresh-base"
+cuts_network = true
+requires = ["console"]
+entry = "py:ui_flow_cases:case_uni_05"
+timeout_sec = 300
+harness = "batch"
+title = "从设置里点「卸载…」卸载"
+steps = [
+  "先用 uninstall.sh --dry-run 记下清单；存一条合成的钥匙串密码",
+  "设置 → 通用 →「卸载…」，在确认框点红色的「卸载」，输入管理员密码",
+]
+expect = [
+  "密码通过后 20 秒内 App 自己退出",
+  "清单里的文件、App、后台服务和兜底任务都没了，钥匙串条目找不到，项目防火墙规则为空，公网 HTTPS 可用",
+]
+refs = ["DESIGN §三十一", "DESIGN §三十七"]
+notes = "UNI-02 直接运行卸载脚本，不经过设置里的按钮。App 曾经要等满 60 秒才被脚本结束（DESIGN §三十七）。"
 
 [[case]]
 id = "RCV-01"
@@ -4625,7 +4821,7 @@ steps = [
   "未连接、无代理时 checkup --json"
 ]
 expect = [
-  "除信息项外每行通过"
+  "路由器、局域网、邻居、网络状况、网站清单和后台服务版本六行都在，除信息项外每行通过"
 ]
 refs = ["DESIGN §九十二"]
 
@@ -4648,7 +4844,7 @@ steps = [
   "只开代理时 checkup --json；访问 example.org"
 ]
 expect = [
-  "默认路由、DNS 转发器、代理防火墙锚点与出口闸门各行通过；普通网站直连正常"
+  "默认路由、DNS 转发器、代理网卡与出口闸门各行通过；普通网站直连正常"
 ]
 refs = ["L51"]
 
@@ -5031,28 +5227,6 @@ expect = [
 refs = ["L36"]
 
 [[case]]
-id = "CFG-10"
-feature = "config-share"
-type = "ui"
-priority = "P1"
-method = "vm"
-group = "ui"
-isolation = "relaunch"
-cuts_network = false
-requires = ["console", "guarded_run"]
-entry = "py:sharing_cases:case_cfg_10"
-timeout_sec = 240
-harness = "batch"
-title = "导入界面默认不替换 DNS"
-steps = [
-  "在设置里导入 DNS 不同的分享"
-]
-expect = [
-  "替换 DNS 的勾选默认未勾"
-]
-refs = ["L45"]
-
-[[case]]
 id = "CFG-11"
 feature = "config-share"
 type = "functional"
@@ -5114,7 +5288,8 @@ steps = [
 expect = [
   "代理一栏的速度与实际下载速度同一量级；直连一栏不计入这份流量"
 ]
-refs = ["L15", "DESIGN §97.5"]
+refs = ["L15", "DESIGN §97.5", "DESIGN §125.9"]
+notes = "来宾屏幕只有 768 点高，网速要往下滚才看得见，顺带证明面板装不下时能滚"
 
 [[case]]
 id = "TRF-03"
@@ -5161,10 +5336,10 @@ requires = ["dns", "product_probe"]
 entry = "ruby:cases_cli:case_csc_01"
 timeout_sec = 90
 harness = "batch"
-title = "没有 Cisco 时的连接与选服务器"
+title = "没存账号时的连接，以及选服务器"
 actions = ["connect", "server.select", "disconnect", "connections"]
 steps = [
-  "来宾没有装 Cisco：connect --server VPN-A；server select VPN-A（已在列表）；server select 不存在的名字；disconnect；connections"
+  "没有保存账号：connect --server VPN-A；server select VPN-A（已在列表）；server select 不存在的名字；disconnect；connections"
 ]
 expect = [
   "connect 15 秒内返回非 0 并写明原因，网络不变",
@@ -5197,6 +5372,31 @@ expect = [
 refs = ["DESIGN §三十八"]
 
 [[case]]
+id = "CIMP-03"
+feature = "cisco-import"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "cli-run"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["dns", "product_probe"]
+entry = "py:cisco_import_cases:case_cimp_03"
+timeout_sec = 120
+harness = "batch"
+title = "从 Cisco 的配置文件导入服务器，跟着它变，卸载后还在"
+actions = ["server.sync", "config.get"]
+steps = [
+  "放入合成的 Cisco 配置，有 VPN-A 和 VPN-B 两台，server sync 两次",
+  "改 VPN-A 的地址再同步，删掉全部 Cisco 文件再同步",
+]
+expect = [
+  "第一次新增两台并带地址，第二次没有变化；改地址后只更新一台",
+  "删掉 Cisco 文件后服务器和地址都还在，用户自己加的服务器始终不变",
+]
+refs = ["DESIGN §三十八", "DESIGN §124.3", "I22"]
+
+[[case]]
 id = "CIMP-02"
 feature = "cisco-import"
 type = "functional"
@@ -5210,29 +5410,6 @@ entry = "manual"
 timeout_sec = 0
 title = "从本机 Cisco 导入"
 refs = ["I22"]
-
-[[case]]
-id = "APR-01"
-feature = "phone-approval"
-type = "edge"
-priority = "P2"
-method = "vm"
-group = "cli-run"
-isolation = "shared"
-cuts_network = false
-requires = ["dns", "product_probe"]
-entry = "ruby:cases_cli:case_apr_01"
-timeout_sec = 90
-harness = "batch"
-title = "没在等批准时重发登录"
-actions = ["retry-login"]
-steps = [
-  "未连接时 retry-login"
-]
-expect = [
-  "返回非 0 并写明原因，网络不变"
-]
-refs = ["DESIGN §29.1"]
 
 [[case]]
 id = "APR-02"
@@ -5269,7 +5446,7 @@ refs = ["A2", "D7", "D9", "L60"]
 [[case]]
 id = "SLP-01"
 feature = "sleep-drop-history"
-type = "edge"
+type = "regression"
 priority = "P1"
 method = "vm"
 group = "cli-run"
@@ -5279,15 +5456,18 @@ requires = ["dns", "product_probe"]
 entry = "ruby:cases_cli:case_slp_01"
 timeout_sec = 90
 harness = "batch"
-title = "掉线记录为空时的命令"
+title = "掉线记录的命令：空列表，按列出的编号删一条"
 actions = ["drops", "drops.clear", "drops.delete"]
 steps = [
-  "drops --json；drops delete 无效的编号和不存在的 UUID；drops clear"
+  "drops --json；drops delete 无效的编号和不存在的 UUID；drops clear",
+  "按 App 的存储格式放进三条记录后重开 App，用 drops 列出来的编号删掉中间一条，再 drops clear",
 ]
 expect = [
-  "列表为空，无效编号返回 usage，删除不存在的 UUID 和清空均成功，列表保持为空"
+  "列表为空，无效编号返回 usage，删除不存在的 UUID 和清空均成功，列表保持为空",
+  "drops 的 JSON 和文字输出都带编号；按编号只删掉那一条，另外两条还在，清空后没有记录",
 ]
 refs = ["DESIGN §21.22"]
+notes = "drops delete 要编号，而 drops 从没输出过编号，这条命令一直没法用（2026-12-22 自审发现）"
 
 [[case]]
 id = "SLP-02"
@@ -5560,12 +5740,14 @@ harness = "batch"
 title = "root 只执行私有且验过签名的程序"
 steps = [
   "通过已签名 App 恢复网络和安装后台服务，再通过同一签名副本引导执行卸载；采样三个阶段的 root 进程",
+  "恢复前和重新安装后各一次：stat 后台服务所在目录，对比安装记录的代码目录哈希与已安装二进制",
 ]
 expect = [
   "分别观察安装、恢复、卸载脚本从 root 所有且权限为 0700 的私有副本目录执行",
-  "后台服务版本目录也为 root 私有，安装后的签名可验证且 CDHash 与安装记录一致",
+  "后台服务所在目录归 root、权限 0700，CDHash 与安装记录一致；重新安装后签名可验证",
+  "卸载后清单里的每一项都不在，公网 HTTPS 可达",
 ]
-refs = ["DESIGN §36.3", "I26"]
+refs = ["DESIGN §31.2", "DESIGN §36.3", "I26", "L59"]
 
 [[case]]
 id = "SEC-06"
@@ -5730,12 +5912,12 @@ timeout_sec = 240
 harness = "batch"
 title = "出口保护的 DNS 首选挂了照常核实"
 steps = [
-  "出口保护规则 DNS 的首选 DoH 停、备用正常，访问受保护网站，导出诊断",
+  "先连上 VPN 再打开出口保护，规则 DNS 的首选 DoH 停、备用正常；反复查受保护网站直到答上，记下用时，导出诊断，再访问它",
 ]
 expect = [
-  "用备用解析后正常核实并放行，状态不停在核实中；诊断写当前：备用",
+  "30 秒内由备用解析出来，随后正常核实并放行，状态不停在核实中；诊断写当前：备用",
 ]
-refs = ["DESIGN §94.6", "L52"]
+refs = ["DESIGN §94.6", "L52", "L62"]
 
 [[case]]
 id = "DNS-22"
@@ -5955,6 +6137,61 @@ expect = ["线程数最多增加 26 个，关闭后至多比空闲多 4 个，�
 refs = ["DESIGN §96.3", "DESIGN §97.1"]
 
 [[case]]
+id = "PRX-22"
+feature = "split-proxy"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "proxy"
+isolation = "shared"
+cuts_network = false
+requires = ["dns", "direct_origin", "tls_cert", "guarded_run"]
+entry = "ruby:cases_proxy_failover:case_prx_22"
+timeout_sec = 240
+harness = "batch"
+title = "代理连不上时改用指定的备用代理"
+actions = ["config.import", "split.proxy.set"]
+steps = [
+  "两个 SOCKS5 夹具：第一个带规则并指定第二个作备用，第二个没有自己的网站；第一个夹具可用时访问命中网站",
+  "让第一个夹具收到连接就关掉，访问一次，再访问一次",
+  "第一个夹具恢复，每 3 秒访问一次，直到请求回到它",
+  "两个夹具都停，再访问一次",
+]
+expect = [
+  "同一个请求先被第一个代理拒绝，随即由备用代理送达；下一个请求只经过备用",
+  "从第一次被拒算起 60 秒内请求只经过备用，过后回到第一个代理；时间都取自夹具记录",
+  "两个都停时请求被拒绝；全程真实地址上的源站没有收到连接，首尾各直连一次证明源站在监听",
+]
+refs = ["DESIGN §117.3", "DESIGN §69.4"]
+
+[[case]]
+id = "PRX-23"
+feature = "split-proxy"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "proxy"
+isolation = "shared"
+cuts_network = false
+requires = ["dns", "direct_origin", "tls_cert", "guarded_run"]
+entry = "ruby:cases_proxy_failover:case_prx_23"
+timeout_sec = 150
+harness = "batch"
+title = "代理连不上时按顺序改走后面也命中的代理"
+actions = ["config.import", "split.proxy.set"]
+steps = [
+  "三个代理按顺序：第一个和第三个（SOCKS5 夹具）的规则命中同一个网站，中间的（HTTP 夹具）只命中另一个网站，都没有指定备用",
+  "三个都可用时各访问一次两个网站",
+  "停第一个，访问命中网站；再停第三个，访问命中网站，然后经中间的代理访问它自己的网站",
+]
+expect = [
+  "第一个停了以后，同一个请求被它拒绝后由第三个代理送达",
+  "两个命中的代理都停时请求被拒绝；中间的代理可用，但从没收到这个网站的请求",
+  "全程真实地址上的源站没有收到连接，首尾各直连一次证明源站在监听",
+]
+refs = ["DESIGN §122.2", "DESIGN §69.4"]
+
+[[case]]
 id = "IMM-09"
 feature = "immediate-routing"
 type = "complex"
@@ -6052,9 +6289,16 @@ timeout_sec = 200
 harness = "batch"
 title = "保留登录拦截与网关实际路径"
 actions = ["diag.snapshot", "connect", "disconnect"]
-steps = ["在来宾中对文档地址启动受断线保护的自建连接"]
-expect = ["现场包含实际登录规则、网关放行条数、端口和网关路径"]
-refs = ["DESIGN §98.4"]
+steps = [
+  "在 run 里对文档地址启动受断线保护的自建连接；macOS 弹出的钥匙串授权框不去点",
+  "保存现场，断开，让 run 收尾",
+]
+expect = [
+  "现场包含实际登录规则、网关放行条数、端口和网关路径",
+  "授权框一直开着，App 照样回话：run 回滚了设置，也撤掉了断网兜底",
+]
+refs = ["DESIGN §98.4", "DESIGN §125.19"]
+notes = "2026-12-23 连续三次失败：授权框开着时，App 主线程查有没有密码，跟着一起等"
 
 [[case]]
 id = "OBS-03"
@@ -6083,15 +6327,16 @@ priority = "P1"
 method = "vm"
 group = "diagnostics"
 isolation = "fresh-clone"
-cuts_network = true
-requires = ["dns", "product_probe", "tls_cert", "fault_worker", "guarded_run"]
+cuts_network = false
+requires = ["fault_worker"]
 entry = "ruby:cases_observability:case_obs_04"
-timeout_sec = 535
+timeout_sec = 60
 harness = "batch"
-title = "持续代理故障的留证限额"
+title = "连续请求留证时限频，现场的份数和大小有上限"
 actions = ["diag.snapshot", "diag.incidents"]
-steps = ["保持合成代理故障六分钟，重复在故障发生时请求现场"]
-expect = ["相同请求最多两份，目录总数不超过 20，每份不超过 32 KiB"]
+steps = ["连续三次 diag snapshot，再列出现场并核对磁盘上的文件"]
+expect = ["第一次留下一份，后两次提示限频；目录和文件只有 root 能读，总数不超过 20，每份不超过 32 KiB"]
+notes = "五分钟、每小时和每天的窗口由 core/src/network_snapshot/store.rs 的单测覆盖。代理连不上时的自动留证见 OBS-10"
 refs = ["DESIGN §98.4"]
 
 [[case]]
@@ -6175,6 +6420,54 @@ refs = ["DESIGN §98.6"]
 notes = "2026-12-18 巡检本机时发现：后台服务日志里的现场带着 recent-write=recent-write=…（最多叠了十一层），12-18 的现场还列着 12-17 升级时的防火墙清空（reason=legacy-proxy、startup-no-record），像是刚刚发生的。真机日志轮转由 launchd 的标准错误重定向负责，本用例只替换了这个文件落点。"
 
 [[case]]
+id = "OBS-09"
+feature = "network-incidents"
+type = "regression"
+priority = "P1"
+method = "vm"
+group = "diagnostics"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "product_probe", "fault_worker", "guarded_run", "console", "local_net_perm"]
+entry = "ruby:cases_observability:case_obs_09"
+timeout_sec = 330
+harness = "batch"
+title = "断线保护关着、没选登录证书时，路由器不回 ARP 也直接说找不到路由器"
+actions = ["connect", "disconnect", "logs"]
+steps = ["同 OBS-07，但断线保护关着：后台服务事先不知道网关地址"]
+expect = ["170 秒内 status.last_error 变成「这台 Mac 找不到路由器……」，后台服务日志写明路由器地址解析不到；撤销后外网恢复"]
+refs = ["DESIGN §116", "DESIGN §108.14"]
+notes = "2026-12-22 自审发现：没有网关地址可探测时后台服务直接跳过检查，面板只写「连接在隧道建立前中断」"
+
+[[case]]
+id = "OBS-10"
+feature = "network-incidents"
+type = "regression"
+priority = "P1"
+method = "vm"
+group = "diagnostics"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["dns", "tls_cert", "guarded_run"]
+entry = "ruby:cases_observability:case_obs_10"
+timeout_sec = 150
+harness = "batch"
+title = "代理服务器连不上时自动保存现场"
+actions = ["split.proxy.set", "diag.incidents", "diag.export"]
+steps = [
+  "只开代理，访问命中网站；再访问一个代理收到后拒绝打开的网站",
+  "停掉 SOCKS5 夹具，访问一次命中网站，列出现场并导出诊断",
+  "恢复夹具，访问成功后再停一次、再访问一次",
+]
+expect = [
+  "代理可用、只是网站打不开时不留现场",
+  "代理连不上后 10 秒内多出一份原因为 proxy-unreachable 的现场；诊断里没有地址、网站名和代理名",
+  "5 分钟内第二次连不上不再多一份",
+]
+refs = ["DESIGN §98.2"]
+notes = "真实故障：2026-12-19 删旧 Hysteria2 客户端时，代理连不上触发留证的唯一调用点一起删掉了，之后代理断了不留任何现场。HTTP 与 sing-box 托管的代理由 core/src/split_proxy/tests.rs 覆盖。"
+
+[[case]]
 id = "CSTART-01"
 feature = "own-connection"
 type = "regression"
@@ -6223,7 +6516,7 @@ expect = [
 refs = ["DESIGN §106", "H9"]
 
 [[case]]
-id = "CSTART-03"
+id = "CSTART-04"
 feature = "own-connection"
 type = "regression"
 priority = "P0"
@@ -6232,41 +6525,18 @@ group = "startup"
 isolation = "fresh-clone"
 cuts_network = true
 requires = ["console", "graphical"]
-entry = "py:startup_cases:case_cstart_03"
-timeout_sec = 250
-harness = "batch"
-title = "后台服务与 DHCP 都晚于 App"
-steps = [
-  "同时暂停后台服务和撤掉物理地址，再启动 App",
-  "先恢复后台服务，在仍没有物理路由时检查防火墙，再恢复 DHCP",
-]
-expect = [
-  "后台服务开始应答后装上拦截，此时 登录次数仍为零",
-  "DHCP 恢复后只启动一次受保护登录，手动断开后外网可达",
-]
-refs = ["DESIGN §106", "H9"]
-
-[[case]]
-id = "CSTART-04"
-feature = "own-connection"
-type = "functional"
-priority = "P1"
-method = "vm"
-group = "startup"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["console", "graphical"]
 entry = "py:startup_cases:case_cstart_04"
 timeout_sec = 250
 harness = "batch"
-title = "开机等待时物理网络抖动"
+title = "后台服务与 DHCP 都晚于 App，等待时网络还抖动一次"
 steps = [
-  "在服务迟到期间让 DHCP 恢复一次，再次撤掉物理地址",
-  "恢复服务并观察断线保护，最后再恢复 DHCP",
+  "同时暂停后台服务和撤掉物理地址，再启动 App；服务暂停期间让 DHCP 恢复一次，再次撤掉物理地址",
+  "先恢复后台服务，在仍没有物理路由时检查防火墙，最后再恢复 DHCP",
 ]
 expect = [
-  "短暂的物理路由就绪不触发登录，服务恢复且无路由时保持拦截",
-  "物理网络稳定恢复后只启动一次登录，手动断开后外网可达",
+  "服务暂停期间，包括物理路由短暂就绪时，都没有登录，防火墙未被改动",
+  "后台服务开始应答后装上拦截，没有物理路由时保持拦截，登录次数仍为零",
+  "DHCP 稳定恢复后只启动一次受保护登录，手动断开后外网可达",
 ]
 refs = ["DESIGN §106", "H9"]
 
@@ -6378,17 +6648,17 @@ actions = ["split.proxy.set"]
 steps = [
   "公网预检同 PUB-01；确认默认网卡的服务没有手动 DNS，用 ipconfig getoption 读出 DHCP 下发的 DNS",
   "规则 full:example.com，split proxy on；scutil --dns 里有 127.0.0.1",
-  "对未命中的 example.org 分别直接问 DHCP 的 DNS 和问 127.0.0.1：A、A（+tcp）、A（+dnssec）、AAAA、HTTPS（TYPE65）、TXT、NS、MX；再问 vm-missing.example.org",
+  "对未命中的 example.org 分别直接问 DHCP 的 DNS 和问 127.0.0.1：A、A（+tcp）、A（+dnssec）、AAAA、HTTPS（TYPE65）、TXT、NS、MX；再问 vm-missing.example.org，以及 one.one.one.one 的 HTTPS",
   "dscacheutil 解析 example.org",
 ]
 expect = [
   "A、TXT、NS、MX 与 DHCP 的 DNS 逐条一致（不比 TTL），A 全是公网地址，TCP 也能答",
   "+dnssec 时记录类型一致（真实应答带 RRSIG 时转发后也带）",
-  "AAAA 为空 NOERROR（§28.3）；HTTPS 记录条数一致且地址提示全部去掉（§42）",
+  "AAAA 为空 NOERROR（§28.3）；两个名字的 HTTPS 记录条数一致且地址提示全部去掉（§42）",
   "不存在的名字两边都是 NXDOMAIN；系统解析得到公网地址",
 ]
 refs = ["DESIGN §109", "DESIGN §28.3", "DESIGN §42", "DESIGN §69.20", "DESIGN §八十三"]
-notes = "其余 DNS 用例都用 networksetup 写死夹具 DNS（Setup 键），这里走真实网络的 DHCP（State 键与 DHCP 第 6 项）。DHCP 的 DNS 是 gvproxy，再经宿主机解析器出去，只比同一次运行里两边的结果。"
+notes = "其余 DNS 用例都用 networksetup 写死夹具 DNS（Setup 键），这里走真实网络的 DHCP（State 键与 DHCP 第 6 项）。DHCP 的 DNS 是 gvproxy，再经宿主机解析器出去，只比同一次运行里两边的结果。宿主机的解析器可能先把 HTTPS 地址提示剥掉（AlwaysConnect 自己就会）：one.one.one.one 直接问到的记录没有提示时，去提示这一项由 DNS-12 用夹具证明，这里照验其余各项，并在证据里注明没有提示可去。"
 
 [[case]]
 id = "PUB-05"
@@ -6556,6 +6826,32 @@ expect = [
 ]
 refs = ["DESIGN §一百一十二", "L88", "L89"]
 
+[[case]]
+id = "NQ-03"
+feature = "network_quality"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "ui"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["console", "dns", "product_probe", "tls_cert", "fault_worker", "guarded_run"]
+entry = "py:ui_flow_cases:case_nq_03"
+timeout_sec = 330
+harness = "batch"
+title = "本机网络变慢时，面板网络卡说对是哪一段"
+steps = [
+  "只开分流代理，打开面板读「网络」卡",
+  "注入 slow（出方向 300 ms），再读；撤销后再读",
+]
+expect = [
+  "正常时写「网络良好」，有线一段低于 30 ms",
+  "变慢时写「本机网络慢」「问题在本机网络，代理本身正常」，有线一段不低于 300 ms；撤销后 35 秒内回到「网络良好」",
+  "全程不把问题说成外网出口或代理",
+]
+refs = ["DESIGN §一百一十二"]
+notes = "到路由器的往返来自真实 ping；来宾没有 Wi-Fi，只覆盖有线的说法。"
+
 # ───────────────────────── 低版本 macOS 界面布局 ─────────────────────────
 
 [[case]]
@@ -6579,6 +6875,162 @@ expect = [
 ]
 refs = ["DESIGN §一百一十八", "L91"]
 notes = "复现 macOS 14.2 现场长域名导致面板总控卡下方整块左移裁切与分组表单单行脚注右对齐。0.7.24 起最低 macOS 15（DESIGN §124），约束仍保留。"
+
+[[case]]
+id = "UI-02"
+feature = "own-connection"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "ui"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["console", "own_cstp", "guarded_run"]
+entry = "py:ui_flow_cases:case_ui_02"
+timeout_sec = 360
+harness = "batch"
+title = "在面板上点 Cisco 开关连上，再点一次断开"
+steps = [
+  "断开时打开面板，用鼠标点「Cisco」右边的开关，全程不用命令行连接",
+  "连上后重新打开面板，再点一次开关，点「确认断开」",
+]
+expect = [
+  "点一次后网关收到一次登录和一个会话，隧道网卡、路由、隧道 DNS 和 ICMP 可用，公网流量进隧道；面板写「Cisco 已连接」且开关为开",
+  "点第二次先问「断开后网络恢复直连」，这时仍然连着；确认后网关收到注销，隧道网卡消失，公网 HTTPS 可用，项目防火墙规则为空，面板写「Cisco 未连接」且开关为关",
+]
+refs = ["DESIGN §69.9", "DESIGN §106"]
+notes = "其他连接用例都经命令行连接，面板开关坏了不会失败。"
+
+[[case]]
+id = "UI-03"
+feature = "drop-protection"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "ui"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["console", "dns", "product_probe", "guarded_run"]
+entry = "py:ui_flow_cases:case_ui_03"
+timeout_sec = 300
+harness = "batch"
+title = "断线保护封网时，从面板恢复直连"
+steps = [
+  "连一个到不了的网关，断线保护封网；打开面板，点红色的「断开 Cisco，恢复直连网络」",
+  "再次封网，点底部的「恢复网络」，在面板里确认，输入管理员密码",
+]
+expect = [
+  "两次封网时面板都写明网络被拦截，公网 HTTPS 打不开，项目防火墙有规则",
+  "点红色按钮后 12 秒内、恢复网络授权后 45 秒内：状态为未连接、没有封网，项目防火墙规则为空，公网 HTTPS 可用，面板不再写被拦截",
+]
+refs = ["DESIGN §24.6", "DESIGN §25.5"]
+notes = "其他恢复用例都用命令行，面板上的出口坏了不会失败。"
+
+[[case]]
+id = "UI-04"
+feature = "own-connection"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "ui"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["console", "own_cstp", "guarded_run"]
+entry = "py:ui_settings_cases:case_ui_04"
+timeout_sec = 420
+harness = "batch"
+title = "设置账号页：填账号、增改删服务器，点「保存并连接」连上"
+steps = [
+  "来宾没有账号，只有一台到不了的服务器；在账号页输入用户名和密码",
+  "添加一台地址写错的服务器，保存；点铅笔改成模拟网关的地址，保存；点红色减号删掉原来那台",
+  "点「保存并连接」",
+]
+expect = [
+  "每一步后 cisco.server 与界面操作一致，最后只剩新服务器且已选中；点「保存并连接」之前账号没有落盘",
+  "模拟网关只收到一次登录，用户名和密码都是刚输入的（网关只记对不对，不记内容），随后连上",
+  "用户名已保存，钥匙串里有这个账号",
+]
+refs = ["DESIGN §21.13", "DESIGN §69.14"]
+notes = "其他连接用例都由命令行写服务器、由夹具写账号，账号页坏了不会失败。"
+
+[[case]]
+id = "UI-05"
+feature = "split-proxy"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "ui"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["console", "own_cstp", "guarded_run"]
+entry = "py:ui_settings_cases:case_ui_05"
+timeout_sec = 480
+harness = "batch"
+title = "面板上的四个开关：各关一次、开一次，流量跟着变"
+steps = [
+  "只开代理时，在面板上关、开「分流代理」和「出口保护」",
+  "连上模拟网关后，在面板上关、开「分流直连」和「断线保护」",
+]
+expect = [
+  "每次点击后 status 里对应的那一项变了，另外三项不变，开关画的和实际一致",
+  "分流代理：关后命中的网站解析到真实地址并走物理网卡，代理收不到请求；开后重新经代理",
+  "出口保护：出口国家不对时开着打不开，关掉能打开，再开又打不开",
+  "分流直连：关后命中的网站走隧道，开后回到物理网卡；断线保护：关后项目防火墙规则为空，开后拦截规则回来，全程不断开",
+]
+refs = ["DESIGN §69.9", "DESIGN §71", "DESIGN §94.4"]
+notes = "其他用例都用命令行切换，开关绑错设置不会失败。"
+
+[[case]]
+id = "UI-06"
+feature = "split-direct"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "ui"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["console"]
+entry = "py:ui_settings_cases:case_ui_06"
+timeout_sec = 360
+harness = "batch"
+title = "设置里的名单：直连网站、代理、出口保护各加一条再删掉"
+steps = [
+  "分流直连：输入网站点「添加」，再点减号删掉",
+  "局域网：关、开「本地局域网直连」",
+  "分流代理：添加一个 SOCKS5 代理（没有服务在听，点「仍然保存」），再从菜单删除",
+  "出口保护：添加网站并选美国，点垃圾桶删除，点「撤销」，再删除",
+]
+expect = [
+  "每一步后命令行读回的配置与操作一致，撤销后与删除前相同",
+  "最后三份名单都为空，出口保护未生效，只开代理的后台会话已停",
+]
+refs = ["DESIGN §26.12", "DESIGN §69.8", "DESIGN §71", "DESIGN §125.13", "DESIGN §125.18"]
+notes = "其他用例都用命令行写名单，设置里的增删按钮坏了不会失败。2026-12-23 第一次跑就发现，1024×768 的屏幕上「开始保护」被程序坞挡住"
+
+[[case]]
+id = "UI-07"
+feature = "own-connection"
+type = "regression"
+priority = "P1"
+method = "vm"
+group = "ui"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["console", "own_cstp", "guarded_run"]
+entry = "py:ui_flow_cases:case_ui_07"
+timeout_sec = 360
+harness = "batch"
+title = "小屏幕上内容最多的面板：不超出屏幕，首尾的按钮都能点"
+steps = [
+  "1024×768 点的屏幕，连上模拟网关后打开面板，点「恢复网络」和「退出」让两个确认同时展开",
+  "点最下面的「断开并退出」",
+]
+expect = [
+  "面板上边在菜单栏以下，下边在程序坞以上；「Cisco 已连接」、它的开关和底部工具栏都看得见",
+  "点「断开并退出」后 App 退出，隧道网卡消失，公网 HTTPS 可用，项目防火墙规则为空",
+]
+refs = ["DESIGN §24.6", "DESIGN §94.4"]
+notes = "2026-12-22 离屏台量出：内容多时面板向上顶出屏幕，开关点不到。"
 
 # ───────────────────────── 首次安装引导 ─────────────────────────
 
@@ -6628,3 +7080,29 @@ expect = [
   "完成引导后重启 App 不再重复弹出向导",
 ]
 refs = ["DESIGN §一百一十九", "I47"]
+
+[[case]]
+id = "WIZ-03"
+feature = "setup-wizard"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "ui"
+isolation = "fresh-base"
+cuts_network = false
+requires = ["console"]
+entry = "py:ui_flow_cases:case_wiz_03"
+timeout_sec = 240
+harness = "batch"
+title = "首次运行向导从头点到尾，设置真的保存"
+steps = [
+  "全新来宾没有账号，打开 App，向导自己弹出",
+  "点「下一步」；添加一台服务器，键盘输入名称、网关地址、用户名和密码；再点「下一步」；点「稍后连接」",
+  "关掉自动连接，重新打开 App",
+]
+expect = [
+  "命令行读回刚输入的服务器且已选中，用户名已保存，钥匙串里有这个账号的密码（只核对名字，不读密码）",
+  "向导关闭，没有开始连接；重新打开后不再弹出",
+]
+refs = ["DESIGN §一百一十九", "I47"]
+notes = "WIZ-01 只渲染向导，不点、不保存。"

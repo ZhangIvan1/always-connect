@@ -1,5 +1,7 @@
 """Offline checks for finding the guest menu panel with incomplete OCR."""
 
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -11,11 +13,14 @@ from protection_cases import _panel_caption
 class PanelTests(unittest.TestCase):
     def setUp(self):
         self.screen = Mock(width=1000, height=1000)
+        self.frame = ""
         connection = MagicMock()
         self.guest = SimpleNamespace(
             inputs="/guest/fixture",
-            graphical_call=Mock(return_value=SimpleNamespace(stdout="0.8 0.02")),
+            graphical_call=Mock(side_effect=lambda _tool, window: SimpleNamespace(
+                stdout="0.8 0.02" if window == "menu-button" else self.frame)),
             console=lambda: (connection, "fixture"),
+            approve_local_network_prompt=Mock(return_value=False),
         )
 
         def await_condition(_seconds, message, predicate):
@@ -34,12 +39,32 @@ class PanelTests(unittest.TestCase):
         self.screen.click.assert_called_once_with(800, 20)
         self.assertEqual(_panel_caption(read(), holding=True), "网络已拦截")
 
+    def test_toolbar_missed_on_the_full_screen_is_read_from_the_panel(self):
+        self.frame = "0.6 0.04 0.33 0.5"
+        toolbar = [{"text": "诊断包"}, {"text": "恢复网络"}]
+        self.screen.text.side_effect = lambda _ocr, region=None, image=None: (
+            toolbar if region == (0.6, 0.04, 0.33, 0.5) else [{"text": "分流代理"}])
+        self.assertEqual(_open_panel(self.guest)(), toolbar)
+        self.screen.click.assert_not_called()
+
     def test_already_open_panel_with_toolbar(self):
         self.screen.text.return_value = [{"text": "诊断包"}, {"text": "恢复网络"}]
         _open_panel(self.guest)
         self.screen.click.assert_not_called()
 
+    def test_panel_closed_by_the_local_network_prompt_is_opened_again(self):
+        prompt = [{"text": "devices on local networks"}]
+        panel = [{"text": "诊断包"}, {"text": "恢复网络"}]
+        self.screen.text.side_effect = [[], prompt, prompt, [], panel, panel]
+        _open_panel(self.guest)
+        self.guest.approve_local_network_prompt.assert_called_once_with()
+        self.assertEqual(self.screen.click.call_count, 2)
+
     def test_settings_labels_alone_do_not_confirm_a_panel(self):
         self.screen.text.return_value = [{"text": "分流代理 出口保护 断线保护"}]
-        with self.assertRaisesRegex(RuntimeError, "The guest menu panel did not open"):
-            _open_panel(self.guest)
+        self.screen.screenshot.return_value = b"image"
+        with tempfile.TemporaryDirectory() as directory:
+            self.guest.evidence_dir = Path(directory)
+            with self.assertRaisesRegex(RuntimeError, "panel or its toolbar did not show"):
+                _open_panel(self.guest)
+            self.assertEqual((Path(directory) / "panel-not-open.png").read_bytes(), b"image")

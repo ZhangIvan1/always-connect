@@ -24,16 +24,7 @@ impl Fixture {
         Self::with_physical_facts(false)
     }
     fn with_physical_facts(stable: bool) -> Self {
-        static NEXT_FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "ac-flaps-{}-{}",
-            std::process::id(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let cli = dir.join("openconnect");
-        std::fs::write(
-            &cli,
+        Self::scripted(
             r#"#!/bin/sh
 root=$(dirname "$0")
 read -r credential
@@ -47,8 +38,20 @@ else
     while [ ! -f "$root/finish" ]; do sleep 0.01; done
 fi
 "#,
+            stable,
+            |_| {},
         )
-        .unwrap();
+    }
+    fn scripted(script: &str, stable: bool, tune: impl FnOnce(&mut Config)) -> Self {
+        static NEXT_FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ac-flaps-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let cli = dir.join("openconnect");
+        std::fs::write(&cli, script).unwrap();
         let pfctl = dir.join("pfctl");
         std::fs::write(
             &pfctl,
@@ -68,20 +71,22 @@ fi
         let available = Arc::new(AtomicBool::new(true));
         let network = available.clone();
         let (stopped_tx, stopped) = mpsc::channel();
+        let mut config = Config {
+            no_routes: true,
+            test_active: true,
+            test_openconnect: Some(cli.to_string_lossy().into()),
+            script_path: "/usr/bin/true".into(),
+            support_dir: dir.to_string_lossy().into(),
+            cookie_store_path: dir.join("cookie.json").to_string_lossy().into(),
+            physical_if: "en0".into(),
+            drop_protection: true,
+            password: "p".into(),
+            server: "https://vpn.example".into(),
+            ..Config::default()
+        };
+        tune(&mut config);
         let engine = Engine::new(
-            Config {
-                no_routes: true,
-                test_active: true,
-                test_openconnect: Some(cli.to_string_lossy().into()),
-                script_path: "/usr/bin/true".into(),
-                support_dir: dir.to_string_lossy().into(),
-                cookie_store_path: dir.join("cookie.json").to_string_lossy().into(),
-                physical_if: "en0".into(),
-                drop_protection: true,
-                password: "p".into(),
-                server: "https://vpn.example".into(),
-                ..Config::default()
-            },
+            config,
             Hooks {
                 state: Box::new(|_, _| {}),
                 terminal: Box::new(|_| {}),
@@ -699,4 +704,114 @@ fn restoration_after_reaping_still_fences_output_until_exited_is_consumed() {
         waiting && !hooked && attempts == 0,
         "restoration before Exited must fence even a reaped child's buffered output"
     );
+}
+
+// MARK: A tunnel that stays down (§125.1)
+
+/// Logs each start's credential. The first child brings the tunnel up and
+/// then retries forever; the ones after it end as `$root/answer` says.
+const STUCK_TUNNEL: &str = r#"#!/bin/sh
+root=$(dirname "$0")
+read -r credential
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $credential" >> "$root/starts"
+trap 'echo HUP >> "$root/signals"; exit 0' HUP
+trap 'echo TERM >> "$root/signals"; exit 0' TERM
+if mkdir "$root/first" 2>/dev/null; then
+    echo 'Cookie: webvpn=SESSION1'
+    echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+    echo 'AC_HOOK attempt-reconnect'
+    while :; do sleep 0.02; done
+fi
+[ -f "$root/answer" ] && cat "$root/answer" >&2
+exit 1
+"#;
+
+fn stuck(protection: bool) -> Fixture {
+    Fixture::scripted(STUCK_TUNNEL, false, |config| {
+        config.drop_protection = protection;
+        config.test_hand_back = Some(0.1);
+    })
+}
+
+impl Fixture {
+    fn lines(&self, name: &str) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join(name)).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+}
+
+#[test]
+fn a_tunnel_that_stays_down_gives_the_network_back_and_keeps_the_session() {
+    let f = stuck(false);
+    f.engine.start();
+    let retried = wait_until(|| f.lines("starts").len() >= 3);
+    let (starts, signals) = (f.lines("starts"), f.lines("signals"));
+    let state = f.engine.shared.core.lock().unwrap().driver.state;
+    drop(f);
+    assert!(retried, "the engine did not go on reconnecting: {starts:?}");
+    assert_eq!(signals.first().map(String::as_str), Some("HUP"), "openconnect was not ended with its session intact");
+    assert_eq!(&starts[..3], ["password p", "cookie SESSION1", "cookie SESSION1"],
+               "a gateway that never answered cost the saved session");
+    assert_ne!(state, SessionStatus::Disconnected);
+}
+
+/// A service that took over after a crash or an update: its first attempt can
+/// end without a word from the gateway, too.
+#[test]
+fn a_new_login_keeps_the_saved_session_until_the_gateway_turns_it_down() {
+    let f = stuck(true);
+    std::fs::create_dir(f.dir.join("first")).unwrap();
+    std::fs::write(f.dir.join("cookie.json"),
+        r#"{"cookie":"SESSION1","gateway":"https://vpn.example","serverFingerprint":"","savedAtUnix":1}"#).unwrap();
+    f.engine.start();
+    let again = wait_until(|| f.lines("starts").len() >= 2);
+    std::fs::write(f.dir.join("answer"), "Got inappropriate HTTP CONNECT response: HTTP/1.1 401 Unauthorized\n").unwrap();
+    let refused = wait_until(|| f.lines("starts").iter().any(|start| start == "password p"));
+    let starts = f.lines("starts");
+    drop(f);
+    assert!(again && refused, "{starts:?}");
+    assert_eq!(&starts[..2], ["cookie SESSION1", "cookie SESSION1"], "a silent gateway cost the saved session");
+}
+
+/// launchd sends SIGTERM to the rest of a crashed daemon's process group.
+#[test]
+fn a_crash_of_the_service_does_not_sign_the_session_off() {
+    let f = stuck(false);
+    let script = std::fs::read_to_string(f.dir.join("openconnect")).unwrap();
+    std::fs::write(f.dir.join("openconnect"), script.replacen("root=$(dirname \"$0\")\n",
+        "root=$(dirname \"$0\")\necho $$ $(ps -o pgid= -p $$) >> \"$root/groups\"\n", 1)).unwrap();
+    f.engine.start();
+    assert!(wait_until(|| !f.lines("groups").is_empty() && !f.lines("starts").is_empty()));
+    let line = f.lines("groups").remove(0);
+    drop(f);
+    let ids: Vec<u32> = line.split_whitespace().map(|id| id.parse().unwrap()).collect();
+    assert_eq!(ids[0], ids[1], "openconnect shares the service's process group");
+}
+
+#[test]
+fn a_gateway_that_turns_the_session_down_gets_the_password_at_once() {
+    let f = stuck(false);
+    std::fs::write(f.dir.join("answer"), "Got inappropriate HTTP CONNECT response: HTTP/1.1 401 Unauthorized\n").unwrap();
+    f.engine.start();
+    let retried = wait_until(|| f.lines("starts").len() >= 3);
+    let starts = f.lines("starts");
+    drop(f);
+    assert!(retried);
+    assert_eq!(&starts[..3], ["password p", "cookie SESSION1", "password p"]);
+}
+
+#[test]
+fn drop_protection_keeps_the_dead_tunnel_until_it_is_switched_off() {
+    let f = stuck(true);
+    f.engine.start();
+    assert!(wait_until(|| f.engine.shared.core.lock().unwrap().tunnel_retrying));
+    std::thread::sleep(Duration::from_millis(400));
+    let held = (f.lines("signals").len(), f.engine.shared.guard.held().is_some());
+    f.engine.update_drop_protection(false);
+    let given_back = wait_until(|| f.lines("signals") == ["HUP"]);
+    let resumed = wait_until(|| f.lines("starts").len() >= 2);
+    let released = f.engine.shared.guard.held().is_none();
+    drop(f);
+    assert_eq!(held, (0, true), "protection on: the network stays closed while openconnect retries");
+    assert!(given_back && resumed && released, "switching protection off did not end the dead tunnel");
 }

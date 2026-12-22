@@ -120,9 +120,10 @@ def with_proxy_fixture(scratch, sites: [PROXY_RULE], hysteria_port: nil, kind: '
     end
     yield ports
   ensure
+    failure = $! # the reason to report, not what the cleanup makes of it
     if Open3.capture3(CLI, 'version').last.success?
       cli('split', 'proxy', 'off')
-      wait_until(10, 'Only-proxy mode did not stop') { !proxy_running? }
+      wait_until(10, 'Only-proxy mode did not stop') { !proxy_running? } unless failure
     end
   end
 end

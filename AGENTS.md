@@ -27,7 +27,7 @@ scripts/alwaysconnect run -- <命令> # 测试前保存设置并登记断网兜�
   pfctl 规则解析、各类 harness），按 job 并行：checks（秒级的发版门槛、FFI、功能登记检查）、rust-linux、macos、macos-harness、macos-harness-2、
   macos-openconnect、macos-intel（DESIGN §六十五、§七十九、§82.4）；加减 job 要同步 scripts/release-ci.py 的必需名单。
   PR 按改动挑 job（scripts/ci-scope.py，维护者 2026-12-04："所有pr都有必要完整跑ci吗？"）：只改文档只跑 checks；macos-intel 只在改到
-  FFI、内核表偏移、打包脚本、本机检查或 CI 本身时跑；合并到 main 后跑全套，发版要求全套全绿。推送后 PR 上被选中的 job 全绿再汇报；
+  FFI、内核表偏移、打包脚本、本机检查、CI 本身或版本号时跑；合并到 main 后跑全套，发版要求全套全绿。推送后 PR 上被选中的 job 全绿再汇报；
   若 PR 已对同一份代码跑过全套全绿，main 的 CI 由 reuse job 跳过重跑；需要时可手动触发整套 CI（DESIGN §八十二）。
   架构门禁随 CI 和本机检查运行，拦截大文件增长、未接线的 FFI、计时器超量或缺容差、未接入的测试和固定临时路径（DESIGN §97.2）。
   local-checks.sh 里新增检查要放进并行或串行名单：用固定端口、固定 /tmp 路径或测时间的放串行。

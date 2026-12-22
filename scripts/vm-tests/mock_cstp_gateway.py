@@ -13,13 +13,14 @@ import ssl
 import struct
 import sys
 import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 # The staged interpreter uses -I. Load only the peer beside this fixture.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cstp_https import BACKUP_IP, HTTPSPeer, NAMES, ORIGIN_IP, PRIMARY_IP
+from cstp_https import BACKUP_IP, HTTPSPeer, NAMES, ORIGIN_IP, PRIMARY_IP, WEB_NAMES
 
 
 DNS_IP = socket.inet_aton("198.18.200.1")
@@ -37,6 +38,9 @@ CSTP_HEADERS = {
     "X-CSTP-Keepalive": "20",
     "X-CSTP-Split-Include": "0.0.0.0/0.0.0.0",
 }
+# Networks a company may keep out of its VPN: every 192.168 one (the App sends
+# those by the local router, DESIGN 28.5) and a public one (it must not).
+SPLIT_EXCLUDES = ("192.168.0.0/255.255.0.0", "203.0.113.0/255.255.255.0")
 FRAME = struct.Struct("!4sHBB")
 MAGIC = b"STF\x01"
 DATA, DPD_REQ, DPD_RESP, DISCONNECT, KEEPALIVE = 0, 3, 4, 5, 7
@@ -112,7 +116,7 @@ def echo_answer(packet, gateway):
             return None
         response = dns_answer(payload[8:], lambda name: gateway.record("dns", name=name, alternate=alternate),
                               tunnel_answer=ALTERNATE_HOST_IP if alternate else HOST_IP, ttl=60 if cache_dns else 0,
-                              extra=NAMES if gateway.flag("serve-doh") else None)
+                              extra=NAMES if gateway.flag("serve-doh") else WEB_NAMES if gateway.flag("serve-web") else None)
         if response and not gateway.flag("dns-down"):
             return ipv4(destination, source, protocol, udp(destination, source, 53, sport, response))
     if (protocol == socket.IPPROTO_ICMP and destination in (DNS_IP, HOST_IP)
@@ -193,9 +197,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # OpenConnect can reopen TLS between the form requests.
         context = self.cookie("webvpncontext")
         if context == self.server.user_context and form.findtext(".//username"):
+            self.server.record_login("username", form)
             self.server.record("login-password-form")
             self.xml(login_form("password"), f"webvpncontext={self.server.context_cookie}")
         elif context == self.server.context_cookie and form.findtext(".//password"):
+            self.server.record_login("password", form)
+            # Waiting for the phone: a real gateway keeps this answer back
+            # until someone approves (DESIGN §30.9).
+            if self.server.flag("hold-approval"):
+                self.server.record("approval-pending")
+                deadline = time.monotonic() + 90
+                while self.server.flag("hold-approval") and time.monotonic() < deadline:
+                    time.sleep(0.1)
             self.server.record("login-complete")
             self.xml(LOGIN_COMPLETE, f"webvpn={self.server.cookie}", f"webvpncontext={self.server.context_cookie}")
         else:
@@ -217,6 +230,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response_only(200, "CONNECTED")
         for key, value in CSTP_HEADERS.items():
             self.send_header(key, value)
+        for network in SPLIT_EXCLUDES if self.server.flag("split-exclude") else ():
+            self.send_header("X-CSTP-Split-Exclude", network)
         self.end_headers()
         self.server.record("connected", client_certificate=bool(self.connection.getpeercert()))
         try:
@@ -227,7 +242,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def tunnel(self):
         self.connection.settimeout(0.1)
         pending = bytearray()
-        https = HTTPSPeer(self.server.https, self.server.https_request, checksum, ipv4) if self.server.flag("serve-doh") else None
+        https = (HTTPSPeer(self.server.https, self.server.https_request, checksum, ipv4)
+                 if self.server.flag("serve-doh") or self.server.flag("serve-web") else None)
         while not self.server.flag("drop-tunnel"):
             try:
                 chunk = self.connection.recv(16384)
@@ -246,6 +262,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 payload = bytes(pending[FRAME.size:end])
                 del pending[:end]
                 if kind == DISCONNECT:
+                    # The client signed off: its cookie is worth nothing now,
+                    # while one that merely lost the connection may come back.
+                    self.server.cookie = secrets.token_hex(16)
+                    self.server.record("signed-off")
                     return
                 if kind == DATA:
                     response = echo_answer(payload, self.server)
@@ -285,7 +305,7 @@ class Gateway(http.server.ThreadingHTTPServer):
             peer = "primary" if address == PRIMARY_IP else "backup"
             records = {**NAMES, "example.com": HOST_IP} if self.flag("picker-dns") else NAMES
             answer = dns_answer(body, lambda name: self.record("doh", peer=peer, name=name), extra=records)
-            if answer and not (address == PRIMARY_IP and self.flag("primary-doh-down")):
+            if answer and not self.flag(f"{peer}-doh-down"):
                 return "200 OK", "application/dns-message", answer
             return "503 Service Unavailable", "text/plain", b"fixture endpoint unavailable\n"
         if address == ORIGIN_IP and url.path == "/cdn-cgi/trace":
@@ -294,6 +314,9 @@ class Gateway(http.server.ThreadingHTTPServer):
         if address == ORIGIN_IP and url.path == "/":
             self.record("exit-business")
             return "200 OK", "text/plain", b"alwaysconnect-cstp-origin\n"
+        if address == ORIGIN_IP and self.flag("serve-web"):
+            self.record("web-request")
+            return "204 No Content", "text/plain", b""
         return "404 Not Found", "text/plain", b"not a fixture endpoint\n"
 
     def server_bind(self):
@@ -301,6 +324,11 @@ class Gateway(http.server.ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address
 
     def process_request_thread(self, raw, address):
+        if self.flag("gateway-down"):
+            # Nobody there, as opposed to a gateway that turns someone down.
+            self.record("unanswered")
+            raw.close()
+            return
         # Keep slow TLS clients off the listener thread, and bound the handshake.
         raw.settimeout(12)
         try:
@@ -320,6 +348,13 @@ class Gateway(http.server.ThreadingHTTPServer):
 
     def flag(self, name):
         return (self.control_dir / name).is_file()
+
+    def record_login(self, field, form):
+        """Whether a login used what expected-login.json asks for, never what it used."""
+        expected = self.control_dir / "expected-login.json"
+        if expected.is_file():
+            matches = form.findtext(f".//{field}") == json.loads(expected.read_text(encoding="utf-8"))[field]
+            self.record("login-field", field=field, matches=matches)
 
     def record(self, kind, **fields):
         line = json.dumps({"event": kind, **fields}) + "\n"

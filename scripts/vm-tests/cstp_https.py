@@ -16,6 +16,8 @@ PRIMARY_IP = socket.inet_aton("198.18.200.4")
 BACKUP_IP = socket.inet_aton("198.18.200.5")
 NAMES = {"vm-proxy.example": ORIGIN_IP, "vm-dns-primary.example": PRIMARY_IP,
          "vm-dns-backup.example": BACKUP_IP}
+# One of the sites the App asks for right after connecting (DESIGN §26.11).
+WEB_NAMES = {"www.gstatic.com": ORIGIN_IP}
 SYN, ACK, FIN, RST, PUSH = 2, 16, 1, 4, 8
 
 

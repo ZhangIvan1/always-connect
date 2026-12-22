@@ -205,7 +205,11 @@ struct EgressProtectionPage: View {
         if !available { return .init(tint: .gray, line: "要先打开断线保护才能用", lineColor: .secondary) }
         if config.groups.isEmpty { return .init(tint: .gray, line: "还没开始用：先添加一个保护", lineColor: .secondary) }
         if active.isEmpty { return .init(tint: .gray, line: "已全部暂停", lineColor: .secondary) }
-        guard connected else { return .init(tint: .accentColor, line: "\(ruleCount) 个保护已开启 · Cisco 关闭时也保护") }
+        guard connected else {
+            // A switch that is on is not proof (§94.4): the panel's own words.
+            let inactive = preview == nil ? manager.egressInactive : ("未生效：后台服务没有在执行", true)
+            return .init(tint: inactive?.warning == false ? .gray : .orange, line: inactive?.text ?? "正在确认是否生效")
+        }
         switch liveStatus?.displayLevel(expectedRules: Set(active.map(\.id))) ?? .unknown {
         case .ok: return .init(tint: .green, line: "一切正常 · \(ruleCount) 个保护已开启 · Cisco 关闭时也保护")
         case .partial:

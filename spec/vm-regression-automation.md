@@ -100,9 +100,9 @@ flowchart TD
    - 例外场景（单轮 `--resume` 断点续跑）：只有在用户明确传入 `--keep-cand-on-interrupt` 时才允许保留；默认一律销毁，`--resume` 若未找到对应 `cand` 则自动重建一次（约 90s），宁可多花 90 秒也绝不违反「用完即清」硬约束。
 3. **语义零污染边界（哪些用例绝不能用 `cand`）**：
    - 以下用例显式声明 `isolation = "fresh-base"`，强制直接从纯净 `alwaysconnect-base` 克隆，确保验证的仍是未经预热的真实初始态：
-     - `SVC-02`（换新版 App 后自动更新后台服务）、`SVC-04`（受限安装目录权限）、`SVC-07`（代理与出口保护运行时更新后台服务）；
-     - `UPD-03`（从上一正式版升级到候选版）；
-     - `UNI-01` / `UNI-02` / `UNI-03`（完整卸载与卸载后重装）；
+     - `SVC-02`（换新版 App 后自动更新后台服务）、`SVC-07`（代理与出口保护运行时更新后台服务）；
+     - `UPD-03`（从旧正式版升级到候选版）；
+     - `UNI-02`（完整卸载与卸载后重装）；
      - 任何要求「系统根证书尚未信任测试证书」的安全校验用例（因此测试 TLS 证书**不**烘进通用 `cand`，改为只在需要证书的复用桶启动时信任 1 次，或按 `fixture_profile` 独立信任）。
 4. **基线镜像顺手优化（一次改造，永久受益）**：
    - 在维护者确认下，为 `alwaysconnect-base` 的专用测试账号 `vmtest` 开启 macOS 自动登录（仅测试账号、仅 NAT 离线克隆），可直接省去每台克隆启动后 10–20 秒的 `guest.login()` VNC OCR 交互，进一步消除开机阶段抖动。
@@ -111,15 +111,15 @@ flowchart TD
 
 直接解决 B1 与维护者关切的「不是每个 case 都开关虚拟机一遍吧」：
 
-- **现状问题**：`cases.toml` 里的 `group` 同时承担了「按功能归类」和「每组起一台新克隆」两重职责，导致 `cli-run`、`proxy`、`hysteria`、`dns`、`egress`、`reroute`、`residue`、`sharing-diag` 等完全互不破坏系统的组，白白启停了 9+ 台虚拟机。
+- **现状问题**：`cases.toml` 里的 `group` 同时承担了「按功能归类」和「每组起一台新克隆」两重职责，导致 `cli-run`、`proxy`、`hysteria`、`dns`、`egress`、`reroute`、`sharing-diag` 等完全互不破坏系统的组，白白启停了 9+ 台虚拟机。
 - **新模型**：保留 `group` 作为人类阅读与按模块筛选的维度；引入用例级 **`isolation`（隔离级别）** 与 **`requires`（夹具组合）** 作为调度器分配虚拟机的唯一依据：
 
 | 隔离级别（`isolation`） | 克隆来源 | 运行模式 | 适用场景示例 |
 | --- | --- | --- | --- |
-| `shared`（默认） | `cand` | **同槽位来宾跨组连续复用**，用例间执行轻量软重置门禁（Soft Reset Gate） | `smoke`（除需重装项）、`cli-run`、`proxy`、`dns`、`egress`、`reroute`、`hysteria`、`sharing-diag`、`residue` 等 ~110 条用例 |
+| `shared`（默认） | `cand` | **同槽位来宾跨组连续复用**，用例间执行轻量软重置门禁（Soft Reset Gate） | `smoke`（除需重装项）、`cli-run`、`proxy`、`dns`、`egress`、`reroute`、`hysteria`、`sharing-diag` 等 ~110 条用例 |
 | `relaunch` | `cand` | 可复用同一台来宾，但在用例前后重置测试偏好并 `reopen` App（无需重启整机） | `GEO-01`、`GEO-02`、`UPD-01`、`UI` 普通一致性检查等改过私有启动参数/界面状态的用例 |
 | `fresh-clone` | `cand` | 独立克隆启动，跑完当组/当条立即销毁 | `fallback`（强杀 App+Helper）、`reboot`（整机重启）、`protection`/`network-faults`（高危断网/改网卡）、`system-edge`（`clock-jump`）、`DIAG-11` |
-| `fresh-base` | `alwaysconnect-base` | 从纯净基线克隆启动，跑完立即销毁 | `SVC-02`、`SVC-04`、`SVC-07`、`UPD-03`、`UNI-01/02/03`、`SEC-02/03`（新增系统用户/升级/卸载） |
+| `fresh-base` | `alwaysconnect-base` | 从纯净基线克隆启动，跑完立即销毁 | `SVC-02`、`SVC-07`、`UPD-03`、`UNI-02`、`SEC-02/03`（新增系统用户/升级/卸载） |
 
 #### 跨组复用如何保证「零串台、零污染」：标准软重置门禁（Soft Reset Gate）
 
@@ -141,7 +141,7 @@ flowchart TD
 
 为了避免同一台复用克隆里反复装卸系统级夹具（如信任 TLS 证书或添加 Hysteria 钥匙串项），调度器自动把 `shared` 用例按 `requires` 归入少量**复用桶（Reuse Buckets）**，分配给 2 个槽位并发消费：
 
-- **桶 A（基础 DNS + 系统控制桶）**：仅需 `test_dns`（无需信任测试根证书、无需 Hysteria 钥匙串）——承接 `cli-run`、`sharing-diag`、`residue` 等约 42 条用例，**1 台来宾一口气跑完**。
+- **桶 A（基础 DNS + 系统控制桶）**：仅需 `test_dns`（无需信任测试根证书、无需 Hysteria 钥匙串）——承接 `cli-run`、`sharing-diag` 等约 42 条用例，**1 台来宾一口气跑完**。
 - **桶 B（代理 + DNS/DoH + 出口保护 + 立即生效桶）**：需 `test_dns` + 一次 `trust_fixture_certificate` + 按需 `hysteria_vault`——承接 `proxy`、`dns`、`egress`、`reroute`、`hysteria` 等约 55 条用例，**1 台来宾一口气跑完**（若拆成 2 个均衡子桶，可由 Slot 1 / Slot 2 并行平分）。
 - **桶 C（控制台 UI 桶）**：需图形界面稳定窗口状态——把适合同机连续跑的 UI 项合并，`DIAG-11` 等改全局权限/隐私标记的项独立 `fresh-clone`。
 
@@ -413,9 +413,9 @@ flowchart LR
 
 | 批次 | 数量 | 优先级 | 用例编号 | 共同特点与落地方式 |
 | --- | --- | --- | --- | --- |
-| **第一批：纯 CLI / 网络与故障逻辑** | 18 条 | 17 P1 / 1 P2 | `PRX-10`、`PRX-11`、`TRF-01`、`DNS-14`、`DNS-21`、`CFG-12`、`SEC-06`、`DIAG-06`、`DROP-10`、`DROP-11`、`OWN-01`、`OWN-03`、`FB-06`、`DROP-06`、`DROP-07`、`EGR-14`、`OFF-01`、`OD-02` | 无复杂 UI OCR 依赖，复用现有 Ruby 夹具与 `faults.rb` 即可快速落地；其中 10 条归 `shared` 槽位复用，几乎不增加开关机次数 |
+| **第一批：纯 CLI / 网络与故障逻辑** | 18 条 | 17 P1 / 1 P2 | `PRX-10`、`PRX-11`、`TRF-01`、`DNS-14`、`DNS-21`、`CFG-12`、`SEC-06`、`DIAG-06`、`DROP-10`、`DROP-11`、`OWN-01`（后来并入 `DROP-11`）、`OWN-03`、`FB-06`、`DROP-06`、`DROP-07`、`EGR-14`、`OFF-01`、`OD-02` | 无复杂 UI OCR 依赖，复用现有 Ruby 夹具与 `faults.rb` 即可快速落地；其中 10 条归 `shared` 槽位复用，几乎不增加开关机次数 |
 | **第二批：生命周期、安全边界与重启升级** | 12 条 | 10 P1 / 2 P2 | `RUN-09`、`RUN-16`、`ROUTE-01`、`RCV-02`、`PRX-20`、`OWN-02`、`SVC-02`、`SVC-07`、`SEC-02`、`SEC-03`、`SEC-05`、`UPD-03` | 需宿主机协同、多用户（`sysadminctl`）、重启、旧版归档或后台服务热更新；除 `ROUTE-01`、`SEC-05` 外多归 `fresh-clone` / `fresh-base` |
-| **第三批：UI 一致性与开销趋势** | 11 条 | 5 P1 / 6 P2 | UI 7 条（`CLI-11`、`DROP-13`、`PRX-16`、`EGR-16`、`EGR-17`、`OD-03`、`TRF-02`）+ 开销/日志 4 条（`PRX-19`、`EGR-20`、`SVC-06`、`DIAG-08`） | UI 项当前强依赖 VNC OCR，易受字体/渲染/布局微调抖动；建议为测试态评估补充只读 Accessibility 标识（`accessibilityIdentifier`）或受签名保护的只读 UI 状态快照查询，再补齐 7 条 UI 自动化；开销趋势 3 条在单台静默克隆内各采 4 次取中位数记录趋势 |
+| **第三批：UI 一致性与开销趋势** | 11 条 | 5 P1 / 6 P2 | UI 7 条（`CLI-11`、`DROP-13`、`PRX-16`、`EGR-16`、`EGR-17`、`OD-03`、`TRF-02`）+ 开销/日志 4 条（`PRX-19`、`EGR-20`、`SVC-06`、`DIAG-08`；`PRX-19` 后来已删除，由 `EGR-20` 代替） | UI 项当前强依赖 VNC OCR，易受字体/渲染/布局微调抖动；建议为测试态评估补充只读 Accessibility 标识（`accessibilityIdentifier`）或受签名保护的只读 UI 状态快照查询，再补齐 7 条 UI 自动化；开销趋势 3 条在单台静默克隆内各采 4 次取中位数记录趋势 |
 
 > 注：以上三批精确合计 `18 + 12 + 11 = 41` 条（32 P1 + 9 P2），全部对应当前 `python3 scripts/test-cases-check.py --todo` 输出。
 
@@ -447,7 +447,7 @@ flowchart LR
 1. **只做按需一键触发，不做本机定时回归**
    - **理由**：避免在主力 Mac 上堆砌 `launchd`、电量判断、SHA 去重和故障锁等过度设计；保持脚本薄且可预测，需要时由维护者或 agent 一条命令按需跑完、用完即清。
 2. **采用「每轮临时候选预烘培镜像（`alwaysconnect-cand-*`）」并开启测试账号 `vmtest` 自动登录**
-   - **理由**：每轮只做 1 次候选 App 安装与后台服务 VNC OCR 审批，是压降单机就绪耗时（90–150s → 20–35s）与消除 OCR 抖动的最大杠杆；基于 `alwaysconnect-base` 的 APFS CoW 增量仅约 100–300 MB，且无论成败/中断都在收尾立即 `tart delete` 销毁，不长期占盘。初装、升级与卸载类用例（`SVC-02/04/07`、`UPD-03`、`UNI-01/02/03`）强制 `isolation = "fresh-base"` 走纯净 `alwaysconnect-base`，保证语义零污染。
+   - **理由**：每轮只做 1 次候选 App 安装与后台服务 VNC OCR 审批，是压降单机就绪耗时（90–150s → 20–35s）与消除 OCR 抖动的最大杠杆；基于 `alwaysconnect-base` 的 APFS CoW 增量仅约 100–300 MB，且无论成败/中断都在收尾立即 `tart delete` 销毁，不长期占盘。初装、升级与卸载类用例（`SVC-02/07`、`UPD-03`、`UNI-02`）强制 `isolation = "fresh-base"` 走纯净 `alwaysconnect-base`，保证语义零污染。
 3. **冒烟 P0 失败默认熔断早停，CI 启用 `todo` 只减不增棘轮**
    - **理由**：冒烟 P0 失败通常意味着候选包安装、核心代理或控制通道已损坏，继续跑其余 17 组只会白耗 20–30 分钟资源，因此默认熔断（深度排查时可显式传 `--continue-on-smoke-fail` 放开）；CI 复刻 `feature-coverage-check.py` 已验证的 PR base 比对棘轮，将当前 41 条存量 `todo` 冻结在 `spec/vm-tests/todo-allowlist.txt` 中只减不增，防止新功能仅挂 `todo` 占位导致测试债回流。
 4. **`host-mock`（26 条宿主机无副作用检查）默认并入 `regress run` 作为 Stage 0 前置**

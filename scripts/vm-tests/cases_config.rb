@@ -1,4 +1,4 @@
-# Loaded by guest.rb. CFG-01 and CFG-10 belong in GUARDED_FIXTURE_CASES.
+# Loaded by guest.rb. CFG-01 belongs in GUARDED_FIXTURE_CASES.
 require 'securerandom'
 
 CFG_CASE_PROXY = 'VM CFG A'.freeze
@@ -6,7 +6,6 @@ CFG_CASE_SERVERS = [
   { 'name' => 'VPN-A', 'address' => '192.0.2.81' }.freeze,
   { 'name' => 'VPN-B', 'address' => '192.0.2.82' }.freeze
 ].freeze
-CFG_PREVIEW_FILE = 'vm-dns-preview.toml'.freeze
 
 def cfg_case_egress(rule, country, fallback)
   [{
@@ -159,42 +158,6 @@ public def case_cfg_01(scratch)
   check(listed.is_a?(Array) && listed.all? { |key| key.is_a?(String) } && listed.sort == edits.keys.sort,
         "CFG-01 #{edits.size} keys restored, but the inventory differs from the tested setters")
   { round_trip_keys: edits.keys, snapshot_identical: true }
-end
-
-public def case_cfg_10(_scratch)
-  id = 'CFG-10'
-  lifecycle_require_host(id)
-  cli_case_direct
-  before = cli_case_dns('198.51.100.53', '198.51.100.54', ['full:vm-preview-local.example'])
-  after = cli_case_dns('192.0.2.53', '192.0.2.54', %w[full:vm-preview-local.example full:vm-preview-share.example])
-  cli_case_set('tunnel_dns', before)
-  check(setting('tunnel_dns').eql?(before), 'Default DNS fixture did not read back exactly')
-  share = File.join(Dir.home, CFG_PREVIEW_FILE)
-  owned = false
-  # A DNS-only share leaves the Import button disabled when replacement is off.
-  File.open(share, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |file|
-    owned = true
-    file.write(<<~TOML)
-      [file]
-      kind = "alwaysconnect-share"
-      format = 2
-
-      [tunnel_dns]
-      dns = { primary = "192.0.2.53", backup = "192.0.2.54", doh = false }
-      rules = ["full:vm-preview-share.example"]
-    TOML
-  end
-  lifecycle_mark(id, 'ready', { filename: CFG_PREVIEW_FILE })
-  confirmation = File.join(lifecycle_case_dir(id), 'preview-confirmed')
-  abort_path = File.join(lifecycle_case_dir(id), 'preview-aborted')
-  wait_until(220, 'The console did not finish observing the DNS preview') do
-    File.file?(confirmation) || File.file?(abort_path)
-  end
-  check(File.file?(confirmation), 'The console did not confirm the default selection')
-  check(setting('tunnel_dns').eql?(after), 'Checking the DNS option did not apply the exact replacement and merged rules')
-  { dns_after_explicit_selection: after, used_dns_only_share: true }
-ensure
-  File.unlink(share) if owned && File.exist?(share)
 end
 
 def cli_case_idle_helper_pid

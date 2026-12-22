@@ -21,6 +21,21 @@ enum SettingsTone {
     static let neutral = Color.gray
 }
 
+/// A sheet hangs from the title bar of the Settings window. With a fixed
+/// height its buttons ended up behind the Dock on a small screen (§125.18).
+@MainActor
+enum SheetHeight {
+    static func fitting(_ wanted: CGFloat) -> CGFloat {
+        let keyWindow = NSApp.keyWindow
+        let parent = keyWindow?.sheetParent ?? keyWindow
+        guard let screen = parent?.screen ?? NSScreen.main else { return wanted }
+        let visible = screen.visibleFrame
+        let attachment = parent.map { $0.convertToScreen($0.contentLayoutRect).maxY } ?? (visible.maxY - 72)
+        let available = min(attachment, visible.maxY) - visible.minY
+        return min(wanted, max(280, available - 16))
+    }
+}
+
 /// The seven pages, in order (user, 2026-11-26: "可以优化成7页").
 enum SettingsPages {
     static let all: [(tag: String, title: String, symbol: String)] = [
@@ -382,6 +397,10 @@ struct AlwaysTextField: View {
             .font(monospaced ? .system(.body, design: .monospaced) : .body)
             .focused($focused)
             .modifier(AlwaysInputChrome(focused: focused))
+            // In a grouped Form the field itself is only as wide as its text
+            // and stands on the right: the rest of the box took no clicks.
+            .contentShape(Rectangle())
+            .onTapGesture { focused = true }
             .onChange(of: text) { _, updated in
                 let cleaned = TextTrim.liveSingleLine(old: lastValue, new: updated)
                 if cleaned != updated {

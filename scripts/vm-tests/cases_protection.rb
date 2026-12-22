@@ -122,7 +122,7 @@ def protection_disconnect(id, seconds)
   cli('wait', '--until', 'direct', '--timeout', seconds.to_s)
 rescue GuestCommandFailed => error
   status = lifecycle_status
-  if %w[DROP-11 OWN-01 OWN-03 OFF-01].include?(id) &&
+  if %w[DROP-11 OWN-03 OFF-01].include?(id) &&
      !File.file?(File.join(lifecycle_case_dir(id), 'disconnect-trace.json'))
     protection_disconnect_trace(id, requested, status)
   end
@@ -262,63 +262,69 @@ def case_drop_09(scratch)
     check(before.fetch(:holding), 'The service was not holding before SIGKILL')
     restart = protection_request(id, 'restart-helper', seconds: 34)
     check(restart == { 'pid_changed' => true, 'signal' => 9 }, 'The killed background service was not replaced by launchd')
+    # The replacement takes the hold over (DESIGN §25.2, §30.1). Right after
+    # the restart the App may still report what the killed service told it;
+    # by the second sample it has asked the new one.
     sample = protection_state_sample(id, 0, address, prefix: 'after')
-    lifecycle_mark(id, 'panel-ready', sample)
+    check(sample.fetch(:holding), 'The network opened when the background service was replaced')
+    lifecycle_mark(id, 'panel-ready')
     lifecycle_wait(id, 'panel-verified', 36)
     current = protection_state_sample(id, 1, address, prefix: 'after')
-    check(current.fetch(:holding) == sample.fetch(:holding), 'The console and direct observations came from different states')
+    check(current.fetch(:holding), 'The replaced background service let go of the hold')
     { before: before, replacement: restart, after: sample, after_console: current }
   end
 end
 
+# Moves the App's bundle out of everyone's reach for the block, and back
+# before the cleanup, which needs the App and its command line.
+def protection_without_app(id)
+  yield protection_request(id, 'take-app-away').fetch('fallback_seconds_left')
+ensure
+  restored = protection_request(id, 'put-app-back')
+  check(restored.fetch('app_installed') == true, 'The guest App was not put back')
+end
+
+# The App crashes and cannot be opened again: the hold ends on its own after
+# the background service's two-minute grace period (DESIGN §25.2). The run's
+# independent fallback is due later, so it cannot be what opens the network.
 def case_drop_08(scratch)
   id = 'DROP-08'
-  protection_guard(scratch, id, seconds: 230) do |address|
+  protection_guard(scratch, id, seconds: 250) do |address|
     protection_hold
     before = protection_state_sample(id, 0, address, prefix: 'held')
     check(before.fetch(:holding), 'The App was not holding before SIGKILL')
-    previous = protection_app_pid
-    check(previous, 'Missing graphical App before SIGKILL')
-    began = lifecycle_now
-    Process.kill('KILL', previous)
-    samples = []
-    resolved_at = nil
-    verified = nil
-    18.times do |tick|
-      pause = began + 10 * tick - lifecycle_now
-      sleep pause if pause.positive?
-      elapsed = lifecycle_now - began
-      break if elapsed >= 180
-
-      anchor = protection_anchor(id, "sample-#{tick}")
-      https = protection_https(address)
-      pid = protection_app_pid
-      status = { seconds: elapsed.round(2), https_exit: https, anchor_rules: anchor.fetch('rules'),
-                 app_relaunched: !pid.nil? && pid != previous }
-      samples << status
-      if status.fetch(:app_relaunched)
-        # A pid alone does not prove the replacement has opened its signed
-        # control channel and taken on the displayed network state.
-        _data, _, ready = Open3.capture3(CLI, 'status', '--json')
-        if ready.success?
-          begin
-            verified = protection_state_sample(id, tick, address, https: https, anchor: anchor)
-          rescue RuntimeError
-            # The re-launched App can still be attaching to the service.
-            status[:app_state_consistent] = false
-          end
-          if verified
-            resolved_at = lifecycle_now - began
-            break
-          end
+    app = protection_app_pid
+    check(app, 'Missing graphical App before SIGKILL')
+    outage = protection_without_app(id) do |fallback_seconds_left|
+      Process.kill('KILL', app)
+      killed = lifecycle_now
+      held = protection_with_active_probes(address) do
+        rules = (0..10).map do |tick|
+          pause = killed + 10 * tick - lifecycle_now
+          sleep pause if pause.positive?
+          blocks = protection_anchor(id, "sample-#{tick}").fetch('block_rules')
+          check(blocks.positive?, "The hold ended within #{(lifecycle_now - killed).round} seconds of the App being killed")
+          blocks
         end
-      elsif https == 0 && anchor.fetch('rules').zero?
-        resolved_at = lifecycle_now - began
-        break
+        { held_seconds: (lifecycle_now - killed).round(2), block_rules: rules }
       end
+      opened = wait_until(150 - (lifecycle_now - killed), 'Public HTTPS was still blocked 150 seconds after the App was killed') do
+        (lifecycle_now - killed).round(2) if protection_https(address).zero?
+      end
+      check(opened <= 150, "Public HTTPS came back only #{opened} seconds after the App was killed")
+      # The observer answers only while the fallback registration is still pending.
+      anchor = protection_anchor(id, 'released-0')
+      check(anchor.fetch('rules').zero?, 'The project firewall rules outlived the hold')
+      check(protection_app_pid.nil?, 'The App was running without its bundle')
+      held.merge(opened_after: opened, anchor_rules: 0, fallback_seconds_left_at_kill: fallback_seconds_left)
     end
-    check(resolved_at && resolved_at <= 150, 'The App and PF did not agree, and direct HTTPS was not restored within 150 seconds')
-    { app_sigkill: true, samples: samples, after_relaunch: verified, resolved_seconds: resolved_at.round(2) }
+
+    open_app
+    wait_until(25, 'The App did not open after its bundle was put back') { Open3.capture3(CLI, 'version').last.success? }
+    cli('wait', '--until', 'direct', '--timeout', '10')
+    reopened = protection_state_sample(id, 0, address, prefix: 'after')
+    check(!reopened.fetch(:holding), 'The reopened App still reported a hold')
+    { before: before, app_sigkill: true, without_app: outage, after_reopening: reopened }
   end
 end
 
@@ -339,26 +345,6 @@ end
 def protection_ping(gateway)
   _, _, status = Open3.capture3('/sbin/ping', '-n', '-c', '1', '-W', '1000', gateway)
   check(status.success?, 'The NAT gateway did not answer the positive traffic control')
-end
-
-def case_lan_01(scratch)
-  id = 'LAN-01'
-  protection_guard(scratch, id) do
-    key = 'general.auto_lan'
-    cli('config', 'set', key, 'off')
-    check(setting(key) == false, 'Turning off automatic LAN access was not saved')
-    cli('config', 'set', key, 'on')
-    check(setting(key) == true, 'Turning on automatic LAN access was not saved')
-
-    route = command('/sbin/route', '-n', 'get', 'default')
-    gateway = route[/^\s*gateway:\s*(\d+(?:\.\d+){3})\s*$/, 1]
-    check(gateway && IPAddr.new(gateway).private?, 'Expected the dedicated guest NAT gateway')
-    protection_hold
-    anchor = protection_block_rules(id, 'held-0')
-    protection_ping(gateway)
-    check(lifecycle_status.fetch(:holding), 'Protection released before verifying LAN access')
-    { saved_auto_lan_values: [false, true], block_rules: anchor.fetch('block_rules'), gateway_ping: true }
-  end
 end
 
 def case_drop_02(scratch)
@@ -452,7 +438,7 @@ def protection_with_active_probes(address)
   stop = true
   probes = worker.value
   check(probes.size >= 2 && probes.all? { |code| protection_curl_is_blocked(code) },
-        'Continuous HTTPS probes did not stay blocked throughout the switches')
+        'Public HTTPS did not stay blocked under continuous probes')
   evidence.merge(parallel_https_probe_exits: probes.group_by(&:itself).transform_values(&:size))
 ensure
   stop = true

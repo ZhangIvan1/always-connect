@@ -31,7 +31,7 @@ RUNNER = "scripts/vm-tests"
 CASE_ID = re.compile(r"(?:[A-Z]+-)+[0-9]{2}")
 VM_METHODS = {"vm", "vm-approx"}
 ISOLATIONS = ("shared", "relaunch", "fresh-clone", "fresh-base")
-FRESH_BASE = {"SVC-01", "SVC-02", "SVC-04", "SVC-07", "UNI-01", "UNI-02", "UNI-03", "UPD-03", "SEC-02", "SEC-03"}
+FRESH_BASE = {"SVC-01", "SVC-02", "SVC-07", "UNI-02", "UNI-05", "UPD-03", "SEC-02", "SEC-03", "WIZ-03"}
 FIXTURE_DEPENDENCIES = {
     "product_probe": {"dns"}, "dns_control": {"dns"}, "dns_switch": {"dns", "fault_worker"},
     "hysteria_rejections": {"hysteria_vault"}, "direct_origin_udp": {"direct_origin"},
@@ -365,11 +365,15 @@ class Registry:
     def check_coverage(self, groups):
         covered = {case.get("feature") for case in self.cases}
         main_path = {case.get("feature") for case in self.cases if case.get("type") in ("smoke", "functional")}
+        in_guest = {case.get("feature") for case in self.cases if case.get("method") in VM_METHODS}
         for feature in self.features:
             if feature not in covered:
                 self.errors.append(f"feature {feature}: no case")
             elif feature not in main_path:
                 self.errors.append(f"feature {feature}: no smoke or functional case")
+            # Mocks and manual checks alone let a whole feature go unseen on a real macOS.
+            if feature in self.feature_rows and feature in covered and feature not in in_guest:
+                self.errors.append(f"feature {feature}: no case runs in a guest")
         used = {action for case in self.cases for action in case.get("actions", [])}
         for action in self.actions:
             if action not in used:

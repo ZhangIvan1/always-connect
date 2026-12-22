@@ -166,7 +166,7 @@ struct EgressRuleDetail: View {
             }
             .padding(16)
         }
-        .frame(width: 600, height: 560)
+        .frame(width: 600, height: SheetHeight.fitting(560))
         .disabled(saving)
         .interactiveDismissDisabled(saving)
         .onChange(of: input) {

@@ -338,6 +338,19 @@ struct SessionHarness {
             check(setDrop(false) == true, "service accepts switch-off")
             check(apply() == false, "egress cannot be enabled without drop protection")
             check(setDrop(true) == true && apply() == true, "group accepted after restoring drop protection")
+        case "egress-on-while-connected":
+            // §125.11: switching exit protection on starts the same login
+            // over. Until the new tunnel is up nothing enforces the rules, so
+            // "saved" must not come while the state still says connected.
+            // The stand-in has no gate for that tunnel: it ends there.
+            let group = EgressProtection.Group(id: 1, name: "Fixture", enabled: true,
+                sites: ["site.example"], expect: ["ZZ"])
+            check(prepareRelay(session, gateway: "198.51.100.7"), "relay prepared")
+            check(connect(session) == true && waitFor(10) { status(session) == 4 }, "own tunnel up")
+            let json = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: true, groups: [group])), as: UTF8.self)
+            check(sync { reply in session.setEgressProtection(json, withReply: reply) } == true, "exit protection saved")
+            check(status(session) == 1, "the login starts over before the save is confirmed")
+            check(disconnect(session), "disconnect replied")
         case "proxy-only-egress-lifecycle":
             // §71: proxy-only session carries exit protection while Cisco is off,
             // disables it when drop protection turns off, and stops immediately
@@ -500,6 +513,23 @@ struct SessionHarness {
             }
             check(!FileManager.default.fileExists(atPath: journal.path), "the route undone on disconnect")
             assertReleased("own-lan-direct")
+        case "update-after-disconnect":
+            // §80.4: the App updates the service right after a disconnect, so
+            // launchd's SIGTERM comes while openconnect still signs off. The
+            // service has to take its routes back first; ended before that it
+            // left hundreds that only a reboot removed.
+            setenv("FAKE_STOP_DELAY", "2", 1)
+            setenv("FAKE_CONNECT_HOOK",
+                   "connect tun=utun99 gateway=198.51.100.7 lanex=172.31.240.0/20 phys=en0 physgw=192.0.2.1", 1)
+            defer { unsetenv("FAKE_STOP_DELAY"); unsetenv("FAKE_CONNECT_HOOK") }
+            let ledger = TestSeam.supportDir!.appendingPathComponent("route-ledger")
+            let rows = { (try? String(contentsOf: ledger, encoding: .utf8)) ?? "" }
+            check(connect(session) == true, "own connection accepted")
+            check(waitFor(10) { rows().contains("172.31.240.0/20 192.0.2.1") }, "the session owns a route")
+            check(disconnect(session), "disconnect replied")
+            check(rows().contains("172.31.240.0/20 192.0.2.1"), "openconnect is still signing off")
+            session.shutdown()
+            check(!FileManager.default.fileExists(atPath: ledger.path), "its route is undone before the service ends")
         case "own-protection-off":
             // 断线保护关 (DESIGN.md §26.19): the own connection loads no pf
             // set, and a drop (the stand-in exits after 2 s up) leaves

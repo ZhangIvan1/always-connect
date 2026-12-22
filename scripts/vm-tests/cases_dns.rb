@@ -137,10 +137,6 @@ def case_dns_02(scratch)
   vm_dns_proxy_phases(scratch, [:backup])
 end
 
-def case_dns_03(scratch)
-  vm_dns_proxy_phases(scratch, [:failed])
-end
-
 def case_dns_04(scratch)
   vm_dns_proxy_phases(scratch, [:failed, :recovered])
 end
@@ -148,7 +144,7 @@ end
 def case_dns_05(scratch)
   healthy = vm_dns_proxy_phases(scratch, %i[primary backup], doh: true)
   # A successful answer stays in the five-minute diagnostic window. Give the
-  # all-failed phase a fresh DNS session, as in the standalone DNS-03 case.
+  # all-failed phase a fresh DNS session, as in DNS-04.
   Dir.mktmpdir('doh-outage-', scratch) do |outage|
     healthy.merge(vm_dns_proxy_phases(outage, %i[failed recovered], doh: true))
   end
@@ -278,9 +274,21 @@ def case_dns_12(scratch)
     plain = vm_dns_dig(punycode, server: server)
     check(vm_dns_a(plain) == ['203.0.113.34'] && vm_dns_a(vm_dns_dig(punycode)) == vm_dns_a(plain),
           'The forwarder did not preserve the punycode name answer')
+    # A site no rule matches still loses what would lead around the rules: its
+    # IPv6 addresses (DESIGN §28.3) and the hints in its HTTPS record (§42).
+    hinted = 'vm-hinted.example'
+    ipv6 = [vm_dns_dig(hinted, 'AAAA', server: server), vm_dns_dig(hinted, 'AAAA')]
+    https = [vm_dns_dig(hinted, 'TYPE65', server: server), vm_dns_dig(hinted, 'TYPE65')]
+    check(ipv6.first[:answers].size == 1 && vm_dns_https_hints(https.first[:answers].first.last).size == 2,
+          'The fixture did not supply an IPv6 address and both address hints')
+    check(ipv6.last[:rcode] == 'NOERROR' && ipv6.last[:answers].empty?, 'An unmatched name kept its IPv6 address')
+    check(https.last[:rcode] == 'NOERROR' && https.last[:answers].size == 1 &&
+          vm_dns_https_hints(https.last[:answers].first.last).empty?,
+          'An unmatched name lost its HTTPS record or kept its address hints')
     addresses = [PROXY_HOST, PROXY_HOST.upcase, PROXY_HOST + '.'].map { |host| vm_dns_synthetic(vm_dns_dig(host)) }
     check(addresses.uniq.size == 1, 'Case or a trailing dot changed a matching name’s synthetic address')
-    { records: counts, missing: codes.last, punycode_address: vm_dns_a(plain).first, matched_address: addresses.first }
+    { records: counts, missing: codes.last, unmatched_aaaa: 0, unmatched_https_hints: 0,
+      punycode_address: vm_dns_a(plain).first, matched_address: addresses.first }
   end
 end
 
@@ -313,27 +321,40 @@ def vm_dns_clock
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
 end
 
-def vm_dns_batch(prefix, count, seconds)
-  expected = count.times.to_h { |id| [id, "vm-#{prefix}-#{id}.example"] }
+# `resend:` asks again at that interval for whatever is still unanswered, as a
+# real resolver does when the forwarder drops queries beyond its limit.
+def vm_dns_batch(prefix, count, seconds, resend: nil)
+  names = count.times.to_h { |id| [id, "vm-#{prefix}-#{id}.example"] }
+  expected = names.dup
   answers = 0
   failures = 0
+  rounds = 0
   started = vm_dns_clock
   socket = UDPSocket.new
   socket.connect('127.0.0.1', 53)
-  expected.each do |id, name|
-    query = Resolv::DNS::Message.new(id)
-    query.rd = 1
-    query.add_question(name, Resolv::DNS::Resource::IN::A)
-    socket.send(query.encode, 0)
-  end
   until expected.empty?
-    remaining = seconds - (vm_dns_clock - started)
-    break unless remaining.positive? && IO.select([socket], nil, nil, remaining)
+    elapsed = vm_dns_clock - started
+    break if elapsed >= seconds
+
+    if rounds.zero? || (resend && elapsed >= rounds * resend)
+      rounds += 1
+      expected.each do |id, name|
+        query = Resolv::DNS::Message.new(id)
+        query.rd = 1
+        query.add_question(name, Resolv::DNS::Resource::IN::A)
+        socket.send(query.encode, 0)
+      end
+    end
+    pause = [seconds, resend ? rounds * resend : seconds].min - (vm_dns_clock - started)
+    next unless IO.select([socket], nil, nil, [pause, 0].max)
 
     reply = Resolv::DNS::Message.decode(socket.recv(4096))
-    name = expected.delete(reply.id)
+    name = names[reply.id]
     check(name && reply.qr == 1 && reply.question.map { |question, _| question.to_s } == [name],
-          'Received an unrelated or duplicate DNS reply during the batch')
+          'Received an unrelated DNS reply during the batch')
+    first = expected.delete(reply.id)
+    check(first || rounds > 1, 'Received a duplicate DNS reply during the batch')
+    next unless first
     if reply.rcode == 0
       addresses = reply.answer.map { |_, _, resource| resource.address.to_s }
       check(addresses == [VM_DNS_PARALLEL_IP], 'Received the wrong A answer during the batch')
@@ -343,7 +364,7 @@ def vm_dns_batch(prefix, count, seconds)
       failures += 1
     end
   end
-  { sent: count, answered: answers, failed: failures, timed_out: expected.size,
+  { sent: count, answered: answers, failed: failures, timed_out: expected.size, rounds: rounds,
     elapsed_ms: ((vm_dns_clock - started) * 1000).round(2) }
 ensure
   socket&.close
@@ -396,9 +417,12 @@ def case_dns_16(scratch)
     vm_dns_start
     pid = vm_dns_helper_pid
     before = vm_dns_footprint(pid)
-    batch = vm_dns_batch('burst', 500, 6)
-    check(batch[:sent] == 500 && batch[:answered].positive? && batch[:elapsed_ms] <= 6250,
-          'The bounded burst did not exercise the DNS forwarder')
+    # The forwarder answers 64 at a time and drops the rest (dns_forwarder.rs
+    # MAX_INFLIGHT). With one retry a second every name still has to resolve.
+    batch = vm_dns_batch('burst', 500, 20, resend: 1)
+    unless batch[:answered] == 500
+      raise VMFaults::Error.new('fail', 'Some names in the burst never resolved, even when asked again', batch)
+    end
     check(vm_dns_helper_pid == pid && proxy_running? && vm_dns_a(vm_dns_dig(VM_DNS_LOCAL)) == [VM_DNS_LOCAL_IP],
           'The background service did not survive the DNS burst')
     batch.merge(helper_pid: pid.to_i, footprint_before: before, footprint_after: vm_dns_footprint(pid))
@@ -481,6 +505,6 @@ def case_dns_22(scratch)
   end
 end
 
-public :case_dns_01, :case_dns_02, :case_dns_03, :case_dns_04, :case_dns_05, :case_dns_06,
+public :case_dns_01, :case_dns_02, :case_dns_04, :case_dns_05, :case_dns_06,
        :case_dns_10, :case_dns_11, :case_dns_12, :case_dns_13, :case_dns_15, :case_dns_16, :case_dns_17, :case_dns_18,
        :case_dns_22

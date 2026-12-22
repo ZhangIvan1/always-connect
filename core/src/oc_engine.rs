@@ -45,6 +45,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod check;
+mod hand_back;
 mod lifecycle;
 mod split;
 
@@ -90,6 +91,9 @@ pub struct Config {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) test_dns_port: u16,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_hand_back: Option<f64>,
     /// TestSeam's stand-in openconnect, when test_active.
     pub test_openconnect: Option<String>,
     pub boot_session: String,
@@ -162,6 +166,13 @@ const LOGIN_CLIENT_CERT_REQUIRED: &str = "VPN 网关需要客户端证书，请�
 const LOGIN_EXTRA_INPUT: &str = "网关要求额外验证输入（如动态口令或特定登录组），AlwaysConnect 暂不支持";
 const LOGIN_REJECTED_OR_EXTRA: &str = "登录未通过（可能是账号密码错误，或网关要求额外验证）";
 
+/// Whom to connect to after an attempt that never reached the tunnel, and
+/// whether that is the gateway. With no gateway address known, connecting to
+/// the router still makes the kernel ask for the router's address.
+fn path_probe_target(gateway: Option<Ipv4Addr>, router: Option<Ipv4Addr>) -> Option<(Ipv4Addr, bool)> {
+    gateway.map(|ip| (ip, true)).or(router.map(|ip| (ip, false)))
+}
+
 /// What an attempt that ended before the tunnel tells the user (§116): a
 /// lost router first, then the transport error openconnect printed.
 fn login_exit_detail(router_lost: bool, transport: Option<&'static str>) -> &'static str {
@@ -189,6 +200,7 @@ enum Timer {
     ForceKill,
     ApprovalProbe,
     ApprovalTimeout,
+    HandBack,
 }
 
 enum Event {
@@ -217,8 +229,9 @@ enum Event {
     Release,
     Egress(crate::egress_control::EgressConfig),
     EgressGateLost(u64),
-    /// The gateway probe over the physical interface (§81).
-    PathProbe { token: u64, reachable: bool, router_lost: bool },
+    /// The gateway probe over the physical interface (§81). `reachable` is
+    /// None when no gateway address was known and only the router was asked.
+    PathProbe { token: u64, reachable: Option<bool>, router_lost: bool },
 }
 
 // MARK: - Helpers (pure)
@@ -473,8 +486,14 @@ struct Core {
     transport_error: Option<&'static str>,
     fed: Credential,
     cookie_fallback_used: bool,
+    /// The gateway answered this attempt's tunnel request (§125.1).
+    gateway_answered: bool,
+    /// First of the attempts on the saved session that got no answer.
+    silent_since: Option<Instant>,
+    /// The local network was given back while this child was signing in.
+    gave_back_in_login: bool,
     attempts: u32,
-    tokens: [u64; 3],
+    tokens: [u64; 4],
     manual_flag_installed: bool,
     out_buffer: Vec<u8>,
     err_buffer: Vec<u8>,
@@ -610,8 +629,11 @@ impl Engine {
                 transport_error: None,
                 fed: Credential::Password,
                 cookie_fallback_used: false,
+                gateway_answered: false,
+                silent_since: None,
+                gave_back_in_login: false,
                 attempts: 0,
-                tokens: [0; 3],
+                tokens: [0; 4],
                 manual_flag_installed: false,
                 out_buffer: Vec::new(),
                 err_buffer: Vec::new(),

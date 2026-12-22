@@ -286,6 +286,17 @@ class GatewayTest(unittest.TestCase):
         self.assertTrue(established)
         self.assertTrue(all(event["client_certificate"] for event in established))
 
+    def test_login_is_compared_and_never_recorded(self):
+        for password, matches in (("fixture", True), ("another", False)):
+            with self.subTest(matches=matches):
+                expected = {"username": "fixture", "password": password}
+                (self.control / "expected-login.json").write_text(json.dumps(expected))
+                with self.connect_tls() as peer:
+                    self.login(peer)
+                self.assertEqual([(row["field"], row["matches"]) for row in self.events("login-field")][-2:],
+                                 [("username", True), ("password", matches)])
+        self.assertNotIn("another", (self.control / "events.jsonl").read_text())
+
     def test_records_server_name_outcomes(self):
         for name in (GATEWAY_NAME, "127.0.0.1"):
             with self.connect_tls(server_name=name) as peer:
@@ -373,6 +384,25 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(self.tunnel(recovered, cookie)[0], 200)
             recovered[0].sendall(dns)
             self.assertEqual(self.read_frame(recovered)[0], 0)
+
+    def test_a_gateway_that_is_down_answers_nothing_and_keeps_the_session(self):
+        with self.connect_tls() as peer:
+            cookie = self.login(peer)
+        (self.control / "gateway-down").touch()
+        with self.assertRaises(OSError), self.connect_tls():
+            pass
+        (self.control / "gateway-down").unlink()
+        with self.connect_tls() as back:
+            self.assertEqual(self.tunnel(back, cookie)[0], 200)
+        self.assertEqual(len(self.events("unanswered")), 1)
+
+    def test_excluded_networks_are_only_declared_on_request(self):
+        for declared in ([], ["192.168.0.0/255.255.0.0", "203.0.113.0/255.255.255.0"]):
+            with self.connect_tls() as peer:
+                status, headers, _ = self.tunnel(peer, self.login(peer))
+                self.assertEqual(status, 200)
+                self.assertEqual(headers.get_all("X-CSTP-Split-Exclude", []), declared)
+            (self.control / "split-exclude").touch()
 
 
 if __name__ == "__main__":

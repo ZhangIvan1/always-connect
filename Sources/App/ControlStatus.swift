@@ -283,6 +283,8 @@ enum ControlStatus {
 
     private static func drop(_ item: DropRecord) -> [String: Any] {
         [
+            // What `drops delete` asks for.
+            "id": item.id.uuidString,
             "dropped_at": date(item.droppedAt),
             "latest_drop_at": date(item.latestDropAt),
             "ended_at": date(item.recoveredAt),

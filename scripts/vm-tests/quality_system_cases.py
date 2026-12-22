@@ -1,13 +1,12 @@
 """Guest-only signed-build comparisons and log rotation checks."""
 
-from contextlib import nullcontext
 import json
 
 from lifecycle_cases import APP_EXEC, _guest_result, _host, _observe_detached_case, _require, _seed_hold_account
 from service_cases import _app_control_available, _bundle_installer, _open, _release, _version, _lower_release
 
 
-PERFORMANCE_CASES = frozenset(("EGR-20", "SVC-06"))
+PERFORMANCE_CASES = frozenset(("EGR-20",))
 LOG_DIR = "/Library/Logs/AlwaysConnect"
 LOG_PREFIX = "vm-qe-log-fixture:"
 LOG_LIMITS = {"helper": 4_000_000, "relay": 1_000_000, "app": 1_000_000}
@@ -41,14 +40,12 @@ def case_od_02(guest, output):
         return _guest_result(output, 5)
 
 
-def _performance(guest, output, case):
-    host = _host()
+def case_egr_20(guest, output):
+    host, case = _host(), "EGR-20"
     version = (host.WORK / "input" / guest.inputs.rsplit("/", 1)[-1] / "app-version").read_text().strip()
     previous = _lower_release(version)
-    fixture_dns = host.test_dns(guest) if case == "EGR-20" else nullcontext()
-    with fixture_dns:
-        if case == "EGR-20":
-            host.trust_fixture_certificate(guest)
+    with host.test_dns(guest):
+        host.trust_fixture_certificate(guest)
         _bundle_installer(guest, _release(guest, previous), previous[1:])
         _open(guest)
         host.await_condition(25, "The preceding release did not start", lambda: _app_control_available(guest))
@@ -63,38 +60,30 @@ def _performance(guest, output, case):
     result = {"previous_version": previous[1:], "candidate_version": version, "samples_per_phase": 4,
               "sample_interval_seconds": 1, "previous": baseline, "candidate": current}
     host.batch.write_report(output / "quality-observation.json", result)
-    _assert_perf(baseline, current, case)
+    _assert_perf(baseline, current)
     return result
 
 
-def _assert_perf(baseline, current, case):
+def _assert_perf(baseline, current):
     # These are same-guest regression tolerances. Four samples cannot characterize a long soak.
-    phases = ("idle",) if case == "SVC-06" else ("disabled", "protected_idle", "protected_active", "recovered")
-    for phase in phases:
+    # Idle medians were 0-2 wakeups a second and 0.0 % on 2026-12-22: a timer
+    # left running ten times a second has to show.
+    for phase in ("disabled", "protected_idle", "protected_active", "recovered"):
         active = phase == "protected_active"
         for process in ("app", "background_service"):
             previous, measured = (version[phase][process] for version in (baseline, current))
             limits = (12 * 1024**2 if process == "app" else 8 * 1024**2,
-                      10 if active else 3, 40 if active else 15)
+                      10 if active else 1, 40 if active else 6)
             for name, allowance in zip(METRICS, limits, strict=True):
                 _require(measured["medians"][name] <= previous["medians"][name] + allowance,
                          f"{phase} {process} {name} exceeded the same-guest regression budget")
             growth = measured["samples"][-1]["footprint_bytes"] - measured["samples"][0]["footprint_bytes"]
             _require(growth <= limits[0], f"{phase} {process} footprint did not settle")
-    if case == "EGR-20":
-        for process in ("app", "background_service"):
-            after = current["recovered"][process]["medians"]
-            before = current["disabled"][process]["medians"]
-            _require(after["footprint_bytes"] <= before["footprint_bytes"] + 8 * 1024**2,
-                     f"{process} retained more than 8 MiB after the protected workload")
-
-
-def case_egr_20(guest, output):
-    return _performance(guest, output, "EGR-20")
-
-
-def case_svc_06(guest, output):
-    return _performance(guest, output, "SVC-06")
+    for process in ("app", "background_service"):
+        after = current["recovered"][process]["medians"]
+        before = current["disabled"][process]["medians"]
+        _require(after["footprint_bytes"] <= before["footprint_bytes"] + 8 * 1024**2,
+                 f"{process} retained more than 8 MiB after the protected workload")
 
 
 _LOG_SEED = r"""

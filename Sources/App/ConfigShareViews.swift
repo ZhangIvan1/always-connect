@@ -222,7 +222,7 @@ struct ShareExportSheet: View {
             }
             .padding(16)
         }
-        .frame(width: 980, height: 680)
+        .frame(width: 980, height: SheetHeight.fitting(680))
         .fileExporter(isPresented: $saving, document: ShareFileDocument(text: exported?.text ?? ""),
                       contentType: ShareFileDocument.type, defaultFilename: "AlwaysConnect-分享配置") { outcome in
             switch outcome {
@@ -384,18 +384,7 @@ struct ShareImportSheet: View {
             }
             .padding(16)
         }
-        .frame(width: 640, height: sheetHeight)
-    }
-
-    private var sheetHeight: CGFloat {
-        let keyWindow = NSApp.keyWindow
-        let parent = keyWindow?.sheetParent ?? keyWindow
-        guard let screen = parent?.screen ?? NSScreen.main else { return 720 }
-        let visible = screen.visibleFrame
-        let attachment = parent.map { $0.convertToScreen($0.contentLayoutRect).maxY }
-            ?? (visible.maxY - 72)
-        let available = min(attachment, visible.maxY) - visible.minY
-        return min(720, max(280, available - 16))
+        .frame(width: 640, height: SheetHeight.fitting(720))
     }
 
     private var headerLine: String {

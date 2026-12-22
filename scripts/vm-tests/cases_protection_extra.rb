@@ -1,13 +1,26 @@
 # Guest-only protection cases. Privileged evidence comes from the host observer.
 
+# How far back one reading of the service log goes. A case that compares two
+# readings must take less time than this between them.
+OWN_LOG_WINDOW = 300
+
 def own_helper_log
-  cli_json('logs', '--source', 'helper', '--since', '5m').fetch('result').fetch('lines')
+  cli_json('logs', '--source', 'helper', '--since', "#{OWN_LOG_WINDOW}s").fetch('result').fetch('lines')
+end
+
+# The lines written after `baseline` was read. The window moves on meanwhile,
+# so the oldest lines of the baseline may be gone from `lines`. Only lines that
+# old may be missing: anything else means the log was cut or replaced.
+def own_lines_after(baseline, lines, now: Time.now)
+  gone = (0..baseline.size).find { |count| lines.take(baseline.size - count) == baseline.drop(count) }
+  oldest = (now - OWN_LOG_WINDOW).utc.strftime('%Y-%m-%dT%H:%M:%SZ')
+  stamps = baseline.take(gone).map { |line| line[/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ/] }.compact
+  check(stamps.all? { |stamp| stamp < oldest }, 'The background service log lost lines during sampling')
+  lines.drop(baseline.size - gone)
 end
 
 def own_new_log(baseline)
-  lines = own_helper_log
-  check(lines.take(baseline.size) == baseline, 'The background service log window changed during sampling')
-  lines.drop(baseline.size)
+  own_lines_after(baseline, own_helper_log)
 end
 
 # Login-path lines from the service log as case evidence, addresses masked.
@@ -51,8 +64,8 @@ def own_disconnect_cleanly(id)
   protection_disconnect(id, 15)
   check(cli_json('status').dig('connection', 'state') == 'disconnected', 'The own connection did not disconnect')
   clean = protection_request(id, 'own-clean')
-  check(clean.values_at('openconnect_processes', 'direct_routes_absent') == [0, true],
-        'An OpenConnect process or the direct route journal survived disconnect')
+  check(clean.values_at('openconnect_processes', 'route_journals') == [0, []],
+        "After disconnecting, #{clean['openconnect_processes']} OpenConnect processes and #{clean['route_journals'].join(', ')} were left")
   clean
 end
 
@@ -94,6 +107,7 @@ def case_drop_11(scratch)
   protection_guard(scratch, id) do |address|
     own_unreachable_gateway do |target|
       own_set_gateway(target)
+      check(cli_json('status').fetch('last_error').nil?, 'A previous connection failure was already present')
       baseline = own_helper_log
       check(protection_anchor(id, 'sample-0').fetch('rules').zero?, 'A protection anchor was already loaded')
       check(protection_https(address).zero?, 'Public HTTPS was unavailable before connect')
@@ -117,37 +131,15 @@ def case_drop_11(scratch)
         failed ||= own_failed_attempt?(status, own_new_log(baseline))
         break if failed && samples >= 3
         if lifecycle_now >= deadline
-          raise VMFaults::Error.new('fail', 'The unreachable endpoint did not produce an OpenConnect failure',
+          raise VMFaults::Error.new('fail', 'No OpenConnect failure with a reason in status.last_error',
                                     observed_attempts: own_attempts(own_new_log(baseline)).size,
                                     waiting_for_keychain: status['waiting'] == 'keychain',
                                     connection_state: status.dig('connection', 'state'), https_samples: samples + 1)
         end
         sleep 0.1
       end
-      { https_samples: samples + 1, maximum_anchor_rules: 0, openconnect_failure: failed }
-    end
-  end
-end
-
-def case_own_01(scratch)
-  id = 'OWN-01'
-  protection_guard(scratch, id) do
-    own_unreachable_gateway do |target|
-      own_set_gateway(target)
-      check(cli_json('status').fetch('last_error').nil?, 'A previous connection failure was already present')
-      baseline = own_helper_log
-      cli('connect')
-      deadline = lifecycle_now + 28
-      loop do
-        status = cli_json('status')
-        break if own_failed_attempt?(status, own_new_log(baseline))
-        if lifecycle_now >= deadline
-          raise VMFaults::Error.new('fail', 'The failed connection did not expose a reason in status.last_error',
-                                    login: obs_login_progress, observed_attempts: own_attempts(own_new_log(baseline)).size)
-        end
-        sleep 0.1
-      end
-      own_disconnect_cleanly(id).merge(failure_reason_reported: true)
+      own_disconnect_cleanly(id).merge(https_samples: samples + 1, maximum_anchor_rules: 0,
+                                       failure_reason_reported: failed)
     end
   end
 end

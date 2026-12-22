@@ -1,5 +1,15 @@
 # These cases run in isolated guests and rendezvous with their host observers.
 
+RELEASE_PROXY_SITES = [PROXY_RULE, 'full:example.com'].freeze
+
+def release_proxy_and_exit_on
+  vm_proxy_on
+  # The proxied site is protected too and has to pass its exit check, so
+  # a check that blocks everything does not go unnoticed.
+  vm_egress_enable({ name: 'VM blocked exit', rules: ['full:example.com'], countries: ['AQ'],
+                     enabled: true, when_unverified: 'block' }, lifecycle_allowed_rule)
+end
+
 def release_proxy_observation(scratch)
   state = lifecycle_status
   check(state.values_at(:connection, :holding, :proxy_on, :proxy_running, :egress_on, :egress_active) ==
@@ -24,10 +34,8 @@ def case_prx_20(scratch)
       release_proxy_observation(scratch)
     end
   else
-    with_proxy_fixture(scratch, sites: [PROXY_RULE, 'full:example.com']) do |ports|
-      vm_proxy_on
-      vm_egress_enable(name: 'VM reboot rule', rules: ['full:example.com'], countries: ['AQ'],
-                       enabled: true, when_unverified: 'block')
+    with_proxy_fixture(scratch, sites: RELEASE_PROXY_SITES) do |ports|
+      release_proxy_and_exit_on
       cli('config', 'set', 'general.auto_connect_on_launch', 'off')
       cli('config', 'set', 'local.login_item', 'on')
       check(setting('local.login_item') == true, 'The App did not register to start at login')
@@ -103,24 +111,28 @@ def case_route_01(scratch)
   { app_quit: true, panel_recover_action: true, disconnect_under_firewall_hold: true }
 end
 
+# The guarded command of RUN-09 and RUN-18: it announces that it runs, and
+# exits with 23 as soon as the second file appears.
+RELEASE_GUARDED_CHILD = <<~'CHILD'.freeze
+  File.write(ARGV.fetch(0), '')
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 54
+  until File.file?(ARGV.fetch(1))
+    exit 1 if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+    sleep 0.05
+  end
+  exit 23
+CHILD
+
 def run09_trial(scratch, phase)
   id = 'RUN-09'
   directory = lifecycle_case_dir(id)
   ready = File.join(scratch, "armed-#{phase}")
   release = File.join(scratch, "finish-#{phase}")
   original = setting('general.approval_card')
-  child = <<~'CHILD'
-    File.write(ARGV.fetch(0), '')
-    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 54
-    until File.file?(ARGV.fetch(1))
-      exit 1 if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
-      sleep 0.05
-    end
-    exit 23
-  CHILD
   errors = File.join(scratch, "run-errors-#{phase}")
+  started = Time.now.strftime('%Y-%m-%d %H:%M:%S')
   pid = Process.spawn(CLI, 'run', '--timeout', '60', '--max-offline', '120', '--',
-                      RUBY, '-e', child, ready, release, out: File::NULL, err: errors)
+                      RUBY, '-e', RELEASE_GUARDED_CHILD, ready, release, out: File::NULL, err: errors)
   observed = {}
   begin
     wait_until(10, 'The guarded child did not start') { File.file?(ready) }
@@ -157,7 +169,11 @@ def run09_trial(scratch, phase)
                        no_https_confirmation: diagnostics.include?('未能确认外网恢复') })
         vm_fault_run_report(status.exitstatus, diagnostics, 23)
         check(online? && setting('general.approval_card') == original, 'run returned before settings and HTTPS recovered')
-        observed = { run_exit: status.exitstatus, settings_restored: true, public_https_restored: true }
+        # run keeps quiet about a failed script once HTTPS is back.
+        recovery = cli_case_diag_log_evidence(started, 'AlwaysConnect: action=recover source=cli result=ok')
+        check(recovery.fetch(:action_log_matches).positive?, 'The approved recovery script did not report success')
+        observed = { run_exit: status.exitstatus, recovery_script_succeeded: true, settings_restored: true,
+                     public_https_restored: true }
       else
         # Retain the injected project rule until an independent observer
         # verifies the fallback at its registered deadline.
@@ -168,14 +184,14 @@ def run09_trial(scratch, phase)
         observed = { run_exit: status.exitstatus, public_https_restored: true }
       end
     end
-    if phase == 'approved'
+    # The link comes back on its own after 40 seconds. This stale rule keeps
+    # HTTPS closed until the approved recovery script, or in the control the
+    # independent fallback, has removed it.
+    VMFaults.with_fault('recovery-residue', seconds: 250) do |residue|
       exercise.call
-    else
-      # Keep recovery necessary after the independent link worker restores
-      # the NIC. Only the no-approval control needs this remaining fault.
-      VMFaults.with_fault('recovery-residue', seconds: 250) { exercise.call }
+      check(residue.restore.fetch('removed_before_rollback') == true, "#{phase}: the recovery left the stale firewall rule")
     end
-    observed
+    observed.merge(stale_rule_removed: true)
   ensure
     if pid
       cli_case_kill(pid)
@@ -194,4 +210,67 @@ def case_run_09(scratch)
   lifecycle_wait(id, 'start-control', 30)
   control = run09_trial(scratch, 'control')
   { approved: approved, no_authorization: control }
+end
+
+# One request to the site that `run` probes by default.
+def run18_probe(*options, limit:)
+  out, _, status = Open3.capture3('/usr/bin/curl', '--disable', '--noproxy', '*', '--ipv4', '--silent', *options,
+                                  '--max-time', limit.to_s, '--output', File::NULL, '--write-out', '%{time_total}',
+                                  'https://www.apple.com/')
+  { exit: status.exitstatus, seconds: Float(out) }
+end
+
+# A slow network is not an outage (DESIGN §89.7). `run` used to give the whole
+# page four seconds and then recover, which disconnected the VPN and switched
+# the proxy and exit protection off.
+def case_run_18(scratch)
+  ready = File.join(scratch, 'armed')
+  release = File.join(scratch, 'finish')
+  errors = File.join(scratch, 'run-errors')
+  with_proxy_fixture(scratch, sites: RELEASE_PROXY_SITES) do
+    release_proxy_and_exit_on
+    before = release_proxy_observation(scratch)
+    original = setting('general.approval_card')
+    started = Time.now.strftime('%Y-%m-%d %H:%M:%S')
+    # Without --probe: the default page is the one that took too long.
+    pid = Process.spawn(CLI, 'run', '--timeout', '60', '--max-offline', '120', '--',
+                        RUBY, '-e', RELEASE_GUARDED_CHILD, ready, release, out: File::NULL, err: errors)
+    begin
+      wait_until(10, 'The guarded child did not start') { File.file?(ready) }
+      cli('config', 'set', 'general.approval_card', original ? 'off' : 'on')
+      slow = VMFaults.with_fault('slow', seconds: 100, parameters: [1200, 0.0]) do |fault|
+        # Both have to hold, or this network would not tell the old probe
+        # from the present one.
+        page = run18_probe(limit: 4)
+        VMFaults.assert(page.fetch(:exit) == 28, "The whole page arrived within four seconds: #{page}")
+        headers = run18_probe('--head', limit: 8)
+        VMFaults.assert(headers.fetch(:exit).zero?, "The slow network was not usable: #{headers}")
+        File.write(release, '')
+        released = lifecycle_now
+        status = cli_case_wait_pid(pid, 45)
+        pid = nil
+        run_seconds = (lifecycle_now - released).round(2)
+        check(fault.restore.fetch('trigger') == 'requested', 'The network was no longer slow when run finished')
+        diagnostics = File.read(errors)
+        vm_fault_run_report(status.exitstatus, diagnostics, 23)
+        check(!diagnostics.include?('恢复网络'), 'run tried to recover a slow network')
+        { average_rtt_ms: fault.applied.fetch('average_rtt_ms'), whole_page: page, headers: headers,
+          run_exit: status.exitstatus, run_seconds: run_seconds }
+      end
+      check(setting('general.approval_card') == original, 'run did not roll the setting back')
+      actions = cli_case_diag_log_evidence(started, /action=config\.set source=cli result=ok/)
+      check(actions.fetch(:action_log_matches).positive?, 'The App log did not show the actions of this run')
+      recovery = cli_case_diag_log_evidence(started, /action=recover\b/)
+      check(recovery.fetch(:action_log_json_valid) && recovery.fetch(:action_log_matches).zero?,
+            'The App was asked to recover a slow network')
+      slow.merge(before: before, after: release_proxy_observation(scratch), recover_actions: 0)
+    ensure
+      if pid
+        cli_case_kill(pid)
+        Process.waitpid(pid)
+      end
+      # Protected sites keep the proxy's tunnel up, and the fixture waits for it to go.
+      Open3.capture3(CLI, 'egress', 'set', 'off')
+    end
+  end
 end

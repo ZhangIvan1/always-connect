@@ -20,6 +20,10 @@ DIRECT_MARKER = 'alwaysconnect-guest-direct-origin'.freeze
 DIRECT_EGRESS_DIR = '/Volumes/My Shared Files/output/EGR-04'.freeze
 EGRESS_PAUSE_DIR = '/Volumes/My Shared Files/output/EGR-06'.freeze
 EGRESS_UDP_DIR = '/Volumes/My Shared Files/output/EGR-08'.freeze
+# Cases that count every connection to the site's real address, one line each.
+DIRECT_COUNTERS = %w[EGR-22 PRX-22 PRX-23].map do |id|
+  "/Volumes/My Shared Files/output/#{id}/direct-connections"
+end.freeze
 TRACE_CONTROL = 'smoke-trace-country'.freeze
 TRACE_DELAY = 'smoke-trace-delay'.freeze
 TRACE_SILENT = 'silent'.freeze
@@ -294,7 +298,7 @@ def http_response(peer, directory, marker: MARKER)
       sleep delay if delay.positive?
       content_type = 'application/dns-message'
     else
-      data = directory && path == '/cdn-cgi/trace' ? "loc=ZZ\nip=#{ADDRESS}\n" : "#{marker}\n"
+      data = directory && path == '/cdn-cgi/trace' ? "loc=CA\nip=#{ADDRESS}\n" : "#{marker}\n"
       content_type = 'text/plain'
     end
     peer.write("HTTP/1.1 200 OK\r\nContent-Type: #{content_type}\r\nContent-Length: #{data.bytesize}\r\n\r\n")
@@ -416,7 +420,7 @@ def socks_proxy_auth(peer, methods, directory, auth)
 end
 
 def socks_request(peer, tls_port, directory, auth: nil, egress_udp_origin: nil)
-  return if File.exist?(File.join(directory, 'proxy-down'))
+  return record_proxy_refusal(directory) if File.exist?(File.join(directory, 'proxy-down'))
 
   version, count = read_exact(peer, 2).unpack('CC')
   return unless version == 5
@@ -456,10 +460,17 @@ def socks_request(peer, tls_port, directory, auth: nil, egress_udp_origin: nil)
 end
 
 def record_proxy_request(directory, transport, host, port, silent_since: nil)
-  record = { transport: transport, host: host, port: port }
+  record = { transport: transport, host: host, port: port, at: Process.clock_gettime(Process::CLOCK_MONOTONIC) }
   record[:silent_since] = silent_since if silent_since
   File.open(File.join(directory, 'proxy-requests.jsonl'), 'a') do |events|
     events.write(JSON.generate(record) + "\n")
+  end
+end
+
+# A stopped proxy hangs up without a word. Its log still shows that it was asked.
+def record_proxy_refusal(directory)
+  File.open(File.join(directory, 'proxy-refusals.jsonl'), 'a') do |events|
+    events.write(JSON.generate(at: Process.clock_gettime(Process::CLOCK_MONOTONIC)) + "\n")
   end
 end
 
@@ -477,7 +488,7 @@ def http_connect(peer, tls_port, directory, auth: nil)
 
   host = target[1]
   port = target[2].to_i
-  return unless port == 443 && [HOST, ADDRESS, 'example.com'].include?(host)
+  return unless port == 443 && [HOST, EGRESS_OTHER_HOST, ADDRESS, 'example.com'].include?(host)
 
   authorization = nil
   40.times do
@@ -704,7 +715,7 @@ def run_system_dns
   server = activate_fixture_socket(UDPSocket, 'TestDNS')
   directory = ARGV[2]
   baseline = JSON.parse(ARGV.fetch(1))
-  allowed = %w[www.apple.com example.org vm-cstp.example]
+  allowed = %w[www.apple.com example.org vm-cstp.example vm-cstp-b.example]
   abort 'Expected IPv4 HTTPS baselines' unless baseline.keys.all? { |host| allowed.include?(host) } &&
                                                 baseline.values.all? { |address| IPAddr.new(address).ipv4? }
   records = baseline.merge(HOST => ADDRESS, EGRESS_OTHER_HOST => ADDRESS, 'example.com' => '203.0.113.32', 'vm-hysteria.example' => '127.0.0.1')
@@ -745,8 +756,7 @@ def run_direct_origin
 
   connections = ARGV[1]
   if connections
-    abort 'Expected the dedicated direct-origin counter' unless
-      connections == '/Volumes/My Shared Files/output/EGR-22/direct-connections'
+    abort 'Expected a dedicated direct-origin counter' unless DIRECT_COUNTERS.include?(connections)
     File.write(connections, '')
   end
   serve_https(listener, staged_certificate_context, marker: DIRECT_MARKER, connections: connections).join

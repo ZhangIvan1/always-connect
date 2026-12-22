@@ -166,6 +166,7 @@ impl Shared {
                     let networks: Vec<_> = n.iter().map(|x| x.trim().to_string())
                         .filter(|x| network_guard::is_cidr(x)).collect();
                     let changed = c.config.allow_networks != networks;
+                    if let Some(error) = self.guard.note_allow_networks(&networks) { network_guard::log(&error); }
                     c.reset_direct_retries();
                     c.config.allow_networks = networks;
                     self.sync_split_routes(&mut c);
@@ -500,6 +501,7 @@ impl Shared {
                     self.handle_approval_signal(c);
                 }
             }
+            Timer::HandBack => self.hand_back(c),
             Timer::ApprovalTimeout => {
                 crate::event_history::record(crate::event_history::Code::ApprovalTimeout, None, None);
                 // openconnect still waits: the request is the gateway's to
@@ -684,7 +686,7 @@ impl Shared {
                 return;
             }
         }
-        if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost {
+        if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost && !c.session_may_live() {
             // Cookie refused before any tunnel: drop it, password once.
             let _ = std::fs::remove_file(&c.config.cookie_store_path);
             if !c.cookie_fallback_used {

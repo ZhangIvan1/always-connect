@@ -10,7 +10,7 @@ from lifecycle_cases import (
     FALLBACK_RESETTING, FALLBACK_VERIFIED, GuestCaseFailure, SSH_ERRORS, SUPPORT,
     _anchor_count, _app_pid, _await_file, _await_reboot, _boot, _configured_routes, _expect_fallback_events,
     _fallback_clean, _file_absent, _guest_result, _guest_time, _host, _https, _idle_recovery_network,
-    _launch, _lease, _observe_detached_case, _open_app, _open_panel,
+    _launch, _lease, _observe_detached_case, _open_app, _open_panel, _product_failure,
     _require, _require_idle_recovery_network, _seed_hold_account,
 )
 from service_cases import _status
@@ -100,10 +100,11 @@ def case_prx_20(guest, output):
     _await_reboot(guest, boot)
     host.batch.write_report(trace, {"stage": "boot-changed-before-login", "before": before})
     _require(_anchor_count(guest) == 0, "The rebooted guest started with project firewall rules")
-    answer = guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail", "--ipv4",
-                        "--output", "/dev/null", "--write-out", "%{http_code}", "--max-time", "8",
-                        "--resolve", f"{host.GUEST_PROBE_HOST}:443:{public_address}",
-                        f"https://{host.GUEST_PROBE_HOST}/", capture_output=True, timeout=12)
+    with _product_failure("The guest did not reach public HTTPS before login"):
+        answer = guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail", "--ipv4",
+                            "--output", "/dev/null", "--write-out", "%{http_code}", "--max-time", "8",
+                            "--resolve", f"{host.GUEST_PROBE_HOST}:443:{public_address}",
+                            f"https://{host.GUEST_PROBE_HOST}/", capture_output=True, timeout=12)
     public_before_login = int(answer.stdout)
     _require(200 <= public_before_login < 400, "The guest did not reach public HTTPS before login")
     host.batch.write_report(trace, {"stage": "direct-before-login", "https_status": public_before_login})
@@ -155,7 +156,7 @@ def _synthetic_routes(rows):
 def _no_route_residue(guest, baseline, project_routes):
     rows = _routes(guest)
     return (not _synthetic_routes(rows) and not project_routes.intersection(rows - baseline)
-            and _file_absent(guest, f"{SUPPORT}/direct-routes"))
+            and all(_file_absent(guest, f"{SUPPORT}/{name}") for name in ("route-ledger", "route-state", "direct-routes")))
 
 
 def case_route_01(guest, output):
@@ -190,7 +191,7 @@ def case_route_01(guest, output):
             host.await_condition(15, f"Project routes or journal remained after {action}",
                                  lambda: _no_route_residue(guest, baseline, project_routes))
             observed[action] = {"project_routes_before": len(project_routes), "project_routes_after": 0,
-                                "journal_before": journal, "direct_routes_journal_after": False,
+                                "journal_before": journal, "route_journals_after": 0,
                                 "public_https_status": _https(guest)}
             host.batch.write_report(output / "route-observation.json", observed)
             if action == "quit":
@@ -233,7 +234,7 @@ def case_rcv_02(guest, output):
                 if _app_pid(guest) == old_app:
                     guest.root("/bin/kill", "-CONT", str(old_app))
             clean = _idle_recovery_network(guest)
-            _require_idle_recovery_network(guest, clean)
+            _require_idle_recovery_network(guest, clean, after_reset=True)
             _require(_no_route_residue(guest, baseline["routes_v4"], project_routes), "Standalone reset left project routes")
             _require(scutil(f"show {dns_key}\nquit\n") == "No such key", "Standalone reset left the stale DNS entry")
             after = _app_pid(guest)

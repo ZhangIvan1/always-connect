@@ -24,19 +24,38 @@ pub enum RetryClass {
     Unknown,
 }
 
+/// Why nothing opened through a proxy. `server_unreachable`: the proxy server
+/// itself gave no answer, as opposed to refusing the login or the site.
+#[derive(Debug)]
+pub struct Failure {
+    pub reason: String,
+    pub server_unreachable: bool,
+}
+
+impl<T: Into<String>> From<T> for Failure {
+    fn from(reason: T) -> Self { Self { reason: reason.into(), server_unreachable: false } }
+}
+
 struct ProxyError {
     category: QueryError,
     message: String,
     retry_class: RetryClass,
+    server_unreachable: bool,
 }
 
 impl ProxyError {
     fn new(category: QueryError, message: impl Into<String>) -> Self {
-        Self { category, message: message.into(), retry_class: RetryClass::Unknown }
+        Self::classified(category, RetryClass::Unknown, message)
     }
 
     fn classified(category: QueryError, retry_class: RetryClass, message: impl Into<String>) -> Self {
-        Self { category, message: message.into(), retry_class }
+        Self { category, message: message.into(), retry_class, server_unreachable: false }
+    }
+
+    fn unreachable(self) -> Self { Self { server_unreachable: true, ..self } }
+
+    fn failure(self) -> Failure {
+        Failure { reason: self.message, server_unreachable: self.server_unreachable }
     }
 }
 
@@ -134,9 +153,9 @@ pub(super) fn socks5_hello(stream: &mut (impl Read + Write), auth: Option<&(Stri
 }
 
 fn socks5_negotiate(stream: &mut (impl Read + Write), auth: Option<&(String, String)>) -> Result<(), ProxyError> {
-    write_all(stream, if auth.is_some() { &[5, 2, 0, 2] } else { &[5, 1, 0] })?;
     let mut choice = [0u8; 2];
-    read_exact(stream, &mut choice)?;
+    write_all(stream, if auth.is_some() { &[5, 2, 0, 2] } else { &[5, 1, 0] })
+        .and_then(|()| read_exact(stream, &mut choice)).map_err(ProxyError::unreachable)?;
     if choice[0] != 5 { return Err("对方不是 SOCKS5 代理".into()); }
     match (choice[1], auth) {
         (0, _) => Ok(()),
@@ -184,7 +203,9 @@ fn socks5_command(stream: &mut (impl Read + Write), command: u8, target: &Target
             7 | 8 => (QueryError::ConnectionRefused, RetryClass::Refused, "代理不支持这种请求"),
             _ => (QueryError::ServerFailure, RetryClass::Unknown, "代理报告连接失败"),
         };
-        return Err(ProxyError::classified(category, retry_class, message));
+        let error = ProxyError::classified(category, retry_class, message);
+        // The managed engine's own codes for its server (0x83, 0x84).
+        return Err(if matches!(head[1], 0x83 | 0x84) { error.unreachable() } else { error });
     }
     Ok(match head[3] {
         1 => {
@@ -283,7 +304,7 @@ fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) ->
     if addresses.iter().any(|a| matches!(a, SocketAddr::V4(v4) if is_fake(*v4.ip()) || super::tunnel::routes_address(*v4.ip()) == Some(true))) {
         return Err("代理地址本身命中了代理规则，请把它从规则里去掉".into());
     }
-    let mut last = ProxyError::new(QueryError::ServerFailure, format!("连不上代理 {}", server.label()));
+    let mut last = ProxyError::new(QueryError::ServerFailure, format!("连不上代理 {}", server.label())).unreachable();
     for address in addresses {
         let timeout = deadline.map_or(CONNECT_TIMEOUT, |end| CONNECT_TIMEOUT.min(end.saturating_duration_since(std::time::Instant::now())));
         if timeout.is_zero() { return Err(ProxyError::new(QueryError::Timeout, last.message)); }
@@ -295,10 +316,10 @@ fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) ->
                 return Ok(stream);
             }
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                last = ProxyError::new(QueryError::Timeout, format!("连接代理 {} 超时", server.label()));
+                last = ProxyError::new(QueryError::Timeout, format!("连接代理 {} 超时", server.label())).unreachable();
             }
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                last = ProxyError::new(QueryError::ConnectionRefused, format!("代理 {} 拒绝连接（没有在运行？）", server.label()));
+                last = ProxyError::new(QueryError::ConnectionRefused, format!("代理 {} 拒绝连接（没有在运行？）", server.label())).unreachable();
             }
             Err(_) => {}
         }
@@ -309,7 +330,7 @@ fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) ->
 /// Open `target:port` through `server`. Bytes already read past the
 /// proxy's answer come back with the stream.
 pub fn open_through(server: &Server, target: &Target, port: u16) -> Result<(TcpStream, Vec<u8>), String> {
-    open_through_classified(server, target, port).map_err(|(_, msg)| msg)
+    open_through_classified(server, target, port).map_err(|(_, failure)| failure.reason)
 }
 
 /// Like `open_through`, also returning the retry classification for managed
@@ -318,9 +339,9 @@ pub fn open_through_classified(
     server: &Server,
     target: &Target,
     port: u16,
-) -> Result<(TcpStream, Vec<u8>), (RetryClass, String)> {
-    let mut stream = connect_proxy_until(server, None).map_err(|e| (e.retry_class, e.message))?;
-    let early = handshake(&mut stream, server, target, port).map_err(|e| (e.retry_class, e.message))?;
+) -> Result<(TcpStream, Vec<u8>), (RetryClass, Failure)> {
+    let mut stream = connect_proxy_until(server, None).map_err(|e| (e.retry_class, e.failure()))?;
+    let early = handshake(&mut stream, server, target, port).map_err(|e| (e.retry_class, e.failure()))?;
     finish_handshake(&stream);
     Ok((stream, early))
 }
@@ -353,11 +374,11 @@ pub(super) fn open_dns_stream(server: &Server, target: &Target, port: u16,
 /// SOCKS5 UDP ASSOCIATE: the control connection (the association lives
 /// as long as it does) and a socket connected to the proxy's relay. A
 /// relay given as 0.0.0.0 / :: (common) means the proxy's own address.
-pub fn udp_associate(server: &Server) -> Result<(TcpStream, UdpSocket), String> {
+pub fn udp_associate(server: &Server) -> Result<(TcpStream, UdpSocket), Failure> {
     if server.kind != Kind::Socks5 { return Err("HTTP 代理不能转发 UDP".into()); }
-    let mut control = connect_proxy(server)?;
-    socks5_hello(&mut control, server.auth.as_ref())?;
-    let bound = socks5_request(&mut control, 3, &Target::Ip(Ipv4Addr::UNSPECIFIED), 0)?;
+    let mut control = connect_proxy_until(server, None).map_err(ProxyError::failure)?;
+    socks5_negotiate(&mut control, server.auth.as_ref()).map_err(ProxyError::failure)?;
+    let bound = socks5_command(&mut control, 3, &Target::Ip(Ipv4Addr::UNSPECIFIED), 0).map_err(ProxyError::failure)?;
     let proxy_ip = control.peer_addr().map_err(|e| format!("与代理通信出错（{e}）"))?.ip();
     let relay = match bound {
         Some(addr) if !addr.ip().is_unspecified() => addr,

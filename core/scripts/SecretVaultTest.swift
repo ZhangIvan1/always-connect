@@ -63,6 +63,14 @@ struct SecretVaultTest {
         _ = SecretVault.set("proxy@proxy-2", nil)
         check(vault?["proxy@proxy-2"] == nil && vault?["alice@account"] == "new", "removing one secret keeps the others")
 
+        // Opening the vault can ask for the keychain: not for nothing.
+        reads = 0
+        check(SecretVault.commit(["proxy@proxy-9": nil, "proxy-obfs@proxy-9": nil]) && reads == 0,
+              "removing secrets that were never stored does not open the vault")
+        check(SecretVault.commit(["proxy@proxy-9": "p9", "proxy-obfs@proxy-9": nil]) && vault?["proxy@proxy-9"] == "p9"
+              && SecretVault.commit(["proxy@proxy-9": nil]) && vault?["proxy@proxy-9"] == nil && vault?["alice@account"] == "new",
+              "stored ones are still removed")
+
         // A vault the user refused to open is never overwritten.
         refused = true
         let kept = vault
@@ -88,6 +96,39 @@ struct SecretVaultTest {
               "nothing stored: nothing read, no empty vault created")
         check(KeychainStore.save(server: KeychainStore.accountKey, username: "carol", password: "c") && vault == ["carol@account": "c"],
               "the first secret creates the vault")
+
+        // macOS asks whether this version may read an item. Until the person
+        // answers, any other look at the same item waits for it, and the App's
+        // main thread did too (§125.19).
+        let vaultItem = NSLock(), oldItem = NSLock()
+        let asked = DispatchSemaphore(value: 0), answer = DispatchSemaphore(value: 0)
+        func ask<T>(_ item: NSLock, _ value: () -> T) -> T { item.withLock { asked.signal(); answer.wait(); return value() } }
+        SecretVault.names = { vaultItem.withLock { (vault ?? [:]).keys.sorted() } }
+        SecretVault.hasLegacy = { server, username in oldItem.withLock { legacy["\(username)@\(server)"] != nil } }
+        let account = KeychainStore.accountKey
+        for old in [false, true] {
+            if old {
+                vault = nil
+                legacy = ["carol@account": "c"]
+                SecretVault.load = { .missing }
+                SecretVault.readLegacy = { server, username in ask(oldItem) { legacy["\(username)@\(server)"] } }
+            } else {
+                SecretVault.load = { ask(vaultItem) { .found(vault!) } }
+            }
+            var secret: String?, known = false
+            let read = DispatchSemaphore(value: 0), looked = DispatchSemaphore(value: 0)
+            Thread.detachNewThread { secret = KeychainStore.read(server: account, username: "carol", moveToVault: false); read.signal() }
+            asked.wait()
+            Thread.detachNewThread { known = KeychainStore.exists(server: account, username: "carol"); looked.signal() }
+            let kind = old ? "an older version's item" : "the vault"
+            check(looked.wait(timeout: .now() + 2) == .success && known, "the App does not wait for the question about \(kind)")
+            answer.signal()
+            read.wait()
+            check(secret == "c", "the answer still brings the secret from \(kind)")
+            vault = old ? nil : [:]
+            legacy = [:]
+            check(!KeychainStore.exists(server: account, username: "carol"), "afterwards the keychain is looked at again")
+        }
         print("FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }

@@ -40,6 +40,8 @@ struct State {
     commands: Vec<String>,
     removed_dns: Vec<String>,
     refuse: Option<String>,
+    /// Where a next hop leads while the physical network has no address.
+    astray: Option<String>,
 }
 
 struct Fake {
@@ -164,7 +166,7 @@ impl Kernel for Fake {
                     [gateway] => (
                         (*gateway).into(),
                         "UGHS".into(),
-                        state.physical.as_ref().unwrap().interface.clone(),
+                        state.astray.clone().unwrap_or_else(|| state.physical.as_ref().unwrap().interface.clone()),
                     ),
                     _ => return false,
                 };
@@ -258,6 +260,39 @@ fn reconnects_after_drop_on_a_new_network_and_rejects_a_late_hook() {
         .unwrap()
         .is_none());
     assert_eq!(fake.state.borrow().commands.len(), commands);
+}
+
+/// 2026-12-23, OWN-TUN-03 in a guest: the link was back and its address came a
+/// moment later. The gateway's route went into the tunnel and stayed there.
+#[test]
+fn a_gateway_route_that_went_into_the_tunnel_is_taken_back() {
+    let fixture = Fixture::new();
+    let kernel = Fake::new(&fixture);
+    kernel.connect(&fixture, kernel.tunnel("utun4", 7, "198.18.0.2")).unwrap();
+    let gateway = "203.0.113.5";
+    let follow = || {
+        fixture.owner(&kernel).reconcile(Desired::Follow {
+            tunnel: None,
+            path: Physical::parse("en0", "192.0.2.1"),
+            require_tunnel: false,
+        })
+    };
+    // The outage took the physical routes away.
+    kernel.state.borrow_mut().rows.remove(&(gateway.into(), None));
+    kernel.state.borrow_mut().astray = Some("utun4".into());
+    assert!(follow().is_err());
+    assert_eq!(kernel.row(gateway, None), None, "a route to the gateway was left inside the tunnel");
+    kernel.state.borrow_mut().astray = None;
+    assert!(follow().is_ok(), "the next look at the network puts it right");
+    assert_eq!(kernel.row(gateway, None).unwrap().2, "en0");
+
+    // One left there earlier goes as well, another program's does not.
+    kernel.put(gateway, None, "192.0.2.1", "UGHS", "utun4");
+    assert!(follow().is_ok());
+    assert_eq!(kernel.row(gateway, None).unwrap().2, "en0");
+    kernel.put(gateway, None, "198.51.100.9", "UGHS", "utun4");
+    assert!(follow().is_err());
+    assert_eq!(kernel.row(gateway, None).unwrap().0, "198.51.100.9");
 }
 
 #[test]

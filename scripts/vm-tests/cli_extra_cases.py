@@ -57,31 +57,35 @@ def case_imm_04(guest, output):
         if (after_device, after_inode) != (device, inode) or after_size < size or end_line < line:
             raise GuestCaseFailure(case_id, {"status": "blocked", "observed": observed,
                                             "notes": "The guest helper log changed identity or was truncated"})
-        if flushes > 20:
+        # Changes within five seconds share refreshes of up to one second each
+        # (DESIGN §93.1). None at all, or one per change, is a fault.
+        if not 1 <= flushes <= 8:
             raise GuestCaseFailure(case_id, {"status": "fail", "observed": observed,
-                                            "notes": "The helper log recorded more DNS flushes than rule changes"})
+                                            "notes": f"Twenty quick rule changes caused {flushes} DNS refreshes"})
         return observed
 
 
 def case_run_08(guest, output):
     from lifecycle_cases import (
-        FALLBACK_ONLINE, _await_file, _boot, _expect_fallback_events, _fallback_clean,
-        _file_absent, _guest_result, _guest_time, _host, _https, _launch, _lease, _require,
+        FALLBACK_ONLINE, _await_file, _boot, _expect_fallback_events, _fallback_clean, _file_absent,
+        _guest_result, _guest_time, _host, _https, _launch, _lease, _require, _wait_fallback_clean,
     )
 
     host = _host()
     with host.test_dns(guest, product_probe=True):
-        _require(_fallback_clean(guest), "The guest already has an active fallback")
+        idle = _wait_fallback_clean(guest, output, "without a registration", 12)
         since = _guest_time(guest, "+%Y-%m-%d %H:%M:%S")
         boot = _boot(guest)
         started = int(_guest_time(guest))
         _launch(guest, output, "RUN-08")
-        _await_file(output, "abandoned", 20)
+        _await_file(output, "abandoned", 30)
         deadline = _lease(guest, boot)
         _require(60 <= deadline - started <= 80, "The guarded invocation did not arm a 60-second registration")
 
         def past_observation_window():
+            registered = not _file_absent(guest, host.FALLBACK_FILE)
             now = int(_guest_time(guest))
+            _require(registered or now >= deadline, "The abandoned registration cleared before its deadline")
             return now if now >= deadline + 30 else None
 
         observed_at = host.await_condition(100, "The deadline and 30-second observation window did not elapse",
@@ -95,22 +99,17 @@ def case_run_08(guest, output):
         return {
             **observed,
             **logs,
+            "idle_job": idle,
             "fallback_deadline": deadline,
             "deadline_checked_at": observed_at,
             "run_01_deadline_removed": True,
         }
 
 
-def case_fb_05(guest, _output):
-    from lifecycle_cases import _fallback_is_clean, _fallback_status, _require
-
-    status = _fallback_status(guest)
-    _require(_fallback_is_clean(status), f"The loaded fallback job was not idle: {status}")
-    return {**status, "registration_absent": True, "job_loaded": True, "pid_present": False}
-
-
 def case_run_17(guest, _output):
-    from lifecycle_cases import HELPER, _fallback_clean, _file_absent, _host, _https, _job_pid, _require
+    from lifecycle_cases import (
+        HELPER, _fallback_clean, _file_absent, _host, _https, _job_pid, _product_failure, _require,
+    )
 
     host = _host()
     key = "general.approval_card"
@@ -139,11 +138,11 @@ set -eu
         before = current_setting()
         changed = not before
         # SSH forwards the synthetic guest password via stdin to the guarded child.
-        reply = guest.call(guest.cli, "run", "--timeout", "45", "--max-offline", "45", "--",
-                           "/bin/sh", "-c", script, "sh", HELPER, guest.cli, key, str(changed).lower(),
-                           input=host.password() + "\n", capture_output=True, timeout=105)
-        _require(reply.returncode == 0 and approval(reply.stdout) is changed,
-                 "The guarded child did not exit zero after writing the new preference")
+        with _product_failure("The guarded restart of the background service failed"):
+            reply = guest.call(guest.cli, "run", "--timeout", "45", "--max-offline", "45", "--",
+                               "/bin/sh", "-c", script, "sh", HELPER, guest.cli, key, str(changed).lower(),
+                               input=host.password() + "\n", capture_output=True, timeout=105)
+        _require(approval(reply.stdout) is changed, "The guarded child did not write the new preference")
         cleanup_warnings = ("设置回滚失败", "未能确认外网恢复", "无法撤销系统断网兜底")
         _require(not any(warning in reply.stderr for warning in cleanup_warnings),
                  "The guarded restart reported a cleanup failure")

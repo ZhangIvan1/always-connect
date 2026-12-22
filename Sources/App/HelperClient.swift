@@ -627,7 +627,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             "networkHeld": networkHeld, "helperUnresponsive": helperUnresponsive,
             "onDemandPaused": onDemandPaused, "onDemandRuleName": onDemandRuleName ?? "",
             "helperUpdatePending": helperUpdatePending, "drops": dropHistory.count,
-            "proxyOnlyRunning": proxyOnlyRunning,
+            "proxyOnlyRunning": proxyOnlyRunning, "proxyOnlyError": proxyOnlyError ?? "",
             "lastDropId": lastDrop?.id.uuidString ?? "", "lastDropSignature": Self.dropSignature(lastDrop),
         ]
         json["gatewayTrustFailed"] = gatewayTrustFailed
@@ -656,6 +656,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         onDemandRuleName = json["onDemandRuleName"] as? String
         helperUpdatePending = json["helperUpdatePending"] as? Bool ?? false
         proxyOnlyRunning = json["proxyOnlyRunning"] as? Bool ?? false
+        proxyOnlyError = (json["proxyOnlyError"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         splitWarning = json["splitWarning"] as? String
         gatewayTrustFailed = json["gatewayTrustFailed"] as? Bool ?? false
         loginProtectionNotice = json["loginProtectionNotice"] as? String

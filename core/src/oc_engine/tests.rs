@@ -48,6 +48,16 @@ fn a_direct_network_another_owner_holds_does_not_hold_the_proxies_back() {
 }
 
 #[test]
+fn the_router_is_asked_when_no_gateway_address_is_known() {
+    let gateway = Ipv4Addr::new(203, 0, 113, 10);
+    let router = Ipv4Addr::new(192, 0, 2, 1);
+    assert_eq!(path_probe_target(Some(gateway), Some(router)), Some((gateway, true)));
+    assert_eq!(path_probe_target(Some(gateway), None), Some((gateway, true)));
+    assert_eq!(path_probe_target(None, Some(router)), Some((router, false)));
+    assert_eq!(path_probe_target(None, None), None);
+}
+
+#[test]
 fn a_failed_gateway_probe_with_the_router_unresolved_says_the_router_is_lost() {
     // 2026-12-18 (§116): the router stopped answering ARP, every relay
     // handshake timed out and the panel only said the connection ended
@@ -63,7 +73,7 @@ fn a_failed_gateway_probe_with_the_router_unresolved_says_the_router_is_lost() {
     {
         let mut c = engine.shared.core.lock().unwrap();
         c.path_probe = Some(7);
-        engine.shared.path_probed(&mut c, 7, false, true);
+        engine.shared.path_probed(&mut c, 7, Some(false), true);
         assert!(c.router_lost);
         assert_eq!(c.last_error.as_deref(), Some(LOGIN_NO_ROUTER));
         assert_eq!(details.lock().unwrap().last().map(String::as_str), Some(LOGIN_NO_ROUTER));
@@ -71,14 +81,23 @@ fn a_failed_gateway_probe_with_the_router_unresolved_says_the_router_is_lost() {
         assert_eq!(login_exit_detail(c.router_lost, Some(LOGIN_UNREACHABLE)), LOGIN_NO_ROUTER);
         // A gateway that is silent behind a working router stays as before.
         c.path_probe = Some(8);
-        engine.shared.path_probed(&mut c, 8, false, false);
+        engine.shared.path_probed(&mut c, 8, Some(false), false);
         assert!(!c.router_lost);
         assert_eq!(login_exit_detail(c.router_lost, None), LOGIN_NO_TUNNEL);
         assert_eq!(login_exit_detail(c.router_lost, Some(LOGIN_UNREACHABLE)), LOGIN_UNREACHABLE);
+        // No gateway address was known, so only the router was asked: a lost
+        // one is named just the same, and nothing is claimed about the gateway.
+        c.path_probe = Some(10);
+        engine.shared.path_probed(&mut c, 10, None, true);
+        assert_eq!(login_exit_detail(c.router_lost, None), LOGIN_NO_ROUTER);
+        assert_eq!(c.last_probe_reachable, Some(false), "the gateway's last answer stands");
+        c.path_probe = Some(11);
+        engine.shared.path_probed(&mut c, 11, None, false);
+        assert_eq!(login_exit_detail(c.router_lost, None), LOGIN_NO_TUNNEL);
         // Once the tunnel exists, an old probe result says nothing.
         c.hook_fired = true;
         c.path_probe = Some(9);
-        engine.shared.path_probed(&mut c, 9, false, true);
+        engine.shared.path_probed(&mut c, 9, Some(false), true);
         assert!(!c.router_lost);
     }
     engine.stop(false, false);
@@ -169,17 +188,17 @@ fn routes_a_previous_network_left_in_front_of_the_gateway_and_dns_are_repaired()
     {
         let mut c = engine.shared.core.lock().unwrap();
         c.path_probe = Some(7);
-        engine.shared.path_probed(&mut c, 6, false, false);
+        engine.shared.path_probed(&mut c, 6, Some(false), false);
         assert!(kernel.lock().unwrap().contains_key("203.0.113.77"), "a stale probe result is ignored");
-        engine.shared.path_probed(&mut c, 7, false, false);
+        engine.shared.path_probed(&mut c, 7, Some(false), false);
         assert!(!kernel.lock().unwrap().contains_key("203.0.113.77"), "an unreachable gateway sweeps every dead route");
         assert_eq!(kernel.lock().unwrap()["203.0.113.78"].0, "198.51.100.1", "live routes stay");
         kernel.lock().unwrap().insert("203.0.113.79".into(), ("192.0.2.1".into(), "UGHS"));
         c.path_probe = Some(8);
-        engine.shared.path_probed(&mut c, 8, false, false);
+        engine.shared.path_probed(&mut c, 8, Some(false), false);
         assert!(kernel.lock().unwrap().contains_key("203.0.113.79"), "at most one sweep a minute");
         c.path_probe = Some(9);
-        engine.shared.path_probed(&mut c, 9, true, false);
+        engine.shared.path_probed(&mut c, 9, Some(true), false);
         assert!(c.path_probe.is_none());
     }
     engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();

@@ -809,6 +809,12 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         guard relay != nil, let parameters = activeParameters else { return false }
         startEngine(server: parameters[0], group: parameters[1], username: parameters[2],
                     password: parameters[3], parameters: parameters) { _ in }
+        // Told before the App hears that its change is saved: with the old
+        // tunnel still in its books it would call the new rules active
+        // while nothing enforces them yet (§125.11).
+        lastStateCode = SessionDriverClient.State.connecting.rawValue
+        lastDetail = "starting"
+        push(state: lastStateCode, detail: lastDetail)
         return true
     }
 

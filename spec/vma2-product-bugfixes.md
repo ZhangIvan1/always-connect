@@ -5,7 +5,7 @@
 背景：[PR #147](https://github.com/weiazm/always-connect/pull/147)（`VMA-2`）在签名 macOS 26.6.2 来宾实跑 10 条高危 P1 用例后，直接暴露出三类真实产品缺陷（已在源码中逐行核实根因）：
 1. **`DROP-10`**：自建连接首连封网（`holding`，尚无 `oc_engine` 实例）期间修改放行网段（如增加 `203.0.113.0/24`），设置已保存，但 5 秒后仍未写入当前生效的 PF 防火墙锚点，违反「规则和开关改了就立即生效」硬规则。
 2. **`DIAG-06`**：自建连接首连封网（`holding`，`self.engine == nil && self.proxyOnly == nil`）期间运行一键体检，`HelperDaemon.runLeakCheck` 落入 `ac_cisco_network_check()`，而该函数只读取 Cisco `kill_switch` 状态，导致体检漏报全部正在生效的断线保护规则（`protection_rows: []`）。
-3. **`DROP-11` / `OWN-01` / `OWN-03` / `OFF-01`（及既有 `cases_observability.rb` 绕路）**：断线保护关闭时向不可达端点发起自建连接（或连接中 `openconnect` 被杀、无物理网暂停重连），随后执行 `disconnect` 时，迟迟无法在 12–15 秒内回到 `disconnected` / `direct` 状态，且 `OWN-01` 首次连接失败后 `status.last_error` 的可见性与快速断开收敛存在缺陷。
+3. **`DROP-11` / `OWN-01`（后来并入 `DROP-11`）/ `OWN-03` / `OFF-01`（及既有 `cases_observability.rb` 绕路）**：断线保护关闭时向不可达端点发起自建连接（或连接中 `openconnect` 被杀、无物理网暂停重连），随后执行 `disconnect` 时，迟迟无法在 12–15 秒内回到 `disconnected` / `direct` 状态，且 `OWN-01` 首次连接失败后 `status.last_error` 的可见性与快速断开收敛存在缺陷。
 
 ---
 
@@ -59,16 +59,16 @@
 
 ---
 
-### 3. 预建连/失败/断网态下 `disconnect` 快速收敛到 `direct` 并暴露失败原因（修复 `DROP-11` / `OWN-01` / `OWN-03` / `OFF-01`）
+### 3. 预建连/失败/断网态下 `disconnect` 快速收敛到 `direct` 并暴露失败原因（修复 `DROP-11` / `OWN-03` / `OFF-01`）
 
 **根因定位**：
 - **预建连态断开过慢**：`Sources/App/HelperClient+Connection.swift` 的 `disconnect()` 无条件调用 `retire(relay)` 把 `CertificateRelay` 继续保活 6 秒；同时 `core/src/oc_engine/lifecycle.rs` 的 `stop()` 对尚未建起隧道（`!c.hook_fired && c.tunnel_if.is_none()`）的 `openconnect` 仍发 `SIGTERM` 后等满 8.0 秒才 `SIGKILL`。当端点不可达或 `openconnect` 阻塞在握手/重试时，手动 `disconnect` 很容易拖过 12–15 秒导致 `wait --until direct` 超时。
 - **断开收敛与状态同步**：核对 `HelperClient+Connection.swift`、`HelperDaemon.swift` 与 `core/src/oc_engine/lifecycle.rs` 在以下场景调用 `disconnect` 时的完整时序：
-  1. `drop-protection off` 且端点不可达（`DROP-11`、`OWN-01`）；
+  1. `drop-protection off` 且端点不可达（`DROP-11`）；
   2. `openconnect` 正在连接或刚被 `kill -9`（`OWN-03`）；
   3. 无物理网络 `link-down` 暂停重试期间（`OFF-01`）；
   4. 排查并修复任何导致 `HelperClient` 停留在 `connecting`/`reconnecting`、`preparingEngine` 未清、或 `oc_engine` 等待子进程/管道/路由核验超过几秒才发出 `Terminal::StoppedManual` 的卡点。
-- **首次失败原因可见性（`OWN-01`）**：核对当自建连接（断线保护关）连向不可达测试端点首次退出（`child exited without connect hook`）时，`oc_engine` 推送的 `detail` 与 `HelperClient.lastError` 是否及时填充到 `alwaysconnect status --json` 的 `last_error`（非 `null`、非 `"状态未知"`），避免用户和 `OWN-01` 看到空错误。
+- **首次失败原因可见性（`DROP-11`）**：核对当自建连接（断线保护关）连向不可达测试端点首次退出（`child exited without connect hook`）时，`oc_engine` 推送的 `detail` 与 `HelperClient.lastError` 是否及时填充到 `alwaysconnect status --json` 的 `last_error`（非 `null`、非 `"状态未知"`），避免用户和 `DROP-11` 看到空错误。
 
 **具体改动**：
 1. **Rust 侧（`core/src/oc_engine/lifecycle.rs`）**：

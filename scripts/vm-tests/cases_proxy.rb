@@ -217,17 +217,16 @@ rescue StandardError
 end
 
 def case_egr_11(scratch)
-  vm_case_proxy_fixture(scratch) do |fixture|
+  vm_case_proxy_fixture(scratch, sites: [PROXY_RULE, "full:#{EGRESS_OTHER_HOST}"]) do
     vm_proxy_on
     target = address_after_rule_change(PROXY_HOST, synthetic: true)
     affected = fixture_stream(scratch, PROXY_HOST, target)
-    unchanged = guest_tcp('127.0.0.1', fixture.fetch('http'), 3)
+    unchanged = vm_proxied_control(scratch)
     vm_proxy_request(affected, PROXY_HOST)
-    vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
 
     vm_egress_enable(vm_egress_rule)
     check(stream_ended?(affected), 'The connection to the now-protected target remained open')
-    vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
+    vm_proxy_request(unchanged, EGRESS_OTHER_HOST)
 
     # The stock origin reports a location outside this rule's allowed set.
     # Require a new verdict after opening the new protected connection.
@@ -237,7 +236,7 @@ def case_egr_11(scratch)
     after = vm_egress_level('partial')
     alerts = after.fetch('alerts')
     check(alerts.size == 1 && alerts.first.fetch('rule').is_a?(Integer), 'No exit rule recorded the new blocked connection')
-    vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
+    vm_proxy_request(unchanged, EGRESS_OTHER_HOST)
     { protected_stream: 'closed', before_level: before.fetch('level'), after_level: after.fetch('level'),
       rule_id: alerts.first.fetch('rule'), new_protected_connection: denied, same_control_stream_responses: 3 }
   ensure
@@ -245,6 +244,17 @@ def case_egr_11(scratch)
     unchanged&.close
     vm_egress_set_rules
   end
+end
+
+# An established connection to a second proxied site. A change that does not
+# concern it must leave it alone, although the product carries it.
+def vm_proxied_control(scratch)
+  stream = fixture_stream(scratch, EGRESS_OTHER_HOST, address_after_rule_change(EGRESS_OTHER_HOST, synthetic: true))
+  vm_proxy_request(stream, EGRESS_OTHER_HOST)
+  stream
+rescue StandardError
+  stream&.close
+  raise
 end
 
 def vm_egress_rule
@@ -382,7 +392,7 @@ def vm_hysteria_transport(scratch)
     udp_port = origin.addr[1]
     File.write(File.join(scratch, 'hysteria-udp-origin-port'), udp_port.to_s)
     vm_with_hysteria_fixture(scratch, udp_port: udp_port) do |fixture, address|
-      path = block_given? ? yield(address) : {}
+      path = yield(address)
       https_exit = vm_proxy_https(scratch, HYSTERIA_TARGET, address, port: fixture.fetch('tls'))
       reply = UDPSocket.open do |udp|
         probe = "fixture-datagram-#{SecureRandom.hex(8)}"
@@ -404,10 +414,6 @@ def vm_hysteria_transport(scratch)
                  origin_udp_datagrams: 1, udp_reply: reply)
     end
   end
-end
-
-def case_hy_01(scratch)
-  vm_hysteria_transport(scratch)
 end
 
 def vm_hysteria_synthetic_address
@@ -555,22 +561,15 @@ def case_imm_02(scratch)
 end
 
 def case_imm_01(scratch)
-  vm_case_proxy_fixture(scratch) do |fixture|
+  # What happens to connections opened before the proxy needs a real server on
+  # the physical network (DESIGN §93.2 leaves lo0 alone): PUB-07 checks both
+  # the affected and the unaffected one.
+  vm_case_proxy_fixture(scratch) do
     explicit = vm_proxy_fixture_ip(PROXY_HOST, VM_PROXY_DIRECT_IP)
-    # The direct origin lives on lo0, which DESIGN §93.2 leaves alone, so the
-    # reset of an old direct connection is checked against a real server in
-    # PUB-07. A separate loopback origin serves the unmatched site's control stream.
-    unchanged = guest_tcp('127.0.0.1', fixture.fetch('http'), 3)
-    vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
-
     vm_proxy_on
     after = address_after_rule_change(PROXY_HOST, synthetic: true)
-    vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
     https_exit = vm_proxy_https(scratch, PROXY_HOST, after)
-    { cached_address: explicit, resolved_address: after.to_s, old_direct_tcp: 'PUB-07',
-      same_direct_control_responses: 2, proxied_https_exit: https_exit }
-  ensure
-    unchanged&.close
+    { cached_address: explicit, resolved_address: after.to_s, proxied_https_exit: https_exit }
   end
 end
 
@@ -587,7 +586,7 @@ end
 
 def vm_reroute_step(scratch, key, value, from, unchanged, synthetic:)
   affected = vm_reroute_stream(scratch, from)
-  vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
+  vm_proxy_request(unchanged, EGRESS_OTHER_HOST)
   proxy_config(key, value)
   to = address_after_rule_change(PROXY_HOST, synthetic: synthetic).to_s
   check(synthetic || to == VM_PROXY_DIRECT_IP, 'Rule change did not restore the staged direct address')
@@ -596,7 +595,7 @@ def vm_reroute_step(scratch, key, value, from, unchanged, synthetic:)
   # checks that half against a real server.
   relayed = SYNTHETIC.include?(IPAddr.new(from))
   check(stream_ended?(affected), "Established proxied connection survived #{key} change") if relayed
-  vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
+  vm_proxy_request(unchanged, EGRESS_OTHER_HOST)
   vm_reroute_stream(scratch, to).close
   [to, { before: from, after: to, old_tcp: relayed ? 'closed' : 'PUB-08', same_control_stream_responses: 2 }]
 ensure
@@ -606,9 +605,14 @@ end
 def case_imm_03(scratch)
   other = ['full:vm-unmatched.example']
   vm_case_proxy_fixture(scratch, sites: other) do |fixture|
+    vm_proxy_settings(scratch) do |settings|
+      settings.fetch('proxyRoutes') << { id: SecureRandom.uuid, name: 'VM alternate HTTP', kind: 'http',
+                                        host: '127.0.0.1', port: fixture.fetch('http_proxy'),
+                                        sites: ["full:#{EGRESS_OTHER_HOST}"], enabled: true }
+    end
     vm_proxy_on
     direct = vm_proxy_fixture_ip(PROXY_HOST, VM_PROXY_DIRECT_IP)
-    unchanged = guest_tcp('127.0.0.1', fixture.fetch('http'), 3)
+    unchanged = vm_proxied_control(scratch)
     rules = other + [PROXY_RULE]
     proxied, added = vm_reroute_step(scratch, 'proxy.rules', rules, direct, unchanged, synthetic: true)
     direct, removed = vm_reroute_step(scratch, 'proxy.rules', other, proxied, unchanged, synthetic: false)
@@ -619,7 +623,7 @@ def case_imm_03(scratch)
     proxy_config('proxy.exceptions', [])
     proxied = address_after_rule_change(PROXY_HOST, synthetic: true).to_s
     old = vm_reroute_stream(scratch, proxied)
-    vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
+    vm_proxy_request(unchanged, EGRESS_OTHER_HOST)
     before = vm_proxy_dns_queries(scratch).size
     proxy_config('proxy.dns', { primary: '192.0.2.53' })
     after, dns = Timeout.timeout(2) do
@@ -632,7 +636,7 @@ def case_imm_03(scratch)
       end
     end
     check(stream_ended?(old), 'Established connection retained its old DNS route')
-    vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
+    vm_proxy_request(unchanged, EGRESS_OTHER_HOST)
     vm_reroute_stream(scratch, after).close
     { added: added, removed: removed, excepted: excepted,
       dns: { before: proxied, after: after, peer: dns.fetch('peer'), old_tcp: 'closed', same_control_stream_responses: 2 } }
@@ -696,5 +700,5 @@ def case_egr_15(scratch)
   end
 end
 
-public :case_prx_12, :case_hy_01, :case_hy_02, :case_hy_06, :case_egr_11, :case_egr_15,
+public :case_prx_12, :case_hy_02, :case_hy_06, :case_egr_11, :case_egr_15,
        :case_imm_01, :case_imm_02, :case_imm_03, :case_imm_06

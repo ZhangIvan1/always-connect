@@ -37,7 +37,7 @@ class ScopeTests(unittest.TestCase):
             "scripts/vm-tests/mock_cstp_gateway.py": {"own-tunnel", "protection", "network-faults"},
             "core/src/route_owner.rs": {"reroute", "utun", "protection"},
             "Sources/Helper/DirectRoutes.swift": {"reroute", "utun", "protection"},
-            "core/src/control/run.rs": {"cli-run"},
+            "core/src/control/run.rs": {"cli-run", "fallback"},
             "Sources/App/ControlServer.swift": {"cli-run"},
             "docs/cli-actions.txt": {"cli-run"},
             "core/src/config_share/parse.rs": {"sharing-diag", "diagnostics"},

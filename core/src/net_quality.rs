@@ -339,7 +339,12 @@ fn evaluate(w: &Window, req: &Request, router_found: bool) -> Verdict {
             (Some("local"), "本机网络不通".into(), Some("路由器没有回应".into()),
              Some("检查 Wi-Fi 是否连着、网线是否插好。".into()), network_action("打开 Wi-Fi 设置"))
         } else {
-            let lead = format!("到路由器要 {m} ms，正常应在 10 ms 内。");
+            let lead = if ls.median.is_some_and(|m| m > LOCAL_SLOW_MEDIAN) {
+                format!("到路由器要 {m} ms，正常应在 10 ms 内。")
+            } else {
+                // The usual answer is quick: single ones made the link slow.
+                format!("到路由器时快时慢：最近 {} 次里有 {} 次超过 {LOCAL_SPIKE} ms 或没回应。", ls.n, ls.spikes)
+            };
             let fix = if req.wired {
                 "检查网线和交换机。".to_string()
             } else {

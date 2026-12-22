@@ -38,6 +38,9 @@ public def case_run_08(scratch)
   lifecycle_require_host(id)
   cli_case_direct
   check(smoke_run_snapshots.empty?, 'An earlier run left a rollback snapshot')
+  # A run that ends normally cancels its registration. Its deadline passes
+  # while the host watches the abandoned one, and has to pass in silence.
+  case_run_01(scratch)
   cli_case_abandon_run(scratch)
   abandoned = cli_case_abandon_snapshot
   lifecycle_mark(id, 'abandoned')

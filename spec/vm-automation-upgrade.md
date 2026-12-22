@@ -75,7 +75,7 @@
 - **`protection`（5 条）**：
   - `DROP-10`（holding 时 `config set` 增加放行网段 `203.0.113.0/24`，5 秒后核对锚点规则包含该网段，删除后再核对不再包含，且期间无重新连接）
   - `DROP-11`（`drop-protection off` 后向不可达测试端点发起自建连接等其失败，全程公网 HTTPS 可达且项目锚点为空）
-  - `OWN-01`（断线保护关，向不可达测试端点发起自建连接，等 `status` 给出失败原因后 `disconnect`，确认状态回 `disconnected`、无 `openconnect` 进程残留、`/Library/Application Support/AlwaysConnect/direct-routes` 不存在）
+  - `OWN-01`（后来并入 `DROP-11`；断线保护关，向不可达测试端点发起自建连接，等 `status` 给出失败原因后 `disconnect`，确认状态回 `disconnected`、无 `openconnect` 进程残留、`/Library/Application Support/AlwaysConnect/direct-routes` 不存在）
   - `OWN-03`（断线保护关，连接测试端点期间 `sudo kill -9 openconnect` 循环 3 次，确认无孤儿进程、重试有退避且每分钟不超设计次数、最后 `disconnect` 后状态与进程干净）
   - `DIAG-06`（holding 时记录锚点规则与 `config export --snapshot`，执行 `checkup --json` 后再次核对：体检报告拦截规则已加载，且前后规则与设置完全一致）
 - **`network-faults`（4 条）**：

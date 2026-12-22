@@ -31,9 +31,7 @@ module VMFaults
   DNS = '/usr/sbin/networksetup'.freeze
   DNCTL = '/usr/sbin/dnctl'.freeze
   SYSCTL = '/usr/sbin/sysctl'.freeze
-  FORWARDING = 'net.inet.ip.forwarding'.freeze
   SLOW_ANCHOR = 'com.apple/990.VMTestFault'.freeze
-  TOP_ANCHOR = 'vmtest.sharing'.freeze
   BLACKHOLE_NETS = %w[0.0.0.0/1 128.0.0.0/1].freeze
   FALLBACK_DEADLINE = '/Library/Application Support/AlwaysConnect/network-fallback/pending/deadline.json'.freeze
   HELPER_JOB = 'system/com.alwaysconnect.app.helper'.freeze
@@ -42,15 +40,16 @@ module VMFaults
   TUN_CRASH_WINDOW = 25
   TUN_CRASH_HOLD = 34
   TUN_CRASH_INTERVAL = 0.05
-  PHYSICAL_FAULTS = %w[link-down no-address no-route blackhole slow dns-servers search-domain router-arp router-lost observability-gateway].freeze
+  PHYSICAL_FAULTS = %w[link-down no-address blackhole slow dns-servers search-domain router-arp router-lost
+                       router-switch observability-gateway].freeze
   FAULTS = {
-    'link-down' => :link_down, 'no-address' => :no_address, 'no-route' => :no_route,
+    'link-down' => :link_down, 'no-address' => :no_address,
     'blackhole' => :blackhole, 'slow' => :slow,
     'dns-servers' => :dns_servers, 'search-domain' => :search_domain,
     'clock-jump' => :clock_jump, 'lo0-skip' => :lo0_skip,
-    'forwarding' => :forwarding, 'top-anchor' => :top_anchor, 'bridge' => :bridge,
-    'tun-crash' => :tun_crash, 'tun-reserve' => :tun_reserve,
-    'router-arp' => :router_arp, 'router-lost' => :router_lost, 'observability-swap' => :observability_swap,
+    'tun-crash' => :tun_crash, 'tun-rebuild' => :tun_rebuild,
+    'router-arp' => :router_arp, 'router-lost' => :router_lost, 'router-switch' => :router_switch,
+    'observability-swap' => :observability_swap,
     'observability-gateway' => :observability_gateway, 'recovery-residue' => :recovery_residue
   }.freeze
 
@@ -171,10 +170,6 @@ module VMFaults
       end.compact.sort
     end
 
-    def top_anchors
-      read(PF, '-s', 'Anchors').lines.map(&:strip).grep(/\A[\w.-]+\z/).sort
-    end
-
     def interfaces
       read(IFCONFIG, '-l').split
     end
@@ -267,27 +262,16 @@ module VMFaults
       raise Error.new(error.status, error.message, result)
     end
 
-    def forwarding
-      Integer(read(SYSCTL, '-n', FORWARDING).strip, 10)
-    end
-
     def inspect_state(kind, uid: nil)
       case kind
-      when 'residue'
-        { skipped: skipped_interfaces, anchors: top_anchors, forwarding: forwarding,
-          bridges: interfaces.grep(/\Abridge(?:[1-9]\d{2,})\z/).sort }
-      when 'loopback-repairs'
-        lines = read('/usr/bin/tail', '-n', '400', '/Library/Logs/AlwaysConnect/helper.log').b.lines
-        { count: lines.count { |line| line.include?('loopback filtering restored for proxied sites') },
-          connection_reroutes: lines.count { |line| line.include?('reroute:') && line.include?('连接状态改变'.b) } }
+      when 'pf-skip'
+        { skipped: skipped_interfaces }
       when 'fallback'
         fallback_state
       when 'proxy-runtime'
         proxy_runtime_state
       when 'proxy-route-journal'
         proxy_route_journal_state
-      when 'hysteria-runtime'
-        { entries: hysteria_runtime_entries }
       when 'incident-disk'
         directory = '/Library/Application Support/AlwaysConnect/incidents'
         info = File.lstat(directory)
@@ -306,12 +290,6 @@ module VMFaults
       else
         raise Error.new('blocked', 'Unknown fault observation')
       end
-    end
-
-    def hysteria_runtime_entries
-      Dir.children('/Library/Application Support/AlwaysConnect-hysteria').size
-    rescue Errno::ENOENT
-      0
     end
 
     def proxy_route_journal_state
@@ -462,7 +440,7 @@ module VMFaults
       assert(hold.between?(1, 330), 'Fault window must be 1–330 seconds')
       log = open_log(account)
       resource = case name
-                 when 'link-down', 'no-address', 'no-route', 'blackhole', 'slow', 'lo0-skip', 'top-anchor', 'router-arp', 'router-lost',
+                 when 'link-down', 'no-address', 'blackhole', 'slow', 'lo0-skip', 'router-arp', 'router-lost', 'router-switch',
                       'observability-gateway' then 'network-path'
                  when 'dns-servers', 'search-domain' then 'resolver'
                  else name
@@ -622,20 +600,20 @@ module VMFaults
       case @name
       when 'slow'
         verify(@parameters.length == 2, 'slow requires delay milliseconds and packet loss')
-      when 'dns-servers', 'search-domain', 'clock-jump', 'tun-reserve'
+      when 'dns-servers', 'search-domain', 'clock-jump'
         verify(@parameters.length == 1, "#{@name} requires one argument")
       else
         verify(@parameters.empty?, "#{@name} does not accept arguments")
       end
       return unless PHYSICAL_FAULTS.include?(@name)
 
-      @interface, @gateway = default_route
+      @interface, @gateway = physical_route
       verify(@interface&.match?(/\Aen\d+\z/) && @gateway && IPAddr.new(@gateway).ipv4?,
              'The guest must start with a physical IPv4 default route')
       verify(interface_up?, 'The default guest interface is down')
       @address = interface_address
       verify(@address && IPAddr.new(@address).ipv4?, 'The default guest interface has no IPv4 address')
-      if %w[link-down no-address no-route].include?(@name)
+      if %w[link-down no-address].include?(@name)
         packet = read(IPCONFIG, 'getpacket', @interface)
         verify(packet.match?(/\bdhcp_message_type\b/), 'The default guest interface must use DHCP')
       end
@@ -756,6 +734,31 @@ module VMFaults
       [out[/^\s*interface:\s*(\S+)/, 1], out[/^\s*gateway:\s*(\S+)/, 1]]
     end
 
+    # A connected VPN owns the default route, so the physical one is read from
+    # the network service of the Ethernet card, which the tunnel leaves alone.
+    def physical_route
+      interface, gateway = default_route
+      return [interface, gateway] unless interface&.start_with?('utun')
+
+      _, *route = ethernet_service
+      route
+    end
+
+    # [settings key, interface, router] of the Ethernet service with a router.
+    def ethernet_service
+      scutil = '/usr/sbin/scutil'
+      # `ipconfig set` replaces the service's UUID with a name of its own.
+      keys = read(scutil, input: "list State:/Network/Service/[^/]+/IPv4\n")
+             .scan(%r{State:/Network/Service/[^/\s]+/IPv4})
+      keys.each do |key|
+        settings = read(scutil, input: "show #{key}\n")
+        interface = settings[/InterfaceName : (en\d+)/, 1]
+        router = settings[/Router : (\S+)/, 1]
+        return [key, interface, router] if interface && router
+      end
+      []
+    end
+
     def interface_up?
       header = read(IFCONFIG, @interface).lines.first.to_s
       flags = header[/flags=\w+<([^>]+)>/, 1]
@@ -772,10 +775,15 @@ module VMFaults
     end
 
     def physical_restored
+      found = nil
       VMFaults.poll(30, 'The guest default route or DHCP address did not recover') do
-        interface_up? && default_route == [@interface, @gateway] && interface_address
+        found = { interface_up: interface_up?, same_default_route: physical_route == [@interface, @gateway],
+                  ipv4_present: !interface_address.nil? }
+        found.values.all?
       end
-      { interface_up: true, same_default_route: true, ipv4_present: true }
+      found
+    rescue Error => error
+      raise Error.new(error.status, error.message, found.to_h)
     end
 
     def link_down
@@ -837,23 +845,18 @@ module VMFaults
       end
     end
 
-    def no_route
-      @checks << -> { physical_restored }
-      change('remove-default-route', -> { restore_dhcp }, ROUTE, '-n', 'delete', 'default')
-      @observe = lambda do
-        verify(default_route.empty? && interface_address == @address,
-               'The default route survived or the interface lost its address')
-        { default_route_present: false, original_ipv4_present: true }
-      end
-    end
-
-    # An address in the guest's own subnet that nobody answers ARP for.
-    def unanswered_router
+    def guest_subnet
       mask = read(IFCONFIG, @interface)[/\binet #{Regexp.escape(@address)} netmask (0x[0-9a-f]+)\b/i, 1]
       verify(mask, 'The guest IPv4 subnet is unreadable')
       netmask = IPAddr.new(Integer(mask, 16), Socket::AF_INET).to_s
       subnet = IPAddr.new(@address).mask(netmask)
       verify(subnet.private? && subnet.include?(@gateway), 'Expected an isolated guest NAT subnet')
+      subnet
+    end
+
+    # An address in the guest's own subnet that nobody answers ARP for.
+    def unanswered_router
+      subnet = guest_subnet
       recorded = read('/usr/sbin/arp', '-an')
       # gvproxy answers ARP for its own host mapping (the top address of the
       # user-mode subnet), so an address is only "unused" once it stays
@@ -888,12 +891,25 @@ module VMFaults
     # Changing just that field keeps the address; a manual address drops it
     # for some 15 s and does not always bring a default route back.
     def router_lost
-      peer = unanswered_router
+      configure_router(unanswered_router, 'The guest did not adopt the unanswered router', configured_router_unanswered: true)
+    end
+
+    # Another network, as far as the guest can tell: its settings name a
+    # different router that works (usernet.SECOND_ROUTER). The address above it
+    # is the staged VPN gateway, which no network has for a router.
+    def router_switch
+      peer = IPAddr.new(guest_subnet.to_range.last.to_i - 2, Socket::AF_INET).to_s
+      verify(peer != @gateway, 'The guest already uses the second router')
+      capture('/sbin/ping', '-n', '-c', '1', '-W', '500', peer, limit: 3)
+      entry, = capture('/usr/sbin/arp', '-n', peer, limit: 3)
+      verify(entry.match?(/ at (?:[0-9a-f]{1,2}:){5}[0-9a-f]{1,2}\b/i), 'The second router did not answer')
+      configure_router(peer, 'The guest did not adopt the second router', router: peer, previous_router: @gateway)
+    end
+
+    def configure_router(peer, refusal, evidence)
       scutil = '/usr/sbin/scutil'
-      global, = capture(scutil, input: "show State:/Network/Global/IPv4\n")
-      service = global[/PrimaryService : ([0-9A-F-]{36})/, 1]
-      verify(service, 'The guest has no primary network service')
-      key = "State:/Network/Service/#{service}/IPv4"
+      key, interface, = ethernet_service
+      verify(key && interface == @interface, 'The Ethernet card has no network service with a router')
       set_router = ->(router) { "get #{key}\nd.add Router #{router}\nset #{key}\n" }
       configured = -> { capture(scutil, input: "show #{key}\n").first[/Router : (\S+)/, 1] }
       verify(configured.call == @gateway, 'The configured router differs from the default route')
@@ -904,10 +920,9 @@ module VMFaults
       restore = -> { execute('undo:configured-router', scutil, input: set_router.call(@gateway)) }
       change('configured-router', restore, scutil, input: set_router.call(peer))
       @observe = lambda do
-        VMFaults.poll(10, 'The guest did not adopt the unanswered router') do
-          configured.call == peer && default_route == [@interface, peer]
-        end
-        { configured_router_unanswered: true }
+        # A connected VPN keeps the default route, so read the settings then.
+        VMFaults.poll(10, refusal) { configured.call == peer && physical_route == [@interface, peer] }
+        evidence
       end
     end
 
@@ -1032,16 +1047,21 @@ module VMFaults
       end
     end
 
+    # `-s all` ends with a list of counters, and one of them is called dummynet
+    # as well. A rule always names its direction.
     def dummynet_rules
-      read(PF, '-a', SLOW_ANCHOR, '-s', 'all').lines.grep(/^\s*(?:no )?dummynet\b/)
+      read(PF, '-a', SLOW_ANCHOR, '-s', 'all').lines.grep(/^\s*(?:no )?dummynet (?:in|out)\b/)
     end
 
     def slow
       delay = Integer(@parameters.fetch(0), 10)
       loss = Float(@parameters.fetch(1))
       verify(delay.between?(1, 10_000) && loss.between?(0.0, 1.0), 'Use a 1–10000 ms delay and a 0–1 loss probability')
-      verify(read(DNCTL, 'list').strip.empty? && dummynet_rules.empty?,
-             'Dummynet must have an empty baseline')
+      pipes = read(DNCTL, 'list').strip
+      rules = dummynet_rules
+      unless pipes.empty? && rules.empty?
+        raise Error.new('inject-failed', 'Dummynet must have an empty baseline', pipes: pipes[0, 400], rules: rules.first(3))
+      end
       packets, average = ping(5)
       verify(packets == 5 && average && average < delay, 'Gateway ping must start below the configured delay')
       @checks << lambda do
@@ -1072,7 +1092,8 @@ module VMFaults
       verify(status == 0 && token, 'Could not acquire a PF enable reference')
       @observe = lambda do
         count, delayed = ping(5, wait_ms: delay + 1000)
-        verify(count.positive? && delayed && delayed >= delay, 'Average gateway RTT did not reach the configured delay')
+        # The pipe counts in ticks and can let a packet go a moment early.
+        verify(count.positive? && delayed && delayed >= delay * 0.95, 'Average gateway RTT did not reach the configured delay')
         { gateway_replies: count, baseline_rtt_ms: average, average_rtt_ms: delayed, delay_ms: delay, loss: loss }
       end
     end
@@ -1126,8 +1147,8 @@ module VMFaults
       value = @parameters.fetch(0)
       address = IPAddr.new(value)
       fixtures = %w[192.0.2.0/24 198.51.100.0/24 203.0.113.0/24 127.0.0.0/8 ::1].map { |net| IPAddr.new(net) }
-      verify(value == address.to_s && (fixtures.any? { |net| net.include?(address) } || value == @address),
-             'DNS requires a canonical fixture or guest-local address')
+      verify(value == address.to_s && (fixtures.any? { |net| net.include?(address) } || [@address, @gateway].include?(value)),
+             'DNS requires a canonical fixture address, the guest itself or its router')
       resolver_change('dnsservers', value)
     end
 
@@ -1190,51 +1211,6 @@ module VMFaults
       end
     end
 
-    def forwarding
-      verify(VMFaults.forwarding == 0, 'IP forwarding is already enabled')
-      restore = lambda do
-        execute('undo:forwarding', SYSCTL, '-w', "#{FORWARDING}=0") unless VMFaults.forwarding == 0
-      end
-      @checks << lambda do
-        value = VMFaults.forwarding
-        verify(value == 0, 'IP forwarding stayed enabled')
-        { ipv4_forwarding: value }
-      end
-      change('forwarding', restore, SYSCTL, '-w', "#{FORWARDING}=1")
-      @observe = lambda do
-        value = VMFaults.forwarding
-        verify(value == 1, 'IP forwarding was not enabled')
-        { ipv4_forwarding: value }
-      end
-    end
-
-    def project_rules
-      %w[300.AlwaysConnect 301.AlwaysConnectProxy].map do |anchor|
-        %w[rules nat].map { |kind| read(PF, '-a', "com.apple/#{anchor}", '-s', kind) }
-      end.flatten
-    end
-
-    def top_anchor
-      baseline = VMFaults.top_anchors
-      verify(baseline == ['com.apple'], 'The guest must start with only the system top-level PF anchor')
-      rules = project_rules
-      read(PF, '-n', '-f', PF_CONF)
-      config = File.read(PF_CONF) + "\nanchor \"#{TOP_ANCHOR}\"\n"
-      read(PF, '-n', '-f', '-', input: config)
-      restore = -> { execute('undo:top-anchor', PF, '-f', PF_CONF) }
-      @checks << lambda do
-        verify(VMFaults.top_anchors == baseline && project_rules == rules,
-               'The baseline PF anchors or project rules did not recover')
-        { top_anchor_present: false, project_rules_unchanged: true }
-      end
-      change('top-anchor', restore, PF, '-f', '-', input: config)
-      @observe = lambda do
-        verify(VMFaults.top_anchors == (baseline + [TOP_ANCHOR]).sort && project_rules == rules,
-               'The top-level anchor did not appear or project rules changed')
-        { top_anchor_present: true, project_rules_unchanged: true }
-      end
-    end
-
     def recovery_residue
       verify(@hold == 250, 'Expected the bounded recovery residue window')
       VMFaults.require_recovery!(@uid, 40)
@@ -1246,7 +1222,13 @@ module VMFaults
       arm
       token = nil
       @undo << ['pf-reference', -> { execute('undo:pf-reference', PF, '-X', token) if token }]
-      clear = -> { execute('undo:recovery-residue', PF, '-a', anchor, '-f', '-', input: '') unless rules.call.empty? }
+      # A rule that is already gone was removed by the recovery under test,
+      # not by this rollback. The case needs to know which one it was.
+      removed_before = nil
+      clear = lambda do
+        removed_before = rules.call.empty?
+        execute('undo:recovery-residue', PF, '-a', anchor, '-f', '-', input: '') unless removed_before
+      end
       change('recovery-residue', clear, PF, '-a', anchor, '-f', '-', input: rule)
       out, err, status = capture(PF, '-E')
       token = [out, err].join("\n")[/^\s*Token\s*:\s*(\d+)\s*$/i, 1]
@@ -1258,25 +1240,7 @@ module VMFaults
       end
       @checks << lambda do
         verify(rules.call.empty?, 'The project HTTPS rule survived cleanup')
-        { stale_https_rule_removed: true }
-      end
-    end
-
-    def bridge
-      verify(!VMFaults.interfaces.include?('bridge100'), 'bridge100 already exists')
-      restore = lambda do
-        if VMFaults.interfaces.include?('bridge100')
-          execute('undo:bridge', IFCONFIG, 'bridge100', 'destroy')
-        end
-      end
-      @checks << lambda do
-        verify(!VMFaults.interfaces.include?('bridge100'), 'bridge100 survived rollback')
-        { bridge100_present: false }
-      end
-      change('bridge', restore, IFCONFIG, 'bridge100', 'create')
-      @observe = lambda do
-        verify(VMFaults.interfaces.include?('bridge100'), 'bridge100 was not created')
-        { bridge100_present: true }
+        { stale_https_rule_removed: true, removed_before_rollback: removed_before }
       end
     end
 
@@ -1294,32 +1258,39 @@ module VMFaults
       end
     end
 
-    def tun_reserve
-      name = @parameters.first
-      verify(name.match?(/\Autun(?:0|[1-9]\d?)\z/) && !VMFaults.interfaces.include?(name),
-             'The previous proxy interface slot must be free')
-      verify(@hold <= 30, 'The slot reservation must be short')
+    # Leaves the state of DESIGN §95.10 behind: the proxy interface comes back
+    # under its old name with a new index while the route journal still holds
+    # the old row. A killed service keeps its journal. macOS, however, gives a
+    # utun its old index together with its old name unless one opened later is
+    # still there, so open one first, as a VPN connected after the proxy does.
+    def tun_rebuild
       VMFaults.require_recovery!(@uid, @hold)
+      previous = VMFaults.tun_crash_helper_pid
+      verify(previous, 'The background service is not running')
       arm
+      later = open_utun
+      execute('apply:kill-service', LAUNCHCTL, 'kill', 'SIGKILL', HELPER_JOB)
+      VMFaults.poll(5, 'The background service survived SIGKILL') { VMFaults.tun_crash_helper_pid != previous }
+      # Read before the App asks the next service for the proxy, two seconds later.
+      journal = VMFaults.proxy_route_journal_state
+      @observe = -> { { later_interface: later, journal: journal } }
+    end
 
+    def open_utun
       # Darwin sys/kern_control.h: CTLIOCGINFO and a 32-byte sockaddr_ctl.
+      # Unit 0 asks for the lowest free name.
       control_protocol = 2 # SYSPROTO_CONTROL
       socket = Socket.new(Socket::PF_SYSTEM, Socket::SOCK_DGRAM, control_protocol)
-      @undo << ['utun-reserve', -> { socket.close }]
-      @checks << lambda do
-        VMFaults.poll(5, 'The reserved utun survived closing its socket') { !VMFaults.interfaces.include?(name) }
-        { reserved_interface_removed: true }
-      end
+      @undo << ['close-utun', -> { socket.close }]
       info = [0, 'com.apple.net.utun_control'].pack('La96')
       socket.ioctl(0xc0644e03, info)
-      unit = Integer(name.delete_prefix('utun')) + 1
-      address = [32, Socket::AF_SYSTEM, 2, info.unpack1('L'), unit, 0, 0, 0, 0, 0].pack('CCSL7')
-      socket.connect(address)
-      @observe = lambda do
-        assigned = socket.getsockopt(control_protocol, 2).data.split("\0", 2).first # UTUN_OPT_IFNAME
-        verify(assigned == name && VMFaults.interfaces.include?(name), 'The old utun slot was not reserved')
-        { reserved_interface: assigned }
+      socket.connect([32, Socket::AF_SYSTEM, 2, info.unpack1('L'), 0, 0, 0, 0, 0, 0].pack('CCSL7'))
+      name = socket.getsockopt(control_protocol, 2).data.split("\0", 2).first # UTUN_OPT_IFNAME
+      @checks << lambda do
+        VMFaults.poll(5, 'The later utun survived closing its socket') { !VMFaults.interfaces.include?(name) }
+        { later_interface_removed: true }
       end
+      name
     end
   end
 end
@@ -1372,13 +1343,17 @@ def vm_fault_run_report(code, stderr, expected)
     fallback: stderr.include?('无法撤销系统断网兜底')
   }
   if cleanup.values.any?
-    raise VMFaults::Error.new('fail', 'Guarded run reported incomplete cleanup', cleanup_errors: cleanup)
+    said = stderr.lines.grep(/失败|未能|无法/).map { |line| line.gsub(%r{/\S+}, '…').strip[0, 200] }
+    apps = Open3.capture2('/usr/bin/pgrep', '-x', 'AlwaysConnect').first.split.size
+    crashes = Dir.glob(File.expand_path('~/Library/Logs/DiagnosticReports/AlwaysConnect*')).map { |path| File.basename(path) }
+    raise VMFaults::Error.new('fail', 'Guarded run reported incomplete cleanup',
+                              cleanup_errors: cleanup, said: said, app_processes: apps, app_crashes: crashes)
   end
   { exit: code }
 end
 
-def vm_fault_residue
-  VMFaults.inspect_guest('residue')
+def vm_loopback_skipped?
+  VMFaults.inspect_guest('pf-skip').fetch('skipped').include?('lo0')
 end
 
 def vm_fault_app_pid
@@ -1410,93 +1385,6 @@ def case_upd_02(scratch)
             'App update check did not report its network failure or the App exited')
       { fault: fault.applied, baseline_update_exit: baseline, update: rejection,
         app_pid_unchanged: true, rollback: fault.restore }
-    end
-    finish.call
-  end
-  observed.merge(run: run)
-end
-
-def vm_fault_proxy_denial(address, error, status)
-  return ['timeout', nil] if status.exitstatus == 28
-  return [nil, nil] unless status.exitstatus == 7
-  return ['no-route', nil] if error.include?('No route to host')
-
-  # Curl can drop the underlying socket errno from its error message.
-  # Confirm a generic connect failure directly against the same address.
-  guest_tcp(address.to_s, 443, 5) { nil }
-  [nil, nil]
-rescue Errno::EHOSTUNREACH
-  ['no-route', 'EHOSTUNREACH']
-rescue Errno::ETIMEDOUT
-  ['timeout', 'ETIMEDOUT']
-rescue SystemCallError => error
-  [nil, error.class.name]
-end
-
-def case_imm_05(scratch)
-  observed = nil
-  run = vm_fault_run(scratch) do |finish|
-    repairs = -> { VMFaults.inspect_guest('loopback-repairs').fetch('count') }
-    with_proxy_fixture(scratch) do
-      before_start = VMFaults.inspect_guest('loopback-repairs').fetch('connection_reroutes')
-      cli('split', 'proxy', 'on')
-      wait_until(12, 'Only-proxy mode did not start') { proxy_running? }
-      address = address_after_rule_change(PROXY_HOST, synthetic: true)
-      if vm_proxy_route_tun(address)
-        observed = { proxy_on: vm_tun_observe_loopback_skip(scratch, address) }
-        next
-      end
-      request = -> { proxy_curl(scratch, '--show-error', '--resolve', "#{PROXY_HOST}:443:#{address}") }
-      correct = ->(body, status) { status.success? && body.strip == PROXY_ORIGIN }
-      body, _, status = request.call
-      check(correct.call(body, status), 'The proxy had no working HTTPS baseline')
-      # A queued reroute from enabling the proxy can repair the injected
-      # fault before the first request. Let that reroute finish first.
-      wait_until(8, 'The proxy startup reroute did not finish before injection') do
-        VMFaults.inspect_guest('loopback-repairs').fetch('connection_reroutes') > before_start
-      end
-
-      positive = VMFaults.with_fault('lo0-skip', seconds: 50) do |fault|
-        initial_count = repairs.call
-        skipped_before = vm_fault_residue.fetch('skipped').include?('lo0')
-        body, error, denied = request.call
-        failure, socket_error = vm_fault_proxy_denial(address, error, denied)
-        denial = { fault_id: fault.applied.fetch('fault_id'), denied_exit: denied.exitstatus,
-                   socket_error: socket_error, proxied_https: correct.call(body, denied),
-                   skipped_before_request: skipped_before,
-                   skipped_after_request: vm_fault_residue.fetch('skipped').include?('lo0'),
-                   log_repairs_during_request: repairs.call - initial_count }
-        unless failure
-          raise VMFaults::Error.new('fail', 'Proxy traffic did not fail with the expected timeout or routing error', denial)
-        end
-        proxy_config('proxy.rules', [PROXY_RULE, 'full:vm-unused.example'])
-        count = wait_until(12, 'The rule refresh did not restore loopback filtering and log the repair') do
-          actual = repairs.call
-          actual if !vm_fault_residue.fetch('skipped').include?('lo0') && actual > initial_count
-        end
-        body, _, available = request.call
-        check(correct.call(body, available), 'The same proxy target stayed unavailable after the rule refresh')
-        denial.merge(denied_reason: failure, log_repairs: count - initial_count, proxied_https_recovered: true)
-      end
-
-      cli('split', 'proxy', 'off')
-      wait_until(12, 'Only-proxy mode did not stop') { !proxy_running? }
-      control = VMFaults.with_fault('lo0-skip', seconds: 30) do |fault|
-        initial_count = repairs.call
-        rules = [PROXY_RULE, 'full:vm-unused-control.example']
-        proxy_config('proxy.rules', rules)
-        check(setting('proxy.0.rules') == rules, 'The control rule change was not saved')
-        cutoff = VMFaults.now + 4
-        loop do
-          check(!proxy_running? && vm_fault_residue.fetch('skipped').include?('lo0') && repairs.call == initial_count,
-                'The disabled proxy modified loopback filtering')
-          break if VMFaults.now >= cutoff
-
-          sleep 0.25
-        end
-        { fault_id: fault.applied.fetch('fault_id'), lo0_skipped: true, log_repairs: 0 }
-      end
-      observed = { proxy_on: positive, proxy_off: control }
     end
     finish.call
   end

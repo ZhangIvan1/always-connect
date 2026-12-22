@@ -24,6 +24,7 @@ struct PanelView: View {
     /// no network, keychain or connection state.
     var preview: PanelPreview?
     @State private var showConfirmDisconnect = false
+    private static let disconnectQuestion = "disconnect"
     @State private var servers = ProfileStore.loadServers()
     @State private var selectedServer = ProfileStore.loadProfile().server
     @State private var protectionOn = ProfileStore.loadAppSettings().isDropProtectionOn
@@ -57,7 +58,115 @@ struct PanelView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            // On a small screen only what lies between the switches and the
+            // toolbar scrolls: the ways out are always in reach (§24.6).
             controlCard
+            ScrollViewReader { scroll in
+                ScrollView(.vertical) {
+                    details.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                // With a mouse macOS always shows scroll bars: one stood here even
+                // when everything fitted, and pushed the right edge out of the panel.
+                .scrollIndicators(.never)
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: showConfirmDisconnect) {
+                    if showConfirmDisconnect { scroll.scrollTo(Self.disconnectQuestion, anchor: .center) }
+                }
+            }
+            networkResetConfirm
+            Divider()
+            // One quiet toolbar row: Settings (server, account, network),
+            // diagnostics, the way back to the direct network (always
+            // there, §24.6), quit.
+            HStack(spacing: 0) {
+                PanelToolButton(title: "设置", symbol: "gearshape") {
+                    onOpenSettings(nil)
+                }
+                .help("服务器地址、账号、断线保护等")
+                PanelToolButton(title: "诊断包", symbol: "square.and.arrow.down") {
+                    DiagnosticsExporter.export(manager: manager)
+                }
+                .help("导出诊断信息（不含密码与账号）")
+                PanelToolButton(title: resettingNetwork ? "恢复中…" : "恢复网络",
+                                symbol: "arrow.uturn.backward.circle") {
+                    showConfirmReset = true
+                }
+                .disabled(resettingNetwork)
+                .help("上不了网、被 AlwaysConnect 卡住时：断开 Cisco，清掉 AlwaysConnect 改过的路由、DNS 和防火墙设置，回到直连")
+                Spacer(minLength: 0)
+                // Quit = VPN off, direct network, nothing of ours left
+                // running (DESIGN.md §21.5); confirm only when that
+                // actually ends a connection.
+                PanelToolButton(title: "退出", symbol: "power") {
+                    if manager.switchIsOn {
+                        showConfirmQuit = true
+                    } else {
+                        ActionDispatcher.ui("app.quit")
+                    }
+                }
+                .help("断开 Cisco、恢复直连网络，并退出 AlwaysConnect")
+            }
+            if showConfirmQuit {
+                HStack {
+                    Text("退出会断开 Cisco，网络恢复直连")
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("断开并退出") {
+                        showConfirmQuit = false
+                        ActionDispatcher.ui("app.quit")
+                    }
+                    Button("取消") { showConfirmQuit = false }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .frame(width: 340, alignment: .leading)
+        .toggleStyle(.always)
+        .onAppear {
+            if let preview {
+                speed.showPreview(preview.speed)
+                if let sample = preview.quality { quality.showPreview(sample) }
+                return
+            }
+            settings = ProfileStore.loadAppSettings()
+            proxyHealth.configure(settings.activeProxyRoutes)
+            manager.prepareGatewayWhileDirect()
+            // Also refreshes the split status (正在直连, proxied totals).
+            speed.start()
+            manager.refreshEgress()
+            quality.load(qualityInput)
+            checkHealth()
+            let active = manager.state != .disconnected
+            let proxyOnlyManagesDNS = manager.proxyOnlyRunning || manager.proxyOnlyWanted
+            DispatchQueue.global(qos: .userInitiated).async {
+                let found = NetworkNeighbors.notices(NetworkNeighbors.observe(
+                    oursActive: active, proxyOnlyManagesDNS: proxyOnlyManagesDNS))
+                DispatchQueue.main.async { neighbors = found }
+            }
+        }
+        .onReceive(proxyHealth.$keys.dropFirst()) { _ in
+            if preview == nil { settings = ProfileStore.loadAppSettings() }
+        }
+        .onReceive(ActionDispatcher.preferencesChanged) { _ in
+            guard preview == nil else { return }
+            settings = ProfileStore.loadAppSettings()
+            protectionOn = settings.isDropProtectionOn
+            siteCount = DirectSites.sites(settings).count
+            let profile = ProfileStore.loadProfile()
+            servers = profile.servers
+            selectedServer = profile.server
+        }
+        .onReceive(activityTimer) { _ in manager.expireGatewayPreparation() }
+        .onReceive(healthTimer) { _ in if preview == nil { checkHealth() } }
+        .onChange(of: manager.showsConnected) { quality.reset(); checkHealth() }
+        .onDisappear { speed.stop() }
+    }
+
+    /// Everything between the switches and the toolbar.
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 12) {
             if !manager.gatewayTrustFailed, manager.state != .disconnected, let notice = manager.loginProtectionNotice {
                 Label(notice, systemImage: "lock.shield").font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
@@ -94,6 +203,7 @@ struct PanelView: View {
                         showConfirmDisconnect = false
                     }
                 }
+                .id(Self.disconnectQuestion)
             }
             egressFollowUps
             if manager.showsConnected || manager.proxyOnlyRunning {
@@ -215,95 +325,7 @@ struct PanelView: View {
                 }
             }
             UpdateBanner(onOpen: onClose)
-            networkResetConfirm
-            Divider()
-            // One quiet toolbar row: Settings (server, account, network),
-            // diagnostics, the way back to the direct network (always
-            // there, §24.6), quit.
-            HStack(spacing: 0) {
-                PanelToolButton(title: "设置", symbol: "gearshape") {
-                    onOpenSettings(nil)
-                }
-                .help("服务器地址、账号、断线保护等")
-                PanelToolButton(title: "诊断包", symbol: "square.and.arrow.down") {
-                    DiagnosticsExporter.export(manager: manager)
-                }
-                .help("导出诊断信息（不含密码与账号）")
-                PanelToolButton(title: resettingNetwork ? "恢复中…" : "恢复网络",
-                                symbol: "arrow.uturn.backward.circle") {
-                    showConfirmReset = true
-                }
-                .disabled(resettingNetwork)
-                .help("上不了网、被 AlwaysConnect 卡住时：断开 Cisco，清掉 AlwaysConnect 改过的路由、DNS 和防火墙设置，回到直连")
-                Spacer(minLength: 0)
-                // Quit = VPN off, direct network, nothing of ours left
-                // running (DESIGN.md §21.5); confirm only when that
-                // actually ends a connection.
-                PanelToolButton(title: "退出", symbol: "power") {
-                    if manager.switchIsOn {
-                        showConfirmQuit = true
-                    } else {
-                        ActionDispatcher.ui("app.quit")
-                    }
-                }
-                .help("断开 Cisco、恢复直连网络，并退出 AlwaysConnect")
-            }
-            if showConfirmQuit {
-                HStack {
-                    Text("退出会断开 Cisco，网络恢复直连")
-                        .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button("断开并退出") {
-                        showConfirmQuit = false
-                        ActionDispatcher.ui("app.quit")
-                    }
-                    Button("取消") { showConfirmQuit = false }
-                }
-            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .frame(width: 340, alignment: .leading)
-        .toggleStyle(.always)
-        .onAppear {
-            if let preview {
-                speed.showPreview(preview.speed)
-                if let sample = preview.quality { quality.showPreview(sample) }
-                return
-            }
-            settings = ProfileStore.loadAppSettings()
-            proxyHealth.configure(settings.activeProxyRoutes)
-            manager.prepareGatewayWhileDirect()
-            // Also refreshes the split status (正在直连, proxied totals).
-            speed.start()
-            manager.refreshEgress()
-            quality.load(qualityInput)
-            checkHealth()
-            let active = manager.state != .disconnected
-            let proxyOnlyManagesDNS = manager.proxyOnlyRunning || manager.proxyOnlyWanted
-            DispatchQueue.global(qos: .userInitiated).async {
-                let found = NetworkNeighbors.notices(NetworkNeighbors.observe(
-                    oursActive: active, proxyOnlyManagesDNS: proxyOnlyManagesDNS))
-                DispatchQueue.main.async { neighbors = found }
-            }
-        }
-        .onReceive(proxyHealth.$keys.dropFirst()) { _ in
-            if preview == nil { settings = ProfileStore.loadAppSettings() }
-        }
-        .onReceive(ActionDispatcher.preferencesChanged) { _ in
-            guard preview == nil else { return }
-            settings = ProfileStore.loadAppSettings()
-            protectionOn = settings.isDropProtectionOn
-            siteCount = DirectSites.sites(settings).count
-            let profile = ProfileStore.loadProfile()
-            servers = profile.servers
-            selectedServer = profile.server
-        }
-        .onReceive(activityTimer) { _ in manager.expireGatewayPreparation() }
-        .onReceive(healthTimer) { _ in if preview == nil { checkHealth() } }
-        .onChange(of: manager.showsConnected) { quality.reset(); checkHealth() }
-        .onDisappear { speed.stop() }
     }
 
     /// The 代理 column: proxies are on for this connection, or (a change
@@ -441,7 +463,7 @@ struct PanelView: View {
             if manager.state == .disconnected && !red && manager.panelConnectionState == .disconnected && manager.loginProtectionNotice == nil {
                 return (manager.hasCredentials ? "Cisco 未连接" : header.subtitle, tint)
             }
-            return (header.look.headline + (header.subtitle.isEmpty ? "" : " · " + header.subtitle), tint)
+            return (StatusLook.line(header.look.headline, header.subtitle), tint)
         }()
         let serverName = servers.first { $0.target == selectedServer }?.name ?? (selectedServer.isEmpty ? "服务器" : selectedServer)
         let since = manager.connectedSince.map { "已连接 " + Self.duration(Date().timeIntervalSince($0)) }
@@ -592,12 +614,7 @@ struct PanelView: View {
             guard config.isActive else { return (config.enabled ? "关" : "已暂停", .secondary) }
             // Say 保护中 only while the service is enforcing it (§94.4): a
             // switch that is on is not proof.
-            if !manager.egressActiveNow {
-                if manager.state != .disconnected {
-                    return ("掉线中，断线保护在拦截", .secondary)
-                }
-                return ("未生效：" + (manager.proxyOnlyStartupWarning ?? "后台服务没有在执行"), .orange)
-            }
+            if let inactive = manager.egressInactive { return (inactive.text, inactive.warning ? .orange : .secondary) }
             guard let line = manager.egressLine, !manager.gatewayTrustFailed else {
                 return (activeCount > 0 ? "\(activeCount) 组保护中" : "开", .secondary)
             }
@@ -911,11 +928,10 @@ final class PanelController: NSObject, NSWindowDelegate {
         host.sizingOptions = .intrinsicContentSize
         host.onResize = { [weak self, weak host] in
             guard let self, let host, let panel = self.panel else { return }
-            let size = host.fittingSize
-            if abs(size.height - panel.frame.height) > 0.5 || abs(size.width - panel.frame.width) > 0.5 {
-                self.place(panel, size: size)
-            }
+            self.place(panel, size: host.fittingSize)
         }
+        // A window kept inside the screen wins over the content's height.
+        host.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(100), for: .vertical)
         host.translatesAutoresizingMaskIntoConstraints = false
         effect.addSubview(host)
         NSLayoutConstraint.activate([
@@ -938,19 +954,24 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Under the menu-bar icon, top edge fixed (the panel grows and
-    /// shrinks downwards as rows appear), kept on screen.
     private func place(_ panel: NSPanel, size: NSSize) {
         guard let button = anchor, let window = button.window else { return }
         let icon = window.convertToScreen(button.convert(button.bounds, to: nil))
-        let screen = window.screen ?? NSScreen.main
-        let bounds = screen?.visibleFrame ?? icon
-        var x = icon.midX - size.width / 2
-        x = min(max(x, bounds.minX + 6), bounds.maxX - size.width - 6)
-        let top = icon.minY - 4
-        let y = max(bounds.minY + 6, top - size.height)
-        panel.setFrame(NSRect(x: x.rounded(), y: y.rounded(),
-                              width: size.width, height: size.height), display: true)
+        let frame = Self.frame(size: size, under: icon, in: (window.screen ?? NSScreen.main)?.visibleFrame ?? icon)
+        let old = panel.frame
+        guard abs(frame.minX - old.minX) > 0.5 || abs(frame.minY - old.minY) > 0.5
+                || abs(frame.width - old.width) > 0.5 || abs(frame.height - old.height) > 0.5 else { return }
+        panel.setFrame(frame, display: true)
+    }
+
+    /// Under the menu-bar icon, top edge fixed (the panel grows and shrinks
+    /// downwards as rows appear) and never past the screen: what does not fit
+    /// scrolls inside.
+    static func frame(size: NSSize, under icon: NSRect, in bounds: NSRect) -> NSRect {
+        let x = min(max(icon.midX - size.width / 2, bounds.minX + 6), bounds.maxX - size.width - 6)
+        let top = min(icon.minY - 4, bounds.maxY)
+        let height = min(size.height, top - bounds.minY - 6)
+        return NSRect(x: x.rounded(), y: (top - height).rounded(), width: size.width, height: height)
     }
 
     func windowDidResignKey(_ notification: Notification) {

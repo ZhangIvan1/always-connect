@@ -165,6 +165,8 @@ impl Shared {
         c.auth_error = None;
         c.credential_sent_in_attempt = false;
         c.transport_error = None;
+        c.gateway_answered = false;
+        c.gave_back_in_login = false;
         c.tunnel_dns.clear();
         c.cstp_dns = Default::default();
         c.tunnel_lease = None;
@@ -251,6 +253,11 @@ impl Shared {
         let support = c.support();
         let mut cmd = Command::new(&executable);
         crate::reset_child_signals(&mut cmd);
+        // A process group of its own. launchd ends whatever a crashed daemon
+        // leaves in its group with SIGTERM, on which openconnect signs the
+        // session off: the login after it took another approval (§125.15). The
+        // next daemon ends it without that (HelperDaemon+ProcessCleanup).
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         cmd.args(&args)
             .env("LC_MESSAGES", "C")
             .env("LANGUAGE", "C")
@@ -409,6 +416,7 @@ impl Shared {
             self.reject_certificate(c, 0, true);
             return;
         }
+        if !c.hook_fired { c.note_gateway_answer(line); }
         let redacted = redact(line);
         if cstp_dns::transport_event(line) {
             let now = Instant::now();
@@ -432,6 +440,7 @@ impl Shared {
         if stdout && c.script_tun && c.hook_fired && !c.tunnel_retrying && !c.stop_requested && c.child_alive()
             && !c.recovery_suspended() && (line == cstp_dns::CONNECT_REQUEST || cstp_dns::is_retry_wait(line)) {
             self.begin_script_tun_reconnect(c);
+            self.tunnel_broke(c, false);
         }
         let negotiated = stdout && c.cstp_dns.observe(line);
         if negotiated { self.prepare_datagram(c); }

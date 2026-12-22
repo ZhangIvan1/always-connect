@@ -159,7 +159,13 @@ pub(crate) fn unreachable(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EHOSTUNREACH | libc::ENETUNREACH))
 }
 
+// What this thread asked for: tests have no daemon store to look into.
+#[cfg(test)]
+thread_local!(pub(crate) static REQUESTED: std::cell::RefCell<Vec<Reason>> = const { std::cell::RefCell::new(Vec::new()) });
+
 pub(crate) fn request(reason: Reason) {
+    #[cfg(test)]
+    REQUESTED.with_borrow_mut(|requested| requested.push(reason));
     let _ = start(reason);
 }
 

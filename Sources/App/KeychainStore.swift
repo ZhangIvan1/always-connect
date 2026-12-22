@@ -39,7 +39,7 @@ enum KeychainStore {
     /// check; read() only when actually connecting (DESIGN.md §21.12).
     static func exists(server: String, username: String) -> Bool {
         SecretVault.contains(name(server: server, username: username))
-            || SecretVault.hasLegacy(server, username)
+            || SecretVault.containsLegacy(server, username)
     }
 
     /// Returns nil when absent or unreadable; callers treat nil as "no
@@ -52,7 +52,7 @@ enum KeychainStore {
         case .found(let value): return value
         case .refused: return nil
         case .absent:
-            guard let old = SecretVault.readLegacy(server, username) else { return nil }
+            guard let old = SecretVault.lookupLegacy(server, username) else { return nil }
             // The old item stays: deleting it could ask once more. The
             // vault's copy is the one read from now on.
             if moveToVault { _ = SecretVault.set(key, old) }
@@ -168,6 +168,32 @@ enum KeychainStore {
     }
 }
 
+/// What was known of a keychain item when this process began to read it.
+/// macOS may ask the person first, and until they answer every other look at
+/// that item waits inside the Security framework. On the main thread that
+/// froze the App for as long as the question was open (§125.19).
+final class KeychainReads<Known> {
+    private let lock = NSLock()
+    private var open: [String: (known: Known, readers: Int)] = [:]
+
+    func look(_ item: String, _ query: () -> Known) -> Known {
+        if let known = lock.withLock({ open[item]?.known }) { return known }
+        return query()
+    }
+
+    func read<T>(_ item: String, known query: () -> Known, _ body: () -> T) -> T {
+        let known = look(item, query)
+        lock.withLock { open[item] = (known, (open[item]?.readers ?? 0) + 1) }
+        defer {
+            lock.withLock {
+                let left = (open[item]?.readers ?? 1) - 1
+                open[item] = left > 0 ? (known, left) : nil
+            }
+        }
+        return body()
+    }
+}
+
 /// The one keychain item for every secret (DESIGN.md §69.19). Read and
 /// written whole; the callers keep what they read for the run (§21.12),
 /// so a run reads it at most once per secret and a new version asks once.
@@ -182,16 +208,27 @@ enum SecretVault {
     static var readLegacy: (_ server: String, _ username: String) -> String? = KeychainStore.legacyRead
     static var hasLegacy: (_ server: String, _ username: String) -> Bool = KeychainStore.legacyExists
     private static let lock = NSLock()
+    private static let vaultReads = KeychainReads<[String]>()
+    private static let legacyReads = KeychainReads<Bool>()
 
     static func lookup(_ name: String) -> Lookup {
-        switch load() {
+        switch vaultReads.read("vault", known: names, load) {
         case .found(let all): return all[name].map { .found($0) } ?? .absent
         case .missing: return .absent
         case .refused: return .refused
         }
     }
 
-    static func contains(_ name: String) -> Bool { names().contains(name) }
+    static func contains(_ name: String) -> Bool { vaultReads.look("vault", names).contains(name) }
+
+    static func containsLegacy(_ server: String, _ username: String) -> Bool {
+        legacyReads.look(KeychainStore.name(server: server, username: username)) { hasLegacy(server, username) }
+    }
+
+    static func lookupLegacy(_ server: String, _ username: String) -> String? {
+        legacyReads.read(KeychainStore.name(server: server, username: username),
+                         known: { hasLegacy(server, username) }) { readLegacy(server, username) }
+    }
 
     /// nil removes. A vault that could not be read is never overwritten:
     /// that would lose the other secrets.
@@ -204,12 +241,20 @@ enum SecretVault {
     /// Returns false without modifying the vault if reading or saving fails.
     @discardableResult
     static func commit(_ changes: [String: String?]) -> Bool {
-        guard !changes.isEmpty else { return true }
         lock.lock()
         defer { lock.unlock() }
+        // Removing a secret that was never stored must not open the vault:
+        // that can ask the person for the keychain (a proxy without a
+        // password did, on every save). The names never ask.
+        var changes = changes
+        if changes.values.contains(nil) {
+            let stored = Set(vaultReads.look("vault", names))
+            changes = changes.filter { $0.value != nil || stored.contains($0.key) }
+        }
+        guard !changes.isEmpty else { return true }
         var all: [String: String]
         let exists: Bool
-        switch load() {
+        switch vaultReads.read("vault", known: names, load) {
         case .found(let current): all = current; exists = true
         case .missing: all = [:]; exists = false
         case .refused: return false
