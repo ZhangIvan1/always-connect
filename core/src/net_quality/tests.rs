@@ -176,6 +176,17 @@ fn wired_and_weak_signal_wording() {
     assert_eq!(v.advice.as_deref(), Some("到路由器要 85 ms，正常应在 10 ms 内。Wi-Fi 信号弱（-75 dBm），靠近路由器或插网线会好。"));
 }
 
+/// 2026-12-23, a guest on a busy Mac: "到路由器要 4 ms，正常应在 10 ms 内。检查网线和交换机。"
+#[test]
+fn a_link_with_outliers_is_not_blamed_for_a_quick_answer() {
+    let w = window(&[Some(4.0), Some(410.0), Some(3.0), None, Some(5.0)], &all(&[551.0, 540.0, 560.0]), &[]);
+    let mut req = vpn_wifi();
+    (req.vpn, req.wired, req.rssi) = (false, true, None);
+    let v = evaluate(&w, &req, true);
+    assert_eq!((v.root, v.headline.as_str(), v.local.text.as_str()), (Some("local"), "本机网络慢", "5 ms"));
+    assert_eq!(v.advice.as_deref(), Some("到路由器时快时慢：最近 5 次里有 2 次超过 200 ms 或没回应。检查网线和交换机。"));
+}
+
 #[test]
 fn proxy_only_uses_direct_sites_for_the_exit() {
     let w = window(&all(&[4.0, 3.0]), &all(&[38.0, 40.0]), &[]);
