@@ -4,6 +4,7 @@
 //! C ABI in [`ffi`] and keeps only thin Swift adapters for NetworkExtension,
 //! Keychain, and UI. Mirrors DESIGN.md v0.4 §4-§6.
 
+mod app_notice;
 pub mod backoff;
 pub(crate) mod child_io;
 pub mod cisco_client;

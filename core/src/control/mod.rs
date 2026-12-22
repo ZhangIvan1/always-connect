@@ -543,7 +543,7 @@ pub extern "C" fn ac_control_status_label(kind: *const c_char, text: *const c_ch
     let text = input(text).unwrap_or_default();
     match input(kind) {
         Some("version") => output(crate::diagnostics::version(&Value::from(text))),
-        Some("detail") => output(crate::diagnostics::detail(&Value::from(text))),
+        Some("detail") => output(crate::diagnostics::detail(&Value::from(text)).into_owned()),
         Some("own_login_failure") => crate::oc_engine::login_failure_detail(text)
             .map(output).unwrap_or(std::ptr::null_mut()),
         Some("egress_path") => {

@@ -1,5 +1,6 @@
 //! Build the public diagnostic report from fixed labels and bounded metadata.
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -804,12 +805,14 @@ fn engine(value: &Value) -> &'static str {
     }
 }
 
-pub(crate) fn detail(value: &Value) -> &'static str {
+pub(crate) fn detail(value: &Value) -> Cow<'static, str> {
     match value.as_str() {
-        Some("等待网络恢复") => "等待网络恢复",
+        Some("等待网络恢复") => "等待网络恢复".into(),
         other => {
             let text = other.unwrap_or("");
-            crate::oc_engine::login_failure_detail(text).unwrap_or_else(|| other_detail(text))
+            crate::oc_engine::login_failure_detail(text).map(Cow::Borrowed)
+                .or_else(|| crate::app_notice::known(text))
+                .unwrap_or_else(|| other_detail(text).into())
         }
     }
 }
