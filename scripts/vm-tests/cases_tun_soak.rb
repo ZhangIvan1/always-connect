@@ -1,4 +1,6 @@
-# The original socket must survive two 60-second product checks on each interface.
+# DESIGN §95.10: with the old interface's row still in the route journal, every
+# 60-second check of the product rebuilt the proxy interface and cut all proxied
+# connections. One connection has to outlive two of those checks.
 VM_TUN_SOAK_SECONDS = 130
 
 def vm_tun_soak_counters(address)
@@ -29,9 +31,13 @@ def vm_tun_soak_window(scratch, address, initial, evidence)
   started = vm_proxy_now
   next_checkup = started
   previous = initial
-  evidence.merge!(initial: initial, requests: 0, checkups: [])
+  evidence.merge!(requests: 0, checkups: [])
   loop do
-    vm_proxy_request(stream, PROXY_HOST)
+    begin
+      vm_proxy_request(stream, PROXY_HOST)
+    rescue StandardError => error
+      raise "The proxied connection was cut after #{(vm_proxy_now - started).round} s (#{safe_error(error.message)})"
+    end
     evidence[:requests] += 1
     now = vm_proxy_now
     current = vm_tun_soak_counters(address)
@@ -62,28 +68,32 @@ ensure
 end
 
 def case_tun_10(scratch)
-  observed = { before_rebuild: {}, after_rebuild: {} }
+  observed = {}
   vm_case_proxy_fixture(scratch) do
     vm_proxy_on
     address = address_after_rule_change(PROXY_HOST, synthetic: true)
-    original = vm_tun_soak_counters(address)
-    vm_tun_soak_window(scratch, address, original, observed.fetch(:before_rebuild))
+    vm_proxy_https(scratch, PROXY_HOST, address)
+    before = observed[:before] = vm_tun_soak_counters(address)
+    row = before.values_at(:name, :index)
+    vm_tun_soak_health(scratch, *row)
 
-    vm_proxy_off
-    old_name = original.fetch(:name)
-    wait_until(10, 'The old proxy interface did not go away') { !VMFaults.interfaces.include?(old_name) }
-    replacement = nil
-    VMFaults.with_fault('tun-reserve', seconds: 30, parameters: [old_name]) do |lease|
-      observed[:reservation] = lease.applied
-      vm_proxy_on
-      address = address_after_rule_change(PROXY_HOST, synthetic: true)
-      replacement = observed[:replacement] = vm_tun_soak_counters(address)
-      observed[:reservation_cleanup] = lease.restore
+    VMFaults.with_fault('tun-rebuild', seconds: 75) do |lease|
+      observed[:rebuild] = lease.applied
+      unless lease.applied.dig('journal', 'interfaces') == [row]
+        raise VMFaults::Error.new('inject-failed', 'The killed service did not leave its row in the route journal')
+      end
+      wait_until(40, 'Only-proxy mode did not come back after the service was killed') do
+        proxy_running? && vm_proxy_route_tun(address)
+      end
+      after = observed[:after] = vm_tun_soak_counters(address)
+      unless after[:name] == before[:name] && after[:index] != before[:index]
+        raise VMFaults::Error.new('inject-failed', 'The rebuilt proxy interface did not keep its name under a new index')
+      end
     end
-    if replacement[:index] == original[:index]
-      raise VMFaults::Error.new('inject-failed', 'The rebuilt proxy interface did not acquire a new kernel index', observed)
+    address = wait_until(10, 'The proxied site did not resolve after the service restart') do
+      system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
     end
-    vm_tun_soak_window(scratch, address, replacement, observed.fetch(:after_rebuild))
+    vm_tun_soak_window(scratch, address, observed.fetch(:after), observed[:window] = {})
   end
   observed
 rescue VMFaults::Error => error

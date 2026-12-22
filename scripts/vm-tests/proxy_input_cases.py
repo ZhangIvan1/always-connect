@@ -78,6 +78,7 @@ def _editor(guest, case_id, *, valid_link=None):
                 screen.click(*point)
                 time.sleep(0.07)
             screen.macro(value)
+            time.sleep(0.5)  # the text on the way there has its own hints
 
         screen_action(type_link)
 
@@ -96,12 +97,15 @@ def _editor(guest, case_id, *, valid_link=None):
         host.await_condition(25, "Proxy editor did not save the trimmed address", saved)
         result = {"valid_editor_submission": True}
     else:
+        # Only the hints use these words; 端口 and 密码 are also elsewhere in the
+        # editor. The two port links are apart, so that the hint of the one
+        # cannot pass for the hint of the other.
         invalid = (
-            ("socks5://127.0.0.1:0", "端口"),
-            ("socks5://127.0.0.1:65536", "端口"),
+            ("socks5://127.0.0.1:0", "之间的数字"),
             ("ftp://127.0.0.1:1080", "认不出代理类型"),
+            ("socks5://127.0.0.1:65536", "之间的数字"),
             ("http://:1080", "地址只能是"),
-            ("hy2://vm-proxy.example:443", "密码"),
+            ("hy2://vm-proxy.example:443", "还缺密码"),
         )
         for link, message in invalid:
             replace_link(link)
