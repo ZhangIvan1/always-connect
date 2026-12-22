@@ -67,7 +67,7 @@ def _apply_selection(ui):
             return
         with ui.screen() as screen:
             screen.scroll_down(round(screen.width * (x + width * 0.95)),
-                               round(screen.height * (y + height * 0.73)), -4)
+                               round(screen.height * (y + height * 0.73)), 4)
     raise RuntimeError("The edited DNS form did not show Apply")
 
 

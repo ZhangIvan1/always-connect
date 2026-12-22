@@ -214,7 +214,7 @@ class GuestUI:
 
     def scroll_to(self, label):
         x, y, width, height = self.settings_bounds
-        for ticks in (4,) * 8 + (-5,) * 10:
+        for ticks in (5,) * 10 + (-5,) * 12:
             matches = self.labels(label, self.settings_bounds)
             if matches:
                 return matches[0]
@@ -632,8 +632,12 @@ def _read_speed(ui):
 
 def _scroll_to_speeds(ui):
     """The panel stops at the edge of a screen this small and scrolls (§125.9).
-    The speeds are at the end of the part that scrolls."""
-    x, y, width, height = ui.window("menu-panel")
+    The speeds are at the end of the part that scrolls, and go out of sight
+    again when the network card above them has more to say."""
+    area = ui.window("menu-panel")
+    if area is None:
+        return
+    x, y, width, height = area
     with ui.screen() as screen:
         screen.scroll_down(round(screen.width * (x + width / 2)), round(screen.height * (y + height * 0.6)), 30)
         screen.move(round(screen.width * 0.25), round(screen.height * 0.5))
@@ -645,9 +649,15 @@ def case_trf_02(guest, output):
         _phase(guest, output, "idle-before")
         ui.answer_network_prompt()
         ui.panel()
-        _scroll_to_speeds(ui)
+
+        def first_reading():
+            rates = _read_speed(ui)
+            if rates is None:
+                _scroll_to_speeds(ui)
+            return rates
+
         idle = ui.expect("The panel did not report an idle proxy", lambda rates: (
-            rates if rates and rates["代理"] == 0 else None), read=lambda: _read_speed(ui))
+            rates if rates and rates["代理"] == 0 else None), seconds=25, read=first_reading)
         _ack(output, "idle-before")
         samples = []
 

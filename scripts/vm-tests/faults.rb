@@ -1343,7 +1343,11 @@ def vm_fault_run_report(code, stderr, expected)
     fallback: stderr.include?('无法撤销系统断网兜底')
   }
   if cleanup.values.any?
-    raise VMFaults::Error.new('fail', 'Guarded run reported incomplete cleanup', cleanup_errors: cleanup)
+    said = stderr.lines.grep(/失败|未能|无法/).map { |line| line.gsub(%r{/\S+}, '…').strip[0, 200] }
+    apps = Open3.capture2('/usr/bin/pgrep', '-x', 'AlwaysConnect').first.split.size
+    crashes = Dir.glob(File.expand_path('~/Library/Logs/DiagnosticReports/AlwaysConnect*')).map { |path| File.basename(path) }
+    raise VMFaults::Error.new('fail', 'Guarded run reported incomplete cleanup',
+                              cleanup_errors: cleanup, said: said, app_processes: apps, app_crashes: crashes)
   end
   { exit: code }
 end
