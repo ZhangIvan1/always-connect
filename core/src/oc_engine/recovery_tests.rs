@@ -755,6 +755,21 @@ fn a_tunnel_that_stays_down_gives_the_network_back_and_keeps_the_session() {
     assert_ne!(state, SessionStatus::Disconnected);
 }
 
+/// launchd sends SIGTERM to the rest of a crashed daemon's process group.
+#[test]
+fn a_crash_of_the_service_does_not_sign_the_session_off() {
+    let f = stuck(false);
+    let script = std::fs::read_to_string(f.dir.join("openconnect")).unwrap();
+    std::fs::write(f.dir.join("openconnect"), script.replacen("root=$(dirname \"$0\")\n",
+        "root=$(dirname \"$0\")\necho $$ $(ps -o pgid= -p $$) >> \"$root/groups\"\n", 1)).unwrap();
+    f.engine.start();
+    assert!(wait_until(|| !f.lines("groups").is_empty() && !f.lines("starts").is_empty()));
+    let line = f.lines("groups").remove(0);
+    drop(f);
+    let ids: Vec<u32> = line.split_whitespace().map(|id| id.parse().unwrap()).collect();
+    assert_eq!(ids[0], ids[1], "openconnect shares the service's process group");
+}
+
 #[test]
 fn a_gateway_that_turns_the_session_down_gets_the_password_at_once() {
     let f = stuck(false);

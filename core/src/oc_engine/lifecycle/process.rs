@@ -253,6 +253,11 @@ impl Shared {
         let support = c.support();
         let mut cmd = Command::new(&executable);
         crate::reset_child_signals(&mut cmd);
+        // A process group of its own. launchd ends whatever a crashed daemon
+        // leaves in its group with SIGTERM, on which openconnect signs the
+        // session off: the login after it took another approval (§125.15). The
+        // next daemon ends it without that (HelperDaemon+ProcessCleanup).
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         cmd.args(&args)
             .env("LC_MESSAGES", "C")
             .env("LANGUAGE", "C")
