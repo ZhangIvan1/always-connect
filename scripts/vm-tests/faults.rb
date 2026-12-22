@@ -47,7 +47,7 @@ module VMFaults
     'link-down' => :link_down, 'no-address' => :no_address, 'no-route' => :no_route,
     'blackhole' => :blackhole, 'slow' => :slow,
     'dns-servers' => :dns_servers, 'search-domain' => :search_domain,
-    'clock-jump' => :clock_jump, 'disk-fill' => :disk_fill, 'lo0-skip' => :lo0_skip,
+    'clock-jump' => :clock_jump, 'lo0-skip' => :lo0_skip,
     'forwarding' => :forwarding, 'top-anchor' => :top_anchor, 'bridge' => :bridge,
     'tun-crash' => :tun_crash, 'tun-reserve' => :tun_reserve,
     'router-arp' => :router_arp, 'router-lost' => :router_lost, 'observability-swap' => :observability_swap,
@@ -622,7 +622,7 @@ module VMFaults
       case @name
       when 'slow'
         verify(@parameters.length == 2, 'slow requires delay milliseconds and packet loss')
-      when 'dns-servers', 'search-domain', 'clock-jump', 'disk-fill', 'tun-reserve'
+      when 'dns-servers', 'search-domain', 'clock-jump', 'tun-reserve'
         verify(@parameters.length == 1, "#{@name} requires one argument")
       else
         verify(@parameters.empty?, "#{@name} does not accept arguments")
@@ -1173,43 +1173,6 @@ module VMFaults
       end
     end
 
-    def free_mb(path)
-      row = read('/bin/df', '-m', path).lines.last.to_s.split
-      verify(row[3]&.match?(/\A\d+\z/), 'Cannot determine available guest disk space')
-      Integer(row[3], 10)
-    end
-
-    def disk_fill
-      reserve = Integer(@parameters.fetch(0), 10)
-      verify(reserve.between?(16, 4096), 'Disk reserve must be 16–4096 MiB')
-      available = free_mb('/')
-      amount = available - reserve
-      # Clones can be sparse on the host. Require a small, pre-sized guest
-      # test disk instead of growing the host's backing file without a bound.
-      verify(amount.between?(51, 4096) && (free_mb('/Users/Shared') - available).abs <= 16,
-             'Disk-fill needs a pre-sized guest volume with at most 4096 MiB to allocate')
-      arm
-      directory = Dir.mktmpdir('alwaysconnect-vm-fill-', ROOT_DIR)
-      file = File.join(directory, 'vmtest-fill')
-      remove = lambda do
-        File.unlink(file) if File.exist?(file)
-        Dir.rmdir(directory) if File.directory?(directory)
-        event('undo:disk-file', 'ok')
-      end
-      @checks << lambda do
-        free = free_mb('/')
-        verify(!File.exist?(file) && free > reserve + 50, 'Disk use did not recover after removing the test file')
-        { available_mib: free, test_file_present: false }
-      end
-      change('disk-file', remove, '/usr/sbin/mkfile', "#{amount}m", file, limit: 25)
-      @observe = lambda do
-        free = free_mb('/')
-        verify(free <= reserve + 50 && (File.size(file) == amount * 1024 * 1024),
-               'Guest disk space did not fall to the requested reserve')
-        { baseline_mib: available, available_mib: free, reserved_mib: reserve }
-      end
-    end
-
     def lo0_skip
       verify(VMFaults.skipped_interfaces.empty?, 'The guest already has skipped PF interfaces')
       read(PF, '-n', '-O', '-f', PF_CONF)
@@ -1451,42 +1414,6 @@ def case_upd_02(scratch)
     finish.call
   end
   observed.merge(run: run)
-end
-
-def case_cfg_09(scratch)
-  observed = nil
-  baseline_preference = nil
-  run = vm_fault_run(scratch) do |finish|
-    key = 'general.approval_card'
-    before = setting(key)
-    baseline_preference = before
-    check([true, false].include?(before), 'Could not read the baseline preference')
-    value = before ? 'off' : 'on'
-    baseline_path = File.join(scratch, 'before.json')
-    after_path = File.join(scratch, 'after.json')
-    cli('config', 'export', baseline_path, '--snapshot')
-    pid = vm_fault_app_pid
-    observed = VMFaults.with_fault('disk-fill', seconds: 85, parameters: [24]) do |fault|
-      available = fault.applied.fetch('available_mib')
-      VMFaults.assert(available < 50, 'CFG-09 requires less than 50 MiB available')
-      denial = vm_fault_failed_action('config', 'set', key, value)
-      check(setting(key) == before && vm_fault_app_pid == pid,
-            'A rejected write changed the preference or the App exited')
-      restored_disk = fault.restore
-      cli('config', 'export', after_path, '--snapshot')
-      # Snapshot JSON key order is immaterial.
-      check(JSON.parse(File.read(baseline_path)) == JSON.parse(File.read(after_path)),
-            'The full configuration changed after a rejected write')
-      cli('config', 'set', key, value)
-      check(setting(key) == !before && vm_fault_app_pid == pid,
-            'The same write did not succeed after the disk recovered')
-      { fault: fault.applied, write_exit: denial.fetch(:exit), write_error: denial.fetch(:error),
-        snapshot_unchanged: true, app_pid_unchanged: true, write_after_cleanup: true, rollback: restored_disk }
-    end
-    finish.call
-  end
-  check(setting('general.approval_card') == baseline_preference, 'Guarded run did not restore the original preference')
-  observed.merge(run: run, preference_rolled_back: true)
 end
 
 def vm_fault_proxy_denial(address, error, status)

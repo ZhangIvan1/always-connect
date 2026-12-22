@@ -215,7 +215,7 @@ def preflight(host, report, case_id=None, *, min_free_gib=None):
         if not allocated:
             raise RuntimeError("The baseline guest disk has no allocated blocks")
         # A single idle check can reserve a private rewrite of the base's
-        # allocated blocks. This run never enters the disk-fill group.
+        # allocated blocks.
         minimum = (allocated + (1 << 30) - 1) // (1 << 30)
         baseline["diagnostic_clone_budget_gib"] = minimum
     if baseline["available_gib"] < minimum:
