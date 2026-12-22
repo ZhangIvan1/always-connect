@@ -548,6 +548,25 @@ def case_trf_02(guest, output):
         return {**_guest_result(output, 10), "speed": evidence}
 
 
+def case_svc_08(guest, output):
+    """The split page names what is really missing after a service install."""
+    ui = GuestUI(guest)
+    ui.prepare()
+    component = "/Library/PrivilegedHelperTools/AlwaysConnect-openconnect"
+    guest.root("/bin/test", "-x", f"{component}/bin/openconnect")
+    _require(_status(guest)["helper"]["installed"], "The background service was not installed")
+    ui.settings("分流")
+    read_page = lambda: ui.rows(region=ui.settings_bounds)
+    # No login certificate in this guest: that is the one thing to report.
+    ui.text("钥匙串里没有找到公司发的证书", read=read_page)
+    _require(not any(word in _normalize(row["text"]) for row in read_page() for word in ("还没装上", "还没安装")),
+             "Settings reported the installed background service as missing")
+    evidence = {"component_mode": guest.root("/usr/bin/stat", "-f", "%Lp", component).stdout.strip(),
+                "reported": "certificate"}
+    _ui_report(output, evidence)
+    return evidence
+
+
 def case_od_03(guest, output):
     ui = GuestUI(guest)
     ui.prepare()

@@ -403,13 +403,13 @@ enum LoginCertificate {
     }
 
     /// What connecting still needs on this Mac, if anything.
-    static func problem(_ choice: String?, _ certificates: [CertificateRelay.ClientIdentity]) -> String? {
-        // The App ships openconnect (§27.3); the installer puts it next
-        // to the background service. Homebrew's is a developer fallback.
-        let paths = ["/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect",
-                     "/opt/homebrew/bin/openconnect", "/usr/local/bin/openconnect"]
-        if !paths.contains(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
-            return "后台服务还没装上自带的连接组件：点面板上的「更新」或「安装后台服务」。"
+    static func problem(_ choice: String?, _ certificates: [CertificateRelay.ClientIdentity],
+                        serviceInstalled: Bool = HelperInstaller.isInstalled) -> String? {
+        // One install puts in the service and its openconnect, in a folder
+        // only root can read: looking for the file here reported it missing
+        // forever (§124.7). The service itself checks it when connecting.
+        if !serviceInstalled {
+            return "后台服务还没安装：点面板上的「安装后台服务」。"
         }
         if choice == nil, certificates.isEmpty {
             return "钥匙串里没有找到公司发的证书。用 Cisco 能连上的话，证书一般就在钥匙串里；也可以在「账号」页手动选择。"
