@@ -249,7 +249,7 @@ public def case_cli_10(_scratch)
     check(elapsed <= 60, 'The background service was not observed stopped within 60 seconds')
   ensure
     begin
-      command('/usr/bin/open', '-g', APP)
+      open_app
       wait_until(25, 'The guest App did not reopen with a matching background service') do
         output, _, process = Open3.capture3(CLI, '--json', 'status')
         next false unless process.success?

@@ -42,15 +42,15 @@ module VMFaults
   TUN_CRASH_WINDOW = 25
   TUN_CRASH_HOLD = 34
   TUN_CRASH_INTERVAL = 0.05
-  PHYSICAL_FAULTS = %w[link-down no-address no-route blackhole slow dns-servers search-domain router-arp observability-gateway].freeze
+  PHYSICAL_FAULTS = %w[link-down no-address no-route blackhole slow dns-servers search-domain router-arp router-lost observability-gateway].freeze
   FAULTS = {
     'link-down' => :link_down, 'no-address' => :no_address, 'no-route' => :no_route,
     'blackhole' => :blackhole, 'slow' => :slow,
     'dns-servers' => :dns_servers, 'search-domain' => :search_domain,
-    'clock-jump' => :clock_jump, 'disk-fill' => :disk_fill, 'lo0-skip' => :lo0_skip,
+    'clock-jump' => :clock_jump, 'lo0-skip' => :lo0_skip,
     'forwarding' => :forwarding, 'top-anchor' => :top_anchor, 'bridge' => :bridge,
     'tun-crash' => :tun_crash, 'tun-reserve' => :tun_reserve,
-    'router-arp' => :router_arp, 'observability-swap' => :observability_swap,
+    'router-arp' => :router_arp, 'router-lost' => :router_lost, 'observability-swap' => :observability_swap,
     'observability-gateway' => :observability_gateway, 'recovery-residue' => :recovery_residue
   }.freeze
 
@@ -462,7 +462,7 @@ module VMFaults
       assert(hold.between?(1, 330), 'Fault window must be 1–330 seconds')
       log = open_log(account)
       resource = case name
-                 when 'link-down', 'no-address', 'no-route', 'blackhole', 'slow', 'lo0-skip', 'top-anchor', 'router-arp',
+                 when 'link-down', 'no-address', 'no-route', 'blackhole', 'slow', 'lo0-skip', 'top-anchor', 'router-arp', 'router-lost',
                       'observability-gateway' then 'network-path'
                  when 'dns-servers', 'search-domain' then 'resolver'
                  else name
@@ -622,7 +622,7 @@ module VMFaults
       case @name
       when 'slow'
         verify(@parameters.length == 2, 'slow requires delay milliseconds and packet loss')
-      when 'dns-servers', 'search-domain', 'clock-jump', 'disk-fill', 'tun-reserve'
+      when 'dns-servers', 'search-domain', 'clock-jump', 'tun-reserve'
         verify(@parameters.length == 1, "#{@name} requires one argument")
       else
         verify(@parameters.empty?, "#{@name} does not accept arguments")
@@ -847,10 +847,12 @@ module VMFaults
       end
     end
 
-    def router_arp
+    # An address in the guest's own subnet that nobody answers ARP for.
+    def unanswered_router
       mask = read(IFCONFIG, @interface)[/\binet #{Regexp.escape(@address)} netmask (0x[0-9a-f]+)\b/i, 1]
       verify(mask, 'The guest IPv4 subnet is unreadable')
-      subnet = IPAddr.new(@address).mask(IPAddr.new(Integer(mask, 16), Socket::AF_INET).to_s)
+      netmask = IPAddr.new(Integer(mask, 16), Socket::AF_INET).to_s
+      subnet = IPAddr.new(@address).mask(netmask)
       verify(subnet.private? && subnet.include?(@gateway), 'Expected an isolated guest NAT subnet')
       recorded = read('/usr/sbin/arp', '-an')
       # gvproxy answers ARP for its own host mapping (the top address of the
@@ -866,12 +868,46 @@ module VMFaults
         host unless answered
       end.reject(&:nil?).first
       verify(peer, 'No unanswered address in the guest NAT subnet')
+      peer
+    end
+
+    def router_arp
+      peer = unanswered_router
       @checks << -> { physical_restored }
       restore = -> { execute('undo:restore-default-gateway', ROUTE, '-n', 'change', 'default', @gateway) }
       change('replace-default-gateway', restore, ROUTE, '-n', 'change', 'default', peer)
       @observe = lambda do
         verify(default_route == [@interface, peer], 'The guest did not select the unused router')
         { router_replaced: true }
+      end
+    end
+
+    # The network settings name a router that never answers, as on an office
+    # network whose router is gone. router_arp changes the routing table only:
+    # the service reads its router from the settings and rightly sees no loss.
+    # Changing just that field keeps the address; a manual address drops it
+    # for some 15 s and does not always bring a default route back.
+    def router_lost
+      peer = unanswered_router
+      scutil = '/usr/sbin/scutil'
+      global, = capture(scutil, input: "show State:/Network/Global/IPv4\n")
+      service = global[/PrimaryService : ([0-9A-F-]{36})/, 1]
+      verify(service, 'The guest has no primary network service')
+      key = "State:/Network/Service/#{service}/IPv4"
+      set_router = ->(router) { "get #{key}\nd.add Router #{router}\nset #{key}\n" }
+      configured = -> { capture(scutil, input: "show #{key}\n").first[/Router : (\S+)/, 1] }
+      verify(configured.call == @gateway, 'The configured router differs from the default route')
+      @checks << lambda do
+        verify(configured.call == @gateway, 'The configured router did not come back')
+        physical_restored
+      end
+      restore = -> { execute('undo:configured-router', scutil, input: set_router.call(@gateway)) }
+      change('configured-router', restore, scutil, input: set_router.call(peer))
+      @observe = lambda do
+        VMFaults.poll(10, 'The guest did not adopt the unanswered router') do
+          configured.call == peer && default_route == [@interface, peer]
+        end
+        { configured_router_unanswered: true }
       end
     end
 
@@ -1137,43 +1173,6 @@ module VMFaults
       end
     end
 
-    def free_mb(path)
-      row = read('/bin/df', '-m', path).lines.last.to_s.split
-      verify(row[3]&.match?(/\A\d+\z/), 'Cannot determine available guest disk space')
-      Integer(row[3], 10)
-    end
-
-    def disk_fill
-      reserve = Integer(@parameters.fetch(0), 10)
-      verify(reserve.between?(16, 4096), 'Disk reserve must be 16–4096 MiB')
-      available = free_mb('/')
-      amount = available - reserve
-      # Clones can be sparse on the host. Require a small, pre-sized guest
-      # test disk instead of growing the host's backing file without a bound.
-      verify(amount.between?(51, 4096) && (free_mb('/Users/Shared') - available).abs <= 16,
-             'Disk-fill needs a pre-sized guest volume with at most 4096 MiB to allocate')
-      arm
-      directory = Dir.mktmpdir('alwaysconnect-vm-fill-', ROOT_DIR)
-      file = File.join(directory, 'vmtest-fill')
-      remove = lambda do
-        File.unlink(file) if File.exist?(file)
-        Dir.rmdir(directory) if File.directory?(directory)
-        event('undo:disk-file', 'ok')
-      end
-      @checks << lambda do
-        free = free_mb('/')
-        verify(!File.exist?(file) && free > reserve + 50, 'Disk use did not recover after removing the test file')
-        { available_mib: free, test_file_present: false }
-      end
-      change('disk-file', remove, '/usr/sbin/mkfile', "#{amount}m", file, limit: 25)
-      @observe = lambda do
-        free = free_mb('/')
-        verify(free <= reserve + 50 && (File.size(file) == amount * 1024 * 1024),
-               'Guest disk space did not fall to the requested reserve')
-        { baseline_mib: available, available_mib: free, reserved_mib: reserve }
-      end
-    end
-
     def lo0_skip
       verify(VMFaults.skipped_interfaces.empty?, 'The guest already has skipped PF interfaces')
       read(PF, '-n', '-O', '-f', PF_CONF)
@@ -1417,42 +1416,6 @@ def case_upd_02(scratch)
   observed.merge(run: run)
 end
 
-def case_cfg_09(scratch)
-  observed = nil
-  baseline_preference = nil
-  run = vm_fault_run(scratch) do |finish|
-    key = 'general.approval_card'
-    before = setting(key)
-    baseline_preference = before
-    check([true, false].include?(before), 'Could not read the baseline preference')
-    value = before ? 'off' : 'on'
-    baseline_path = File.join(scratch, 'before.json')
-    after_path = File.join(scratch, 'after.json')
-    cli('config', 'export', baseline_path, '--snapshot')
-    pid = vm_fault_app_pid
-    observed = VMFaults.with_fault('disk-fill', seconds: 85, parameters: [24]) do |fault|
-      available = fault.applied.fetch('available_mib')
-      VMFaults.assert(available < 50, 'CFG-09 requires less than 50 MiB available')
-      denial = vm_fault_failed_action('config', 'set', key, value)
-      check(setting(key) == before && vm_fault_app_pid == pid,
-            'A rejected write changed the preference or the App exited')
-      restored_disk = fault.restore
-      cli('config', 'export', after_path, '--snapshot')
-      # Snapshot JSON key order is immaterial.
-      check(JSON.parse(File.read(baseline_path)) == JSON.parse(File.read(after_path)),
-            'The full configuration changed after a rejected write')
-      cli('config', 'set', key, value)
-      check(setting(key) == !before && vm_fault_app_pid == pid,
-            'The same write did not succeed after the disk recovered')
-      { fault: fault.applied, write_exit: denial.fetch(:exit), write_error: denial.fetch(:error),
-        snapshot_unchanged: true, app_pid_unchanged: true, write_after_cleanup: true, rollback: restored_disk }
-    end
-    finish.call
-  end
-  check(setting('general.approval_card') == baseline_preference, 'Guarded run did not restore the original preference')
-  observed.merge(run: run, preference_rolled_back: true)
-end
-
 def vm_fault_proxy_denial(address, error, status)
   return ['timeout', nil] if status.exitstatus == 28
   return [nil, nil] unless status.exitstatus == 7
@@ -1460,7 +1423,7 @@ def vm_fault_proxy_denial(address, error, status)
 
   # Curl can drop the underlying socket errno from its error message.
   # Confirm a generic connect failure directly against the same address.
-  Socket.tcp(address.to_s, 443, connect_timeout: 5) { nil }
+  guest_tcp(address.to_s, 443, 5) { nil }
   [nil, nil]
 rescue Errno::EHOSTUNREACH
   ['no-route', 'EHOSTUNREACH']

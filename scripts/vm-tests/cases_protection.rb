@@ -131,7 +131,7 @@ end
 
 def protection_cleanup(id, address)
   unless protection_app_pid
-    command('/usr/bin/open', '-g', APP)
+    open_app
     wait_until(22, 'Could not reopen the guest App for guarded rollback') { Open3.capture3(CLI, 'version').last.success? }
   end
   protection_disconnect(id, 12)

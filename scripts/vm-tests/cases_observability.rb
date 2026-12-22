@@ -34,8 +34,8 @@ def obs_login_progress
     waiting: status['waiting'], log_counts: logs }
 end
 
-def obs_guarded_login(scratch, protected_login: true, fault: 'observability-gateway', fault_seconds: 65,
-                      run_seconds: 150, offline: 60)
+def obs_guarded_login(scratch, protected_login: true, drop_protection: 'off', fault: 'observability-gateway',
+                      fault_seconds: 65, run_seconds: 150, offline: 60)
   result = nil
   reopened_for_cleanup = false
   receipt = vm_fault_run(scratch, seconds: run_seconds, offline: offline) do |finish|
@@ -49,7 +49,7 @@ def obs_guarded_login(scratch, protected_login: true, fault: 'observability-gate
         protection_hold
         result = yield
       else
-        cli('drop-protection', 'off')
+        cli('drop-protection', drop_protection)
         VMFaults.with_fault(fault, seconds: fault_seconds) do
           cli('connect')
           result = yield
@@ -64,7 +64,7 @@ def obs_guarded_login(scratch, protected_login: true, fault: 'observability-gate
 
         cli('app', 'quit')
         wait_for_app_quit
-        command('/usr/bin/open', '-g', APP)
+        open_app
         wait_until(22, 'The guest App did not reopen for login cleanup') { Open3.capture3(CLI, 'version').last.success? }
         cli('wait', '--until', 'direct', '--timeout', '15')
         reopened_for_cleanup = true
@@ -127,8 +127,11 @@ OBS_NO_ROUTER = '这台 Mac 找不到路由器，登录发不出去；网络恢�
 def case_obs_07(scratch)
   obs_online
   observed = []
-  login = obs_guarded_login(scratch, protected_login: false, fault: 'router-arp', fault_seconds: 200,
-                            run_seconds: 260, offline: 220) do
+  # With drop protection the service is told the gateway's address up front.
+  # Without it, and without a login certificate, it has no address to probe
+  # and cannot name the router (§108.14).
+  login = obs_guarded_login(scratch, protected_login: false, drop_protection: 'on', fault: 'router-lost',
+                            fault_seconds: 200, run_seconds: 260, offline: 220) do
     started = Time.now
     status = nil
     begin
@@ -140,6 +143,8 @@ def case_obs_07(scratch)
       end
     rescue RuntimeError => error
       raise VMFaults::Error.new('fail', safe_error(error.message), last_errors: observed.first(6),
+                                service_log: own_log_excerpt(cli_json('logs', '--source', 'helper', '--since', '4m').dig('result', 'lines'),
+                                                             pattern: /path check|\[engine\]|\[net\]/),
                                 connection: status&.dig('connection', 'state'))
     end
     log = cli_json('logs', '--source', 'helper', '--since', '4m').dig('result', 'lines')
@@ -253,7 +258,7 @@ def case_obs_06(scratch)
   end
   phase = 'after-restart'
   quit_app
-  command('/usr/bin/open', '-g', APP)
+  open_app
   wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
   events = obs_section(obs_export(scratch, 'after-restart.txt'), 'events')
   check((events.include?('gateway-unreachable') || events.include?('login-transport-failed')) &&

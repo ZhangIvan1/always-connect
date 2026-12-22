@@ -10,6 +10,7 @@ require 'socket'
 require 'stringio'
 require 'timeout'
 require 'uri'
+require_relative 'tcp'
 
 HOST = 'vm-proxy.example'.freeze
 EGRESS_OTHER_HOST = 'vm-egress-other.example'.freeze
@@ -312,6 +313,8 @@ def destination(peer, address_type)
   host = case address_type
          when 1 then read_exact(peer, 4).unpack('C4').join('.')
          when 3 then read_exact(peer, read_exact(peer, 1).unpack1('C'))
+         # sing-box asks for a UDP association with the unspecified IPv6 address.
+         when 4 then IPAddr.new_ntoh(read_exact(peer, 16)).to_s
          else raise ArgumentError, 'Unsupported fixture address type'
          end
   [host, read_exact(peer, 2).unpack1('n')]
@@ -549,7 +552,7 @@ end
 
 def relay_public(peer, directory, host, address)
   origin = begin
-    Socket.tcp(address, 443, connect_timeout: 6)
+    guest_tcp(address, 443, 6)
   rescue SystemCallError, SocketError
     record_public_forward(directory, host, 'unreachable')
     # SOCKS5 reply 4: host unreachable.

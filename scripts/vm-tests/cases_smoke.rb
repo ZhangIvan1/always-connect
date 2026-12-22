@@ -63,7 +63,7 @@ public def case_cli_04(scratch)
     command(CLI, 'run', '--', '/usr/bin/touch', marker, expect: 3)
     check(!File.exist?(marker), 'The guarded child ran with the App closed')
   ensure
-    command('/usr/bin/open', '-g', APP)
+    open_app
     wait_until(25, 'The App did not reopen') { Open3.capture3(CLI, '--json', 'status').last.success? }
   end
   state = cli_json('status').dig('connection', 'state')
@@ -395,7 +395,7 @@ end
 
 def smoke_verify_socks_outage(port)
   reply = Timeout.timeout(1) do
-    Socket.tcp('127.0.0.1', port, connect_timeout: 1) do |peer|
+    guest_tcp('127.0.0.1', port, 1) do |peer|
       peer.write([5, 1, 0].pack('C3'))
       peer.read(2)
     end

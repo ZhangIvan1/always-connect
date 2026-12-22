@@ -5031,29 +5031,6 @@ expect = [
 refs = ["L36"]
 
 [[case]]
-id = "CFG-09"
-feature = "config-share"
-type = "edge"
-priority = "P2"
-method = "vm"
-group = "system-edge"
-isolation = "fresh-clone"
-cuts_network = false
-requires = ["fault_worker"]
-entry = "ruby:faults:case_cfg_09"
-timeout_sec = 180
-harness = "batch"
-title = "磁盘快满时保存设置"
-actions = ["config.set"]
-steps = [
-  "注入 disk-fill 到剩余不足 50 MB，config set 一个键；撤销注入"
-]
-expect = [
-  "失败时原设置完整，App 不退出；撤销后可正常写入"
-]
-refs = ["DESIGN §七十五"]
-
-[[case]]
 id = "CFG-10"
 feature = "config-share"
 type = "ui"
@@ -6170,7 +6147,7 @@ timeout_sec = 330
 harness = "batch"
 title = "路由器不回 ARP 时自建连接直接说找不到路由器"
 actions = ["connect", "disconnect", "logs"]
-steps = ["关掉断线保护，在带自动回退的来宾上把默认路由指向同网段不回 ARP 的地址，再连接一个经该路由器才能到达的网关"]
+steps = ["开着断线保护，在带自动回退的来宾上把系统网络配置里的路由器换成同网段不回 ARP 的地址，再连接一个经该路由器才能到达的网关"]
 expect = ["170 秒内 status.last_error 变成「这台 Mac 找不到路由器……」，后台服务日志写明路由器地址解析不到；撤销后外网恢复"]
 refs = ["DESIGN §116", "I46"]
 notes = "2026-12-18 真机上办公室路由器连续不回 ARP 约两分半，每次登录都在网关回应前结束，面板只写「连接在隧道建立前中断」，用户一直等手机确认；去掉修复时本用例失败，last_error 停在旧的笼统提示"

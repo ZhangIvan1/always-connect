@@ -118,7 +118,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | `shared`（默认） | `cand` | **同槽位来宾跨组连续复用**，用例间执行轻量软重置门禁（Soft Reset Gate） | `smoke`（除需重装项）、`cli-run`、`proxy`、`dns`、`egress`、`reroute`、`hysteria`、`sharing-diag`、`residue` 等 ~110 条用例 |
 | `relaunch` | `cand` | 可复用同一台来宾，但在用例前后重置测试偏好并 `reopen` App（无需重启整机） | `GEO-01`、`GEO-02`、`UPD-01`、`UI` 普通一致性检查等改过私有启动参数/界面状态的用例 |
-| `fresh-clone` | `cand` | 独立克隆启动，跑完当组/当条立即销毁 | `fallback`（强杀 App+Helper）、`reboot`（整机重启）、`protection`/`network-faults`（高危断网/改网卡）、`system-edge`（`disk-fill`/`clock-jump`）、`DIAG-11` |
+| `fresh-clone` | `cand` | 独立克隆启动，跑完当组/当条立即销毁 | `fallback`（强杀 App+Helper）、`reboot`（整机重启）、`protection`/`network-faults`（高危断网/改网卡）、`system-edge`（`clock-jump`）、`DIAG-11` |
 | `fresh-base` | `alwaysconnect-base` | 从纯净基线克隆启动，跑完立即销毁 | `SVC-02`、`SVC-04`、`SVC-07`、`UPD-03`、`UNI-01/02/03`、`SEC-02/03`（新增系统用户/升级/卸载） |
 
 #### 跨组复用如何保证「零串台、零污染」：标准软重置门禁（Soft Reset Gate）

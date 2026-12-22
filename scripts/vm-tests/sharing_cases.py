@@ -3,10 +3,13 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
 import zlib
+
+from console import run_ocr
 
 
 def case_dns_21(guest, output):
@@ -57,7 +60,8 @@ def _green_badge_pixels(frame, location):
 
 
 def _replacement_badge(rows):
-    titles = [row for row in rows if "".join(row["text"].split()) == "Cisco的DNS"]
+    # Vision drops the 的 between the two Latin words, or reads it as "#9".
+    titles = [row for row in rows if re.fullmatch(r"Cisco.{0,3}DNS", "".join(row["text"].split()))]
     if len(titles) != 1:
         return None
     title = titles[0]
@@ -165,7 +169,7 @@ class _ShareImportConsole:
         with tempfile.TemporaryDirectory(prefix="alwaysconnect-share-ocr-") as directory:
             temporary_frame = Path(directory) / "preview.png"
             temporary_frame.write_bytes(frame)
-            recognized = json.loads(subprocess.check_output((str(self.host.OCR), str(temporary_frame)), timeout=12))
+            recognized = json.loads(run_ocr((str(self.host.OCR), str(temporary_frame))))
         badge = _replacement_badge(recognized)
         return (badge, _green_badge_pixels(frame, badge)) if badge else None
 
@@ -190,8 +194,9 @@ def case_cfg_12(guest, output):
         filename = ready["filename"]
         _require(filename == "guestshare.toml", "Unexpected multi-section share fixture")
         ui.open_preview(filename, downloads=True)
+        # Keep the frame: without it a failure does not say what the sheet showed.
         badge, unchecked = host.await_condition(10, "The import sheet did not show the DNS replacement",
-                                               lambda: ui.capture_badge(None))
+                                               lambda: ui.capture_badge(output / "import-sheet.png"))
         _require(unchecked == 0, "The DNS replacement started selected")
         ui.click(ui.offset(badge, dx=74))
         host.await_condition(10, "The DNS replacement did not become selected",

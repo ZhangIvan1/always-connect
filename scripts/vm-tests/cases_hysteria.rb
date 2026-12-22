@@ -42,7 +42,7 @@ def case_hy_04(scratch)
       quit_app
       observed[:after_app_quit] = vm_hysteria_stopped('Hysteria2 client or runtime entries survived app quit')
     ensure
-      command('/usr/bin/open', '-g', APP)
+      open_app
       wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
     end
   end

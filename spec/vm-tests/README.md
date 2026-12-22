@@ -94,7 +94,6 @@ python3 scripts/vm-tests/host.py regress run --changed-from origin/main --plan-o
 | 重启、开机 | 来宾真实触发 | 在来宾里 `sudo shutdown -r now` | 开机不封网、旧兜底作废、开机后恢复设置 | 连着真实 VPN 重启见 I7 |
 | App 或后台服务崩溃 | 来宾真实触发 | `kill -9`、`launchctl kickstart -k` | 宽限期、自动拉起、面板等于实际 | 无 |
 | 时钟跳变 | 来宾真实触发 | `clock-jump` | 兜底与计时不受改时钟影响 | 无 |
-| 磁盘写满 | 来宾真实触发 | `disk-fill` | 保存失败时旧设置完整 | 无 |
 | 第二个用户 | 来宾真实触发 | `sysadminctl -addUser` | 控制通道与后台服务的用户隔离 | 快速用户切换的界面见 I30 |
 | 宿主机虚拟机残留（跳过回环、IP 转发、共享锚点、共享网桥） | 来宾真实触发 | `lo0-skip`、`forwarding`、`top-anchor`、`bridge` | 这些系统状态对产品的影响（§94.8；宿主机指纹已退役，§108.5） | 宿主机上真实的 Tart 残留：HOST-03 与真机 L60、L64 |
 | 代理、上游、证书指纹故障 | 来宾真实触发 | 夹具开关 | 失败原因、不改走直连、恢复 | 无 |
@@ -293,7 +292,7 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
 | `dns-servers <地址>` | `networksetup -setdnsservers "$SVC" <地址>` | `scutil --dns` 里出现该地址 | `networksetup -setdnsservers "$SVC" Empty` |
 | `search-domain <域>` | `networksetup -setsearchdomains "$SVC" <域>` | `scutil --dns` 里出现该域 | `networksetup -setsearchdomains "$SVC" Empty` |
 | `clock-jump <+秒>` | `systemsetup -setusingnetworktime off; date $(date -v+<秒>S +%m%d%H%M%Y.%S)` | `date +%s` 比注入前大约多出设定秒数 | `systemsetup -setusingnetworktime on; sntp -sS time.apple.com` |
-| `disk-fill <保留 MB>` | `mkfile $(( $(df -m / \| awk 'NR==2{print $4}') - <保留 MB> ))m /Users/Shared/vmtest-fill` | `df -m /` 可用空间不超过保留值加 50 | `rm -f /Users/Shared/vmtest-fill` |
+| `router-lost` | `scutil` 把 `State:/Network/Service/<主服务>/IPv4` 的 `Router` 换成同网段不回 ARP 的地址 | 配置与默认路由都指向该地址 | `scutil` 写回原路由器 |
 | `lo0-skip` | `printf 'set skip on lo0\n' \| pfctl -O -f -` | `pfctl -s Interfaces -v` 显示 `lo0 (skip)` | `pfctl -O -f /etc/pf.conf` |
 | `forwarding` | `sysctl -w net.inet.ip.forwarding=1` | `sysctl -n net.inet.ip.forwarding` 为 1 | `sysctl -w net.inet.ip.forwarding=0` |
 | `top-anchor` | `(cat /etc/pf.conf; printf 'anchor "vmtest.sharing"\n') \| pfctl -f -` | `pfctl -s Anchors` 有 `vmtest.sharing`，项目自己的锚点规则与注入前相同 | `pfctl -f /etc/pf.conf` |

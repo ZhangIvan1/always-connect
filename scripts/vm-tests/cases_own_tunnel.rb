@@ -35,7 +35,7 @@ def own_tun_gateway(directory)
                         '--require-client-cert', File.join(directory, 'ca.pem'), '--control-dir', directory,
                         out: File::NULL, err: File::NULL)
   wait_until(8, 'The client-certificate gateway did not start') { File.file?(ready) }
-  Socket.tcp(options.fetch('address'), options.fetch('port'), connect_timeout: 3, &:close)
+  guest_tcp(options.fetch('address'), options.fetch('port'), 3, &:close)
   probe_handshakes = wait_until(5, 'The NAT TCP relay did not reach the guest gateway') do
     count = own_tun_events(directory, 'tls-handshake-failed').size
     count if count.positive?
