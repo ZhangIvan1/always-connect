@@ -76,15 +76,18 @@ pub struct Inputs {
 
 impl Inputs {
     pub fn login(physical: &str, gateways: Vec<String>, port: u16) -> Self {
-        Self { physical_if: physical.to_owned(), gateway_ips: gateways, allow_networks: login_networks(physical, &[]),
+        Self { physical_if: physical.to_owned(), gateway_ips: gateways, allow_networks: login_networks(physical, &[], false),
             login_port: Some(port), strict_dns: true, ..Self::default() }
     }
 }
 
-fn login_networks(physical: &str, configured: &[String]) -> Vec<String> {
+/// What a login may reach besides the gateway: the networks of the rules and,
+/// unless 本地局域网直连 is off, the network the Mac sits on.
+fn login_networks(physical: &str, configured: &[String], lan_closed: bool) -> Vec<String> {
     if physical.is_empty() { return Vec::new(); }
     let mut networks: BTreeSet<_> = configured.iter().cloned().collect();
-    for (interface, (lo, hi)) in crate::direct_routes::attached_interfaces() {
+    let attached = if lan_closed { Vec::new() } else { crate::direct_routes::attached_interfaces() };
+    for (interface, (lo, hi)) in attached {
         if interface != physical { continue; }
         let (first, last) = (std::net::Ipv4Addr::from(lo), std::net::Ipv4Addr::from(hi));
         let prefix = (lo ^ hi).leading_zeros();
@@ -93,6 +96,20 @@ fn login_networks(physical: &str, configured: &[String]) -> Vec<String> {
         }
     }
     networks.into_iter().collect()
+}
+
+/// Whether the App's list leaves the Mac's own network out: 本地局域网直连 is
+/// off (§26.13). None without a network to tell by.
+fn lan_left_out(networks: &[String], own: &[u32]) -> Option<bool> {
+    let ranges: Vec<_> = networks.iter().filter_map(|network| crate::dns_forwarder::cidr_range(network)).collect();
+    (!own.is_empty()).then(|| !own.iter().any(|ip| ranges.iter().any(|(lo, hi)| (lo..=hi).contains(&ip))))
+}
+
+/// The Mac's addresses on its wired and Wi-Fi networks.
+fn own_lan_addresses() -> Vec<u32> {
+    let attached = crate::direct_routes::attached_networks();
+    crate::direct_routes::assigned_ipv4().unwrap_or_default().into_iter().map(u32::from)
+        .filter(|ip| attached.iter().any(|(lo, hi)| (lo..=hi).contains(&ip))).collect()
 }
 
 fn static_login_networks(text: &str) -> Vec<String> {
@@ -352,6 +369,8 @@ impl Pfctl {
 struct State {
     record: Option<Record>,
     login_networks: Vec<String>,
+    /// 本地局域网直连 is off, as far as the App's last list shows (§125.4).
+    lan_closed: bool,
     own_generation: u64,
     active_own: Option<String>,
     owner_present: bool,
@@ -405,6 +424,7 @@ impl Guard {
             state: Mutex::new(State {
                 record: None,
                 login_networks: Vec::new(),
+                lan_closed: false,
                 own_generation: 0,
                 active_own: None,
                 owner_present: false,
@@ -478,7 +498,7 @@ impl Guard {
         if Self::is_stale(&state, holder) { return Err("连接请求已过期".into()); }
         self.clear_login_deadline(&mut state);
         let mut next = inputs.clone();
-        next.allow_networks = login_networks(&inputs.physical_if, &state.login_networks);
+        next.allow_networks = login_networks(&inputs.physical_if, &state.login_networks, state.lan_closed);
         next.login_generation = state.own_generation;
         if let Some(error) = self.apply_locked(&mut state, holder, false, &next) { return Err(error); }
         Ok(())
@@ -488,17 +508,34 @@ impl Guard {
     pub(crate) fn update_login_networks(self: &Arc<Self>, rules: &str) -> Option<String> {
         let networks = static_login_networks(rules);
         let mut state = self.state.lock().unwrap();
-        if let Some(task) = state.login_deadline.as_mut() {
-            task.update_networks(&networks);
-        }
         state.login_networks = networks;
+        self.login_networks_changed(state)
+    }
+
+    /// The App's allowlist, pushed on every change of the switch or of the
+    /// network: the login set follows 本地局域网直连 like the tunnel's sets.
+    pub(crate) fn note_allow_networks(self: &Arc<Self>, networks: &[String]) -> Option<String> {
+        self.close_lan(lan_left_out(networks, &own_lan_addresses())?)
+    }
+
+    fn close_lan(self: &Arc<Self>, closed: bool) -> Option<String> {
+        let mut state = self.state.lock().unwrap();
+        if std::mem::replace(&mut state.lan_closed, closed) == closed { return None; }
+        self.login_networks_changed(state)
+    }
+
+    fn login_networks_changed(self: &Arc<Self>, mut state: std::sync::MutexGuard<'_, State>) -> Option<String> {
+        let (networks, lan_closed) = (state.login_networks.clone(), state.lan_closed);
+        if let Some(task) = state.login_deadline.as_mut() {
+            task.update_networks(&networks, lan_closed);
+        }
         // Only the login set (no tunnel yet, as text() decides) uses the
         // login allowlist. A split connection's tunnel set also blocks and
         // keeps its login port; its allowlist comes from the engine (§115).
         let Some(record) = state.record.as_ref().filter(|record| {
             !record.connected && record.inputs.login_port.is_some() && record.inputs.tunnel_if.is_empty()
         }) else { return None };
-        let allow_networks = login_networks(&record.inputs.physical_if, &state.login_networks);
+        let allow_networks = login_networks(&record.inputs.physical_if, &networks, lan_closed);
         if record.inputs.allow_networks == allow_networks { return None; }
         let removed = record.inputs.allow_networks.iter().any(|network| !allow_networks.contains(network));
         let holder = record.holder.clone();
@@ -749,6 +786,7 @@ impl Guard {
 
     /// The App's networks changed while a set is held.
     pub fn update_held_allow_networks(self:&Arc<Self>, networks: &[String]) {
+        if let Some(error) = self.note_allow_networks(networks) { log(&error); }
         let mut s = self.state.lock().unwrap();
         let Some(mut current) = s.record.clone() else { return };
         if current.inputs.login_port.is_some() || current.inputs.allow_networks == networks {
@@ -1118,7 +1156,7 @@ esac
         assert_eq!(guard.update_login_networks(updated), None);
         let after = guard.held_record().unwrap();
         assert_eq!(after, Record {
-            inputs: Inputs { allow_networks: login_networks("en0", &["203.0.113.0/25".into()]), ..original.inputs.clone() },
+            inputs: Inputs { allow_networks: login_networks("en0", &["203.0.113.0/25".into()], false), ..original.inputs.clone() },
             ..original
         });
         assert!(rules().contains("to 203.0.113.0/25 no state"));
@@ -1130,6 +1168,27 @@ esac
         assert_eq!(guard.update_login_networks(""), None);
         assert!(!rules().contains("to 203.0.113."));
         assert_eq!(count(), 3);
+
+        // 本地局域网直连 off: only the rules' own networks stay open.
+        assert_eq!(guard.update_login_networks("directnet:198.51.100.0/24"), None);
+        let open = guard.held_record().unwrap().inputs.allow_networks;
+        guard.close_lan(true);
+        assert_eq!(guard.held_record().unwrap().inputs.allow_networks, ["198.51.100.0/24"]);
+        guard.install_login(&holder, &inputs).unwrap();
+        assert_eq!(guard.held_record().unwrap().inputs.allow_networks, ["198.51.100.0/24"], "the next login opened it again");
+        guard.close_lan(false);
+        assert_eq!(guard.held_record().unwrap().inputs.allow_networks, open);
+    }
+
+    #[test]
+    fn the_lan_switch_shows_in_whether_the_list_covers_the_macs_own_address() {
+        let own = [u32::from(std::net::Ipv4Addr::new(192, 168, 127, 2))];
+        let list = |networks: &[&str]| networks.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(lan_left_out(&list(&["192.168.127.0/24", "203.0.113.0/24"]), &own), Some(false));
+        assert_eq!(lan_left_out(&list(&["192.168.0.0/16"]), &own), Some(false));
+        assert_eq!(lan_left_out(&list(&["203.0.113.0/24"]), &own), Some(true));
+        assert_eq!(lan_left_out(&[], &own), Some(true));
+        assert_eq!(lan_left_out(&[], &[]), None, "no network: nothing to tell by");
     }
 
     #[test]

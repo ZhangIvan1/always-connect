@@ -72,8 +72,8 @@ fn uptime_ns() -> Option<u64> {
 }
 
 impl LoginDeadline {
-    pub(super) fn update_networks(&mut self, networks: &[String]) {
-        self.empty.allow_networks = super::login_networks(&self.empty.physical_if, networks);
+    pub(super) fn update_networks(&mut self, networks: &[String], lan_closed: bool) {
+        self.empty.allow_networks = super::login_networks(&self.empty.physical_if, networks, lan_closed);
     }
 
     fn time_left(&self) -> Duration {
@@ -108,7 +108,7 @@ impl Guard {
             return 0;
         }
         let mut empty = Inputs::login(physical, Vec::new(), port);
-        empty.allow_networks = super::login_networks(physical, &state.login_networks);
+        empty.allow_networks = super::login_networks(physical, &state.login_networks, state.lan_closed);
         empty.login_generation = state.own_generation;
         if text(false, &empty).is_none()
             || crate::pf_verify::BlockingPolicy::new(

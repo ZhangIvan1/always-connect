@@ -166,6 +166,7 @@ impl Shared {
                     let networks: Vec<_> = n.iter().map(|x| x.trim().to_string())
                         .filter(|x| network_guard::is_cidr(x)).collect();
                     let changed = c.config.allow_networks != networks;
+                    if let Some(error) = self.guard.note_allow_networks(&networks) { network_guard::log(&error); }
                     c.reset_direct_retries();
                     c.config.allow_networks = networks;
                     self.sync_split_routes(&mut c);
