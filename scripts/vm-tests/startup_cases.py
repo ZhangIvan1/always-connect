@@ -162,6 +162,15 @@ def _write_root(guest, path, payload):
                "sh", encoded, path)
 
 
+def seed_gateway_cache(guest, address):
+    """Let a fresh clone treat a synthetic gateway as one it has used before."""
+    cache = {"version": 1, "gateways": [{"gateway": {"host": address, "port": 443},
+                                        "peers": [{"address": address, "used_at": int(lifecycle._guest_time(guest))}]}]}
+    path = f"{lifecycle.SUPPORT}/login-gateway-cache.json"
+    guest.root("/bin/test", "!", "-e", path)
+    _write_root(guest, path, json.dumps(cache).encode())
+
+
 def _prepare(guest):
     lifecycle._open_app(guest)
     route = guest.call("/sbin/route", "-n", "get", "-inet", "default", capture_output=True, timeout=8).stdout
@@ -184,13 +193,8 @@ def _prepare(guest):
                          "-w", json.dumps({credential: "synthetic-vm-password"}), "-T", lifecycle.APP_EXEC)
     guest.call(guest.cli, "config", "set", "general.auto_connect_on_launch", "on", timeout=12)
 
-    # Fresh clone and a synthetic peer. Seed the cache to exercise the
-    # established-server path without opening a TLS discovery window.
-    cache = {"version": 1, "gateways": [{"gateway": {"host": GATEWAY, "port": 443},
-                                        "peers": [{"address": GATEWAY, "used_at": int(lifecycle._guest_time(guest))}]}]}
-    path = f"{lifecycle.SUPPORT}/login-gateway-cache.json"
-    guest.root("/bin/test", "!", "-e", path)
-    _write_root(guest, path, json.dumps(cache).encode())
+    # Exercise the established-server path without opening a TLS discovery window.
+    seed_gateway_cache(guest, GATEWAY)
 
     guest.call(guest.cli, "app", "quit", timeout=12)
     lifecycle._host().await_condition(20, "The old App did not quit before fault injection",

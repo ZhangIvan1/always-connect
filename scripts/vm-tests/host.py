@@ -2567,6 +2567,9 @@ def run_case(guest, output, case_id, dns_control=None):
     if case_id in ("OBS-02", "OBS-06", "OBS-07"):
         try:
             lifecycle_cases._seed_hold_account(guest)
+            if case_id == "OBS-07":
+                # A protected login needs a gateway address it has seen before.
+                startup_cases.seed_gateway_cache(guest, "192.0.2.29")
             if case_id in ("OBS-06", "OBS-07"):
                 guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
                                      "-a", "vault", "-w", json.dumps({"vm-fixture@account": "synthetic-vm-password"}),

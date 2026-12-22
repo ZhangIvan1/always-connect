@@ -868,11 +868,11 @@ module VMFaults
         host unless answered
       end.reject(&:nil?).first
       verify(peer, 'No unanswered address in the guest NAT subnet')
-      [peer, netmask]
+      peer
     end
 
     def router_arp
-      peer, = unanswered_router
+      peer = unanswered_router
       @checks << -> { physical_restored }
       restore = -> { execute('undo:restore-default-gateway', ROUTE, '-n', 'change', 'default', @gateway) }
       change('replace-default-gateway', restore, ROUTE, '-n', 'change', 'default', peer)
@@ -885,15 +885,28 @@ module VMFaults
     # The network settings name a router that never answers, as on an office
     # network whose router is gone. router_arp changes the routing table only:
     # the service reads its router from the settings and rightly sees no loss.
+    # Changing just that field keeps the address; a manual address drops it
+    # for some 15 s and does not always bring a default route back.
     def router_lost
-      peer, netmask = unanswered_router
-      service = network_service
-      @checks << -> { physical_restored }
-      restore = -> { execute('undo:dhcp-service', DNS, '-setdhcp', service) }
-      change('manual-router', restore, DNS, '-setmanual', service, @address, netmask, peer, limit: 20)
+      peer = unanswered_router
+      scutil = '/usr/sbin/scutil'
+      global, = capture(scutil, input: "show State:/Network/Global/IPv4\n")
+      service = global[/PrimaryService : ([0-9A-F-]{36})/, 1]
+      verify(service, 'The guest has no primary network service')
+      key = "State:/Network/Service/#{service}/IPv4"
+      set_router = ->(router) { "get #{key}\nd.add Router #{router}\nset #{key}\n" }
+      configured = -> { capture(scutil, input: "show #{key}\n").first[/Router : (\S+)/, 1] }
+      verify(configured.call == @gateway, 'The configured router differs from the default route')
+      @checks << lambda do
+        verify(configured.call == @gateway, 'The configured router did not come back')
+        physical_restored
+      end
+      restore = -> { execute('undo:configured-router', scutil, input: set_router.call(@gateway)) }
+      change('configured-router', restore, scutil, input: set_router.call(peer))
       @observe = lambda do
-        # macOS checks a manual address for conflicts first; that took up to 21 s.
-        VMFaults.poll(40, 'The guest did not adopt the unanswered router') { default_route == [@interface, peer] }
+        VMFaults.poll(10, 'The guest did not adopt the unanswered router') do
+          configured.call == peer && default_route == [@interface, peer]
+        end
         { configured_router_unanswered: true }
       end
     end
