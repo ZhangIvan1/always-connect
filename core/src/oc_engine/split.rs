@@ -304,8 +304,11 @@ impl Shared {
             c.split_needs_sync = true;
             c.pf_error = None;
             c.pf_needs_load = false;
-            if c.in_drop_episode && c.child.is_none() {
+            if c.in_drop_episode && (c.child.is_none() || c.still_signing_in()) {
+                c.gave_back_in_login = c.child.is_some();
                 self.give_back_local_network(c);
+            } else {
+                self.hand_back(c);
             }
         }
         c.request_reroute(crate::reroute::DROP_PROTECTION);
@@ -643,8 +646,10 @@ impl Shared {
         let pairs: Vec<(&str, &str)> = parts.filter_map(|p| p.split_once('=')).collect();
         match event {
             "connect" => {
+                if self.lost_routes_in_login(c) { return; }
                 let hook_start = Instant::now();
                 c.unhooked_attempts = 0;
+                c.silent_since = None;
                 self.egress_invalidate();
                 c.tunnel_dns.clear();
                 c.tunnel_dns_domains.clear();
@@ -736,7 +741,8 @@ impl Shared {
             "attempt-reconnect" => {
                 // openconnect is retrying inside the same process (§28.1).
                 c.proxy_routes_ready = false;
-                c.tunnel_retrying = true;
+                let repeated = std::mem::replace(&mut c.tunnel_retrying, true);
+                self.tunnel_broke(c, repeated);
                 if c.proxy.is_some() { self.sync_proxy(c); }
                 c.cstp_dns = Default::default();
                 c.tunnel_if = None;

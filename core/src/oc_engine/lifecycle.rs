@@ -500,6 +500,7 @@ impl Shared {
                     self.handle_approval_signal(c);
                 }
             }
+            Timer::HandBack => self.hand_back(c),
             Timer::ApprovalTimeout => {
                 crate::event_history::record(crate::event_history::Code::ApprovalTimeout, None, None);
                 // openconnect still waits: the request is the gateway's to
@@ -684,7 +685,7 @@ impl Shared {
                 return;
             }
         }
-        if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost {
+        if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost && !c.session_may_live() {
             // Cookie refused before any tunnel: drop it, password once.
             let _ = std::fs::remove_file(&c.config.cookie_store_path);
             if !c.cookie_fallback_used {

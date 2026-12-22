@@ -45,6 +45,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod check;
+mod hand_back;
 mod lifecycle;
 mod split;
 
@@ -90,6 +91,9 @@ pub struct Config {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) test_dns_port: u16,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_hand_back: Option<f64>,
     /// TestSeam's stand-in openconnect, when test_active.
     pub test_openconnect: Option<String>,
     pub boot_session: String,
@@ -189,6 +193,7 @@ enum Timer {
     ForceKill,
     ApprovalProbe,
     ApprovalTimeout,
+    HandBack,
 }
 
 enum Event {
@@ -473,8 +478,14 @@ struct Core {
     transport_error: Option<&'static str>,
     fed: Credential,
     cookie_fallback_used: bool,
+    /// The gateway answered this attempt's tunnel request (§125.1).
+    gateway_answered: bool,
+    /// First of the attempts on the saved session that got no answer.
+    silent_since: Option<Instant>,
+    /// The local network was given back while this child was signing in.
+    gave_back_in_login: bool,
     attempts: u32,
-    tokens: [u64; 3],
+    tokens: [u64; 4],
     manual_flag_installed: bool,
     out_buffer: Vec<u8>,
     err_buffer: Vec<u8>,
@@ -610,8 +621,11 @@ impl Engine {
                 transport_error: None,
                 fed: Credential::Password,
                 cookie_fallback_used: false,
+                gateway_answered: false,
+                silent_since: None,
+                gave_back_in_login: false,
                 attempts: 0,
-                tokens: [0; 3],
+                tokens: [0; 4],
                 manual_flag_installed: false,
                 out_buffer: Vec::new(),
                 err_buffer: Vec::new(),

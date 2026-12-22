@@ -165,6 +165,8 @@ impl Shared {
         c.auth_error = None;
         c.credential_sent_in_attempt = false;
         c.transport_error = None;
+        c.gateway_answered = false;
+        c.gave_back_in_login = false;
         c.tunnel_dns.clear();
         c.cstp_dns = Default::default();
         c.tunnel_lease = None;
@@ -409,6 +411,7 @@ impl Shared {
             self.reject_certificate(c, 0, true);
             return;
         }
+        if !c.hook_fired { c.note_gateway_answer(line); }
         let redacted = redact(line);
         if cstp_dns::transport_event(line) {
             let now = Instant::now();
@@ -432,6 +435,7 @@ impl Shared {
         if stdout && c.script_tun && c.hook_fired && !c.tunnel_retrying && !c.stop_requested && c.child_alive()
             && !c.recovery_suspended() && (line == cstp_dns::CONNECT_REQUEST || cstp_dns::is_retry_wait(line)) {
             self.begin_script_tun_reconnect(c);
+            self.tunnel_broke(c, false);
         }
         let negotiated = stdout && c.cstp_dns.observe(line);
         if negotiated { self.prepare_datagram(c); }
