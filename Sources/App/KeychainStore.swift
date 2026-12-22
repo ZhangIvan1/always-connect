@@ -204,9 +204,17 @@ enum SecretVault {
     /// Returns false without modifying the vault if reading or saving fails.
     @discardableResult
     static func commit(_ changes: [String: String?]) -> Bool {
-        guard !changes.isEmpty else { return true }
         lock.lock()
         defer { lock.unlock() }
+        // Removing a secret that was never stored must not open the vault:
+        // that can ask the person for the keychain (a proxy without a
+        // password did, on every save). The names never ask.
+        var changes = changes
+        if changes.values.contains(nil) {
+            let stored = Set(names())
+            changes = changes.filter { $0.value != nil || stored.contains($0.key) }
+        }
+        guard !changes.isEmpty else { return true }
         var all: [String: String]
         let exists: Bool
         switch load() {

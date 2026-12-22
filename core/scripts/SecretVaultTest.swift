@@ -63,6 +63,14 @@ struct SecretVaultTest {
         _ = SecretVault.set("proxy@proxy-2", nil)
         check(vault?["proxy@proxy-2"] == nil && vault?["alice@account"] == "new", "removing one secret keeps the others")
 
+        // Opening the vault can ask for the keychain: not for nothing.
+        reads = 0
+        check(SecretVault.commit(["proxy@proxy-9": nil, "proxy-obfs@proxy-9": nil]) && reads == 0,
+              "removing secrets that were never stored does not open the vault")
+        check(SecretVault.commit(["proxy@proxy-9": "p9", "proxy-obfs@proxy-9": nil]) && vault?["proxy@proxy-9"] == "p9"
+              && SecretVault.commit(["proxy@proxy-9": nil]) && vault?["proxy@proxy-9"] == nil && vault?["alice@account"] == "new",
+              "stored ones are still removed")
+
         // A vault the user refused to open is never overwritten.
         refused = true
         let kept = vault
