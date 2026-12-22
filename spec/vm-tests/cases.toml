@@ -6288,9 +6288,16 @@ timeout_sec = 200
 harness = "batch"
 title = "保留登录拦截与网关实际路径"
 actions = ["diag.snapshot", "connect", "disconnect"]
-steps = ["在来宾中对文档地址启动受断线保护的自建连接"]
-expect = ["现场包含实际登录规则、网关放行条数、端口和网关路径"]
-refs = ["DESIGN §98.4"]
+steps = [
+  "在 run 里对文档地址启动受断线保护的自建连接；macOS 弹出的钥匙串授权框不去点",
+  "保存现场，断开，让 run 收尾",
+]
+expect = [
+  "现场包含实际登录规则、网关放行条数、端口和网关路径",
+  "授权框一直开着，App 照样回话：run 回滚了设置，也撤掉了断网兜底",
+]
+refs = ["DESIGN §98.4", "DESIGN §125.19"]
+notes = "2026-12-23 连续三次失败：授权框开着时，App 主线程查有没有密码，跟着一起等"
 
 [[case]]
 id = "OBS-03"
