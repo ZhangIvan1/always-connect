@@ -303,9 +303,25 @@ check_app() { # app
     fi
 }
 
-# Processes of the copy at DEST (the menu-bar App and its settings
-# window share the executable).
-running_pids() { pgrep -f "^$DEST/Contents/MacOS/AlwaysConnect( |$)" 2>/dev/null || true; }
+# Processes of the copy at DEST: the menu-bar App and its settings window.
+# The command line shares the executable and is no reason to wait.
+running_pids() {
+    local commands pid
+    commands=" $(pgrep -f "^$DEST/Contents/MacOS/AlwaysConnect ctl( |$)" 2>/dev/null | tr '\n' ' ' || true)"
+    for pid in $(pgrep -f "^$DEST/Contents/MacOS/AlwaysConnect( |$)" 2>/dev/null || true); do
+        case "$commands" in *" $pid "*) ;; *) echo "$pid" ;; esac
+    done
+}
+
+# `alwaysconnect run` puts the settings and the network back through the App
+# when its command ends. Quitting the App under it would take that away. Asked
+# before and after the download; an App that is already quitting is past it.
+refuse_during_run() {
+    [ -z "$WAIT_PID" ] || return 0
+    if pgrep -f "^$DEST/Contents/MacOS/AlwaysConnect ctl( --json)* run( |$)" >/dev/null 2>&1; then
+        die "alwaysconnect run 正在执行，要等它结束才能更新。什么都没改，等它结束后再更新一次"
+    fi
+}
 
 quit_running() {
     if [ -n "$WAIT_PID" ]; then
@@ -314,6 +330,7 @@ quit_running() {
         kill -0 "$WAIT_PID" 2>/dev/null && die "AlwaysConnect 一分钟内没有退出，未更新"
         RUNNING=1
     fi
+    refuse_during_run
     [ -n "$(running_pids)" ] || return 0
     if [ "$YES" != 1 ]; then
         say "AlwaysConnect 正在运行。更新会先退出它：VPN 会断开，新版打开后自动重新连接（可能要在手机上再确认一次登录）。"
@@ -368,6 +385,7 @@ replace() { # new-app
     OLD=""
 }
 
+refuse_during_run
 if [ -n "$FROM" ]; then
     check_app "$FROM"
     NEW=$FROM
@@ -376,6 +394,7 @@ else
 fi
 
 if [ -n "$STAGE" ]; then
+    refuse_during_run   # the App quits as soon as it has the staged copy
     mkdir -p "$STAGE"
     rm -rf "$STAGE/AlwaysConnect.app"
     ditto "$NEW" "$STAGE/AlwaysConnect.app"
