@@ -755,6 +755,24 @@ fn a_tunnel_that_stays_down_gives_the_network_back_and_keeps_the_session() {
     assert_ne!(state, SessionStatus::Disconnected);
 }
 
+/// A service that took over after a crash or an update: its first attempt can
+/// end without a word from the gateway, too.
+#[test]
+fn a_new_login_keeps_the_saved_session_until_the_gateway_turns_it_down() {
+    let f = stuck(true);
+    std::fs::create_dir(f.dir.join("first")).unwrap();
+    std::fs::write(f.dir.join("cookie.json"),
+        r#"{"cookie":"SESSION1","gateway":"https://vpn.example","serverFingerprint":"","savedAtUnix":1}"#).unwrap();
+    f.engine.start();
+    let again = wait_until(|| f.lines("starts").len() >= 2);
+    std::fs::write(f.dir.join("answer"), "Got inappropriate HTTP CONNECT response: HTTP/1.1 401 Unauthorized\n").unwrap();
+    let refused = wait_until(|| f.lines("starts").iter().any(|start| start == "password p"));
+    let starts = f.lines("starts");
+    drop(f);
+    assert!(again && refused, "{starts:?}");
+    assert_eq!(&starts[..2], ["cookie SESSION1", "cookie SESSION1"], "a silent gateway cost the saved session");
+}
+
 /// launchd sends SIGTERM to the rest of a crashed daemon's process group.
 #[test]
 fn a_crash_of_the_service_does_not_sign_the_session_off() {

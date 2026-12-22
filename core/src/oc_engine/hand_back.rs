@@ -31,9 +31,10 @@ impl Core {
 
     /// The attempt on the saved session ended before a tunnel. Dropping the
     /// session costs another approval on the phone, so a gateway that never
-    /// answered is asked again with it.
+    /// answered is asked again with it. Not only after a drop: a service that
+    /// just took over, after a crash or an update, starts with it as well.
     pub(super) fn session_may_live(&mut self) -> bool {
-        if !self.in_drop_episode || self.gateway_answered {
+        if self.gateway_answered {
             self.silent_since = None;
             return false;
         }
