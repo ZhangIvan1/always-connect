@@ -713,8 +713,10 @@ pub struct Forwarder {
 
 /// How long a restart waits for its own port. A child started just before the
 /// old listener closed keeps a copy until its exec is done, which has taken up
-/// to 15 ms (DESIGN §54.7). Another program's listener still fails, after this.
-const REBIND_LIMIT: Duration = Duration::from_millis(100);
+/// to 15 ms (DESIGN §54.7). Another program's listener still fails, after half
+/// a second; the least number of tries is for a Mac too busy to wake on time.
+const REBIND_LIMIT: Duration = Duration::from_millis(500);
+const REBIND_TRIES: u32 = 10;
 
 fn listener(ty: Type, address: SocketAddrV4) -> io::Result<Socket> {
     let proto = if ty == Type::DGRAM { Protocol::UDP } else { Protocol::TCP };
@@ -722,10 +724,12 @@ fn listener(ty: Type, address: SocketAddrV4) -> io::Result<Socket> {
     s.set_reuse_address(true)?;
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     s.set_nosigpipe(true)?;
-    let deadline = Instant::now() + REBIND_LIMIT;
+    let (deadline, mut tries) = (Instant::now() + REBIND_LIMIT, 1);
     while let Err(error) = s.bind(&SockAddr::from(address)) {
-        if error.kind() != io::ErrorKind::AddrInUse || Instant::now() >= deadline { return Err(error); }
-        std::thread::sleep(Duration::from_millis(2));
+        let given_up = tries >= REBIND_TRIES && Instant::now() >= deadline;
+        if error.kind() != io::ErrorKind::AddrInUse || given_up { return Err(error); }
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(5));
     }
     if ty == Type::STREAM {
         s.listen(16)?;
