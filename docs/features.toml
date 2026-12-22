@@ -168,7 +168,7 @@ mac_proof = "L45"
 [[feature]]
 id = "route-ownership"
 title = "自建连接路由统一及自愈"
-design = ["78", "80", "81", "84", "100", "100.1"]
+design = ["78", "80", "81", "84", "100", "100.1", "125.16"]
 settings = "none: 内部机制"
 panel = "连接状态及直连路由异常"
 panel_status = ["state", "splitWarning"]

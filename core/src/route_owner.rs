@@ -518,10 +518,47 @@ impl<K: Kernel> RouteOwner<'_, K> {
         }
     }
 
+    /// The gateway's route as we add it, but inside our own tunnel. The
+    /// kernel looks for the router when the route is added, and while the
+    /// physical network has no address yet it finds it through the tunnel.
+    /// Nothing reaches the gateway then, and the route looks like someone
+    /// else's: the VPN never came back (§125.16).
+    fn retire_astray(
+        &self,
+        session: &Session,
+        gateway: Ipv4Addr,
+        path: &Physical,
+    ) -> io::Result<()> {
+        let astray = |table: &Table<'_>| {
+            table.host_signature(gateway).map(|row| {
+                row.is_some_and(|row| {
+                    row.flags.contains('G')
+                        && row.flags.contains('S')
+                        && session
+                            .tunnel
+                            .as_ref()
+                            .is_some_and(|tunnel| tunnel.name == row.interface)
+                        && std::iter::once(path)
+                            .chain(&session.gateway_owners)
+                            .any(|known| row.gateway.parse() == Ok(known.router))
+                })
+            })
+        };
+        if self.table(astray)? {
+            self.kernel
+                .route(&["-n", "delete", "-host", &gateway.to_string()]);
+            if self.table(astray)? {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     fn pin_gateway(&self, session: &mut Session, path: &Physical) -> io::Result<()> {
         let Some(gateway) = session.gateway else {
             return Ok(());
         };
+        self.retire_astray(session, gateway, path)?;
         enum Change {
             Borrow,
             Retain,
@@ -573,6 +610,7 @@ impl<K: Kernel> RouteOwner<'_, K> {
                     })
                 })?;
                 if !visible {
+                    self.retire_astray(session, gateway, path)?;
                     return Err(invalid());
                 }
                 session.gateway_owners = if acknowledged {
