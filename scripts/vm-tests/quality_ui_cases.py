@@ -49,6 +49,27 @@ class GuestUI:
         raw = self.guest.graphical_call(f"{self.guest.inputs}/system-check", kind, timeout=7).stdout
         return tuple(map(float, raw.split()))
 
+    def window(self, kind):
+        """The part of an App window that is on the screen, or None without one."""
+        try:
+            x, y, width, height = self.bounds(kind)
+        except (ValueError, subprocess.SubprocessError):
+            return None
+        left, top = max(0, x), max(0, y)
+        return left, top, min(1, x + width) - left, min(1, y + height) - top
+
+    def rows_in(self, kind):
+        """Read one window only, so nothing behind or beside it can answer."""
+        area = self.window(kind)
+        return self.rows(region=area) if area else []
+
+    def panel_rows(self):
+        rows = self.rows_in("menu-panel")
+        if not rows and self.guest.approve_local_network_prompt():
+            _open_panel(self.guest)
+            rows = self.rows_in("menu-panel")
+        return rows
+
     def labels(self, label, region):
         rows = self.rows(label, region=region)
         if rows or region is None:
@@ -153,8 +174,33 @@ class GuestUI:
             self.text(heading, read=lambda: self.rows(region=self.settings_bounds))
         return self.settings_bounds
 
+    def close_settings(self):
+        """By the red button: Command-W would arrive as Option-W."""
+        x, y, _, _ = self.bounds("settings-window")
+        with self.screen() as screen:
+            _require((screen.width, screen.height) == (2048, 1536), "Unexpected guest console dimensions")
+            screen.click(round(x * screen.width) + 51, round(y * screen.height) + 51)
+        _host().await_condition(6, "Settings did not close", lambda: self.window("settings-window") is None)
+
     def panel(self):
-        return _open_panel(self.guest)
+        """Open the panel. macOS can ask about the local network right then,
+        above all after the App restarted, and the question closes the panel."""
+        try:
+            read = _open_panel(self.guest)
+        except RuntimeError:
+            if not self.guest.approve_local_network_prompt():
+                raise
+            read = _open_panel(self.guest)
+
+        def rows():
+            seen = read()
+            if "devicesonlocalnetworks" in _normalize("".join(row["text"] for row in seen)).casefold() \
+                    and self.guest.approve_local_network_prompt():
+                _open_panel(self.guest)
+                seen = read()
+            return seen
+
+        return rows
 
     def answer_network_prompt(self, seconds=8):
         """Answer the local network prompt before a case clicks anything.
@@ -188,6 +234,14 @@ class GuestUI:
         self.click(current, region=(right, row["y"] - 0.018, width * 0.5, 0.036))
         top = max(0, row["y"] - 0.12)
         self.click(desired, region=(right, top, width * 0.5, min(0.24, 1 - top)))
+
+
+def _repeated_sentence(rows, length=8):
+    """Eight characters in a row that a panel shows twice, or None. A sentence
+    can wrap and Vision varies its punctuation, so compare the characters only."""
+    text = "".join(re.sub(r"[\W_]", "", row["text"]) for row in sorted(rows, key=lambda row: row["y"]))
+    return next((part for start in range(len(text) - length)
+                 if (part := text[start:start + length]) in text[start + length:]), None)
 
 
 def _cli(guest, *args):
@@ -359,6 +413,8 @@ def case_drop_13(guest, output):
     def caption(holding):
         caption = ui.expect("The panel did not report the verified packet filter hold",
                             lambda rows: _panel_caption(rows, holding), read=ui.panel())
+        ui.expect("The panel said the same thing twice",
+                  lambda rows: rows and _repeated_sentence(rows) is None, seconds=6, read=ui.panel_rows)
         return caption
 
     with _observe_ui(guest, output, ui):
@@ -461,7 +517,10 @@ def case_egr_16(guest, output):
             actual = _read(guest, "egress", "status")
             _require(actual["on"] and not actual["active"], "The CLI did not distinguish intent from enforcement")
             ui.settings("出口保护", via_panel_row=True)
-            ui.text("个保护已开启")
+            page = lambda: ui.rows(region=ui.settings_bounds)
+            ui.text("未生效", read=page)
+            _require(not any("保护已开启" in _normalize(row["text"]) for row in page()),
+                     "Settings called exit protection on while nothing enforced it")
             evidence["service_stopped"] = {"on": actual["on"], "active": actual["active"]}
             _ui_report(output, evidence)
         finally:
@@ -502,7 +561,7 @@ def case_egr_17(guest, output):
         ui.click("加入例外", bottom=True)
         _ack(output, "exception")
         _phase(guest, output, "persisted")
-        ui.keys("<cmd-down>w<cmd-up>")
+        ui.close_settings()
         ui.settings("出口保护", via_panel_row=True)
         ui.text("美国", read=lambda: ui.rows(region=ui.settings_bounds))
         ui.text("加拿大", read=lambda: ui.rows(region=ui.settings_bounds))
@@ -571,12 +630,22 @@ def _read_speed(ui):
     return values if len(values) == 2 else None
 
 
+def _scroll_to_speeds(ui):
+    """The panel stops at the edge of a screen this small and scrolls (§125.9).
+    The speeds are at the end of the part that scrolls."""
+    x, y, width, height = ui.window("menu-panel")
+    with ui.screen() as screen:
+        screen.scroll_down(round(screen.width * (x + width / 2)), round(screen.height * (y + height * 0.6)), 30)
+        screen.move(round(screen.width * 0.25), round(screen.height * 0.5))
+
+
 def case_trf_02(guest, output):
     ui = GuestUI(guest)
     with _observe_ui(guest, output, ui):
         _phase(guest, output, "idle-before")
         ui.answer_network_prompt()
         ui.panel()
+        _scroll_to_speeds(ui)
         idle = ui.expect("The panel did not report an idle proxy", lambda rates: (
             rates if rates and rates["代理"] == 0 else None), read=lambda: _read_speed(ui))
         _ack(output, "idle-before")

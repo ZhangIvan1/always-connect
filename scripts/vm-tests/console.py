@@ -117,6 +117,9 @@ class Console:
         for buttons in (0, 1, 0):
             self.connection.sendall(struct.pack("!BBHH", 5, buttons, x, y))
 
+    def move(self, x, y):
+        self.connection.sendall(struct.pack("!BBHH", 5, 0, x, y))
+
     def scroll_down(self, x, y, ticks):
         for _ in range(abs(ticks)):
             for buttons in (16 if ticks > 0 else 8, 0):
