@@ -5406,6 +5406,7 @@ Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、
 - 原来 rust-linux 里的秒级检查（发版门槛用例、FFI 位宽、功能登记）挪到新的 `checks` job，任何改动都跑。macos-harness 后半段的脚本 harness 拆到 `macos-harness-2`，与前半段并行。
 - rust-linux、macos、macos-harness、macos-harness-2、macos-openconnect 都会恢复 Cargo 缓存（registry 与 `core/target`），按 job 类型和 Cargo.lock 分键。缓存只在 main 跑全套成功后写入，PR 只读，避免每个 PR 都往 10 GB 的仓库缓存里塞内容。
 - 发版门槛（`scripts/release-ci.py`）的必需名单加入 `checks`、`macos-harness-2`。PR 上被跳过的 job 结论是 skipped，不算通过，所以 main 合并后的那次 run 会跑全套，发版仍要求这一套全绿。
+- 改版本号（`Info.plist`）的 PR 直接跑全套（2026-12-23）：它就是要发的那份代码，合并后 main 复用这次结果，打标签不用再等一轮。
 
 取舍：PR 阶段可能漏掉只有 Intel 或全量本机检查才能发现的问题，由合并后 main 的全套 run 兜底，出问题再在 main 上修。作者仍须按 AGENTS.md 在本机跑 `build-local.sh --tests`。
 
