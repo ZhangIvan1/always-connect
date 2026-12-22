@@ -334,6 +334,26 @@ esac
 "#;
 
     #[test]
+    fn a_drop_keeps_open_what_the_gateway_left_out_of_the_vpn() {
+        let (support, guard, pfctl) = recovery_guard("gateway-networks");
+        std::fs::write(&pfctl, STRICT_PF_FIXTURE).unwrap();
+        std::fs::write(support.join("states"), "").unwrap();
+        let engine = recovery_engine(&support, guard.clone());
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.login_port = Some(443);
+        c.config.login_gateways = vec!["192.0.2.23".into()];
+        for hook in ["connect tun=utun5 gateway=192.0.2.23 lanex=172.31.240.0/20", "attempt-reconnect"] {
+            engine.shared.handle_hook(&mut c, hook);
+            assert!(c.pf_error.is_none() && guard.is_blocking_own());
+            assert!(guard.expected_rules().unwrap().contains("to 172.31.240.0/20 no state"), "{hook}");
+        }
+        assert!(guard.held_record().unwrap().inputs.tunnel_if.is_empty(), "the login set is in force");
+        drop(c);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(support);
+    }
+
+    #[test]
     fn reconnect_checkup_reads_the_current_hold_until_the_tunnel_recovers() {
         use crate::network_check::{self, Output};
         let (support, guard, pfctl) = recovery_guard("check-reconnect-hold");

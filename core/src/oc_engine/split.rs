@@ -673,7 +673,8 @@ impl Shared {
                         "dnsdomains" => c.tunnel_dns_domains = dns_domains(v),
                         "lanex" => {
                             c.gateway_lan_excludes =
-                                v.split(',').filter(|x| crate::network_guard::is_cidr(x)).map(str::to_string).collect()
+                                v.split(',').filter(|x| crate::network_guard::is_cidr(x)).map(str::to_string).collect();
+                            self.guard.note_gateway_networks(&self.holder, &c.gateway_lan_excludes);
                         }
                         "physgw" if is_ipv4(v) => {
                             let previous = c.physical_gateway.replace(v.to_string());

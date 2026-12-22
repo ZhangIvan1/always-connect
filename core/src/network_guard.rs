@@ -31,8 +31,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod login_deadline;
+mod login_networks;
 pub use login_deadline::LoginDeadlineStatus;
 use login_deadline::LoginDeadline;
+use login_networks::{lan_left_out, own_lan_addresses, LoginNetworks};
 
 pub const ANCHOR: &str = "com.apple/300.AlwaysConnect";
 /// Budget for the whole-table fallback of the pre-login cleanup (§94.2).
@@ -76,53 +78,9 @@ pub struct Inputs {
 
 impl Inputs {
     pub fn login(physical: &str, gateways: Vec<String>, port: u16) -> Self {
-        Self { physical_if: physical.to_owned(), gateway_ips: gateways, allow_networks: login_networks(physical, &[], false),
+        Self { physical_if: physical.to_owned(), gateway_ips: gateways, allow_networks: LoginNetworks::default().on(physical),
             login_port: Some(port), strict_dns: true, ..Self::default() }
     }
-}
-
-/// What a login may reach besides the gateway: the networks of the rules and,
-/// unless 本地局域网直连 is off, the network the Mac sits on.
-fn login_networks(physical: &str, configured: &[String], lan_closed: bool) -> Vec<String> {
-    if physical.is_empty() { return Vec::new(); }
-    let mut networks: BTreeSet<_> = configured.iter().cloned().collect();
-    let attached = if lan_closed { Vec::new() } else { crate::direct_routes::attached_interfaces() };
-    for (interface, (lo, hi)) in attached {
-        if interface != physical { continue; }
-        let (first, last) = (std::net::Ipv4Addr::from(lo), std::net::Ipv4Addr::from(hi));
-        let prefix = (lo ^ hi).leading_zeros();
-        if first.is_private() && last.is_private() && prefix >= 8 {
-            networks.insert(format!("{first}/{prefix}"));
-        }
-    }
-    networks.into_iter().collect()
-}
-
-/// Whether the App's list leaves the Mac's own network out: 本地局域网直连 is
-/// off (§26.13). None without a network to tell by.
-fn lan_left_out(networks: &[String], own: &[u32]) -> Option<bool> {
-    let ranges: Vec<_> = networks.iter().filter_map(|network| crate::dns_forwarder::cidr_range(network)).collect();
-    (!own.is_empty()).then(|| !own.iter().any(|ip| ranges.iter().any(|(lo, hi)| (lo..=hi).contains(&ip))))
-}
-
-/// The Mac's addresses on its wired and Wi-Fi networks.
-fn own_lan_addresses() -> Vec<u32> {
-    let attached = crate::direct_routes::attached_networks();
-    crate::direct_routes::assigned_ipv4().unwrap_or_default().into_iter().map(u32::from)
-        .filter(|ip| attached.iter().any(|(lo, hi)| (lo..=hi).contains(&ip))).collect()
-}
-
-fn static_login_networks(text: &str) -> Vec<String> {
-    use crate::dns_forwarder::{cidr_range, SplitRules};
-    // GeoIP entries in the DNS matcher do not denote static direct routes.
-    let entries = text.lines().map(str::trim);
-    let matcher = SplitRules::new(&entries.clone().filter(|line| line.starts_with("except:ipcidr:")).collect::<Vec<_>>());
-    let written = entries.filter_map(|line| line.strip_prefix("directnet:"))
-        .filter(|cidr| cidr_range(cidr).is_some());
-    matcher.effective_networks(written).into_iter().filter_map(|network| {
-        let (lo, hi) = cidr_range(&network)?;
-        Some(format!("{}/{}", std::net::Ipv4Addr::from(lo), (lo ^ hi).leading_zeros()))
-    }).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -368,9 +326,7 @@ impl Pfctl {
 
 struct State {
     record: Option<Record>,
-    login_networks: Vec<String>,
-    /// 本地局域网直连 is off, as far as the App's last list shows (§125.4).
-    lan_closed: bool,
+    login: LoginNetworks,
     own_generation: u64,
     active_own: Option<String>,
     owner_present: bool,
@@ -423,8 +379,7 @@ impl Guard {
             settings,
             state: Mutex::new(State {
                 record: None,
-                login_networks: Vec::new(),
-                lan_closed: false,
+                login: LoginNetworks::default(),
                 own_generation: 0,
                 active_own: None,
                 owner_present: false,
@@ -478,6 +433,7 @@ impl Guard {
         let mut s = self.state.lock().unwrap();
         self.clear_login_deadline(&mut s);
         s.own_generation += 1;
+        s.login.gateway.clear();
         format!("own:{}", s.own_generation)
     }
 
@@ -498,7 +454,7 @@ impl Guard {
         if Self::is_stale(&state, holder) { return Err("连接请求已过期".into()); }
         self.clear_login_deadline(&mut state);
         let mut next = inputs.clone();
-        next.allow_networks = login_networks(&inputs.physical_if, &state.login_networks, state.lan_closed);
+        next.allow_networks = state.login.on(&inputs.physical_if);
         next.login_generation = state.own_generation;
         if let Some(error) = self.apply_locked(&mut state, holder, false, &next) { return Err(error); }
         Ok(())
@@ -506,9 +462,9 @@ impl Guard {
 
     /// Keep the login policy current even before a login holder exists.
     pub(crate) fn update_login_networks(self: &Arc<Self>, rules: &str) -> Option<String> {
-        let networks = static_login_networks(rules);
+        let networks = login_networks::of_rules(rules);
         let mut state = self.state.lock().unwrap();
-        state.login_networks = networks;
+        state.login.rules = networks;
         self.login_networks_changed(state)
     }
 
@@ -520,27 +476,32 @@ impl Guard {
 
     fn close_lan(self: &Arc<Self>, closed: bool) -> Option<String> {
         let mut state = self.state.lock().unwrap();
-        if std::mem::replace(&mut state.lan_closed, closed) == closed { return None; }
+        if std::mem::replace(&mut state.login.lan_closed, closed) == closed { return None; }
         self.login_networks_changed(state)
     }
 
-    fn login_networks_changed(self: &Arc<Self>, mut state: std::sync::MutexGuard<'_, State>) -> Option<String> {
-        let (networks, lan_closed) = (state.login_networks.clone(), state.lan_closed);
-        if let Some(task) = state.login_deadline.as_mut() {
-            task.update_networks(&networks, lan_closed);
-        }
+    /// What the gateway left out of the VPN, for the login set of a later
+    /// drop; the tunnel's set has it from the engine.
+    pub(crate) fn note_gateway_networks(&self, holder: &str, networks: &[String]) {
+        let mut state = self.state.lock().unwrap();
+        if !Self::is_stale(&state, holder) { state.login.gateway = networks.to_vec(); }
+    }
+
+    fn login_networks_changed(self: &Arc<Self>, mut guarded: std::sync::MutexGuard<'_, State>) -> Option<String> {
+        let state = &mut *guarded;
+        if let Some(task) = state.login_deadline.as_mut() { task.update_networks(&state.login); }
         // Only the login set (no tunnel yet, as text() decides) uses the
         // login allowlist. A split connection's tunnel set also blocks and
         // keeps its login port; its allowlist comes from the engine (§115).
         let Some(record) = state.record.as_ref().filter(|record| {
             !record.connected && record.inputs.login_port.is_some() && record.inputs.tunnel_if.is_empty()
         }) else { return None };
-        let allow_networks = login_networks(&record.inputs.physical_if, &networks, lan_closed);
+        let allow_networks = state.login.on(&record.inputs.physical_if);
         if record.inputs.allow_networks == allow_networks { return None; }
         let removed = record.inputs.allow_networks.iter().any(|network| !allow_networks.contains(network));
         let holder = record.holder.clone();
         let next = Inputs { allow_networks, ..record.inputs.clone() };
-        if let Some(error) = self.apply_locked(&mut state, &holder, false, &next) {
+        if let Some(error) = self.apply_locked(state, &holder, false, &next) {
             return Some(error);
         }
         let error = if removed {
@@ -552,7 +513,7 @@ impl Guard {
             policy.and_then(|policy| crate::pf_verify::clear_states(&policy, |args| state.pf.audit(args, deadline)))
                 .err().map(|_| "放行规则已更新，旧连接清理未确认".to_owned())
         } else { None };
-        drop(state);
+        drop(guarded);
         crate::reroute::request(crate::reroute::RULES);
         error
     }
@@ -1156,7 +1117,7 @@ esac
         assert_eq!(guard.update_login_networks(updated), None);
         let after = guard.held_record().unwrap();
         assert_eq!(after, Record {
-            inputs: Inputs { allow_networks: login_networks("en0", &["203.0.113.0/25".into()], false), ..original.inputs.clone() },
+            inputs: Inputs { allow_networks: LoginNetworks { rules: vec!["203.0.113.0/25".into()], ..Default::default() }.on("en0"), ..original.inputs.clone() },
             ..original
         });
         assert!(rules().contains("to 203.0.113.0/25 no state"));
@@ -1178,6 +1139,20 @@ esac
         assert_eq!(guard.held_record().unwrap().inputs.allow_networks, ["198.51.100.0/24"], "the next login opened it again");
         guard.close_lan(false);
         assert_eq!(guard.held_record().unwrap().inputs.allow_networks, open);
+
+        // What the gateway left out follows the same switch, in this connection only.
+        let modem = "to 172.31.240.0/20 no state";
+        guard.note_gateway_networks(&holder, &["172.31.240.0/20".into()]);
+        guard.install_login(&holder, &inputs).unwrap();
+        assert!(rules().contains(modem));
+        guard.close_lan(true);
+        assert!(!rules().contains(modem));
+        guard.close_lan(false);
+        assert!(rules().contains(modem));
+        let next = guard.new_own_holder();
+        guard.note_gateway_networks(&holder, &["172.31.240.0/20".into()]);
+        guard.install_login(&next, &inputs).unwrap();
+        assert!(!rules().contains(modem), "another connection has not heard from its gateway yet");
     }
 
     #[test]
