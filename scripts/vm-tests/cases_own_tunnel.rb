@@ -200,7 +200,10 @@ def own_tun_failure_evidence(directory, probe_handshakes)
   { connection: status.fetch('connection').fetch('state'), last_error: status['last_error'],
     waiting: status['waiting'], gateway_events: events.to_h { |name| [name, own_tun_events(directory, name).size] },
     gateway_tls_failures: failures, tls_server_names: server_names, relay_handshake_timeout: own_tun_last_handshake_timeout,
-    relay_events: relay }
+    relay_events: relay, routes: { default: own_tun_route, tunnel_dns: own_tun_route(OWN_TUN_ANSWER) },
+    route_table: command('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.drop(4).map { |line| line.split.first(4).join(' ') }.first(60),
+    relay_log: File.readlines(File.expand_path('~/Library/Logs/AlwaysConnect/relay.log'), encoding: 'UTF-8').last(30).map { |line| line.scrub.strip[0, 240] },
+    service_log: own_helper_log.last(70).map { |line| line[0, 240] } }
 rescue StandardError
   {}
 end

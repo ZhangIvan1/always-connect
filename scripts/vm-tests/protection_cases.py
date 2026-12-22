@@ -1,7 +1,7 @@
 """Host orchestration for guarded protection checks in a disposable guest."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 import subprocess
 import sys
@@ -17,7 +17,7 @@ from lifecycle_cases import (
 # This program is passed directly to the guest's system Ruby through its existing
 # administrator connection. It never executes code from the guest output share.
 # Only the vmtest child opens output paths. The root process reads fixed markers.
-OWN_VAULT_CASES = frozenset(("DROP-11", "OWN-01", "OWN-03", "OFF-01"))
+OWN_VAULT_CASES = frozenset(("DROP-11", "OWN-03", "OFF-01"))
 
 
 _OBSERVER = r'''
@@ -28,6 +28,7 @@ require 'open3'
 require 'socket'
 require 'tempfile'
 require 'time'
+require 'timeout'
 
 PF = '/sbin/pfctl'
 ANCHOR = 'com.apple/300.AlwaysConnect'
@@ -37,7 +38,13 @@ TCPDUMP = '/usr/sbin/tcpdump'
 IPCONFIG = '/usr/sbin/ipconfig'
 TARGET = '192.0.2.29'
 NEW_DNS = '192.0.2.53'
+IPV6_PROBES = '2001:db8:ffff::/48'
 OPENCONNECT = '/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect'
+SUPPORT = '/Library/Application Support/AlwaysConnect'
+APP = '/Applications/AlwaysConnect.app'
+APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
+# Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb).
+CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9])|DNS-0[7-9]|UI-0[2457])\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -60,6 +67,10 @@ def wait_for(seconds, reason)
 end
 
 def guard!(account, minimum)
+  # The installer refuses an update while `alwaysconnect run` is at work, so
+  # this case has no run around it. Its clone goes away whatever happens.
+  return Time.now.to_i + 3600 if ARGV.fetch(0) == 'OWN-TUN-18'
+
   boot = read_command('/usr/sbin/sysctl', '-n', 'kern.bootsessionuuid').strip
   File.open(DEADLINE, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |record|
     info = record.stat
@@ -124,6 +135,31 @@ def kill_openconnect(account)
   end
 end
 
+# A public-looking IPv6 network on en0. The neighbour entry stands in for a
+# router, so packets really leave the card; nothing behind it forwards them.
+def ipv6_network(interface, present)
+  route = %w[/sbin/route -n]
+  router = "fe80::1%#{interface}"
+  if present
+    read_command('/sbin/ifconfig', interface, 'inet6', '2001:db8:5::2', 'prefixlen', '64', 'alias')
+    read_command('/usr/sbin/ndp', '-s', router, '02:00:5e:00:53:01')
+    read_command(*route, 'add', '-inet6', 'default', router)
+  else
+    system(*route, 'delete', '-inet6', 'default', router, out: File::NULL, err: File::NULL)
+    system('/usr/sbin/ndp', '-d', router, out: File::NULL, err: File::NULL)
+    system('/sbin/ifconfig', interface, 'inet6', '2001:db8:5::2', '-alias', out: File::NULL, err: File::NULL)
+  end
+end
+
+# Proves the capture and the route: the same probe is visible while direct.
+def ipv6_control(route)
+  _, status = Timeout.timeout(12) do
+    Open3.capture2e({'LC_ALL' => 'C'}, TCPDUMP, '--immediate-mode', '-n', '-c', '1', '-i', route.fetch(:interface),
+                    "ip6 and dst net #{IPV6_PROBES}")
+  end
+  { ipv6_probe_seen: status.success? }
+end
+
 def helper_pid
   text = read_command('/bin/launchctl', 'print', JOB)
   Integer(text[/^\s+pid = ([1-9]\d*)$/, 1] || '0', 10)
@@ -139,6 +175,23 @@ def restart_helper(account)
     current = helper_pid
     { pid_changed: true, signal: 9 } if current > 1 && current != previous
   end
+end
+
+# DROP-08: in root's private directory nobody can open the App, neither the
+# background service nor anyone in the user's session. The fallback of the
+# guarded run has to be due after the case's 150-second limit.
+def take_app_away(account)
+  due = guard!(account, 160)
+  raise 'The guest App is not where it was installed' unless File.directory?(APP) && !File.symlink?(APP)
+  File.rename(APP, APP_ASIDE)
+  { fallback_seconds_left: due - Time.now.to_i }
+end
+
+# Also runs when the observer exits, so a case that stopped half way still
+# leaves the guest with its App.
+def put_app_back
+  File.rename(APP_ASIDE, APP) if File.directory?(APP_ASIDE)
+  { app_installed: File.directory?(APP) }
 end
 
 def network
@@ -225,6 +278,7 @@ def capture_evidence(pcap, route, capture_count, drops, duration)
   count = packet_count(pcap, forbidden)
   evidence = { duration_seconds: duration.round(2), outbound_packets: total, forbidden_packets: count,
                new_dns_packets: packet_count(pcap, "dst host #{NEW_DNS} and (udp or tcp) and dst port 53"),
+               ipv6_probe_packets: packet_count(pcap, "ip6 and dst net #{IPV6_PROBES}"),
                multicast_icmpv6_with_extension: packet_count(pcap, "(#{multicast_icmp}) and not icmp6"),
                kernel_drops: drops.sum, dhcp_client_packets: packet_count(pcap, dhcp), gateway_ping_packets: packet_count(pcap, ping) }
   if count.positive?
@@ -248,7 +302,11 @@ end
 
 def capture_packets(directory, account, route, case_id)
   fixed_window = %w[DROP-02 DROP-05].include?(case_id)
-  limit = case_id == 'DROP-06' ? 65 : 40
+  limit = if CONNECTED.match?(case_id)
+            150
+          else
+            case_id == 'DROP-06' ? 65 : 40
+          end
   guard!(account, limit + 8)
   outgoing = "ether src #{route.fetch(:mac)} and (ip or ip6 or arp)"
   # -U only flushes the output file. Deliver packets as they arrive for
@@ -342,8 +400,8 @@ end
 case_id = ARGV.fetch(0)
 raise 'Expected a registered protection case' unless %w[
   DROP-01 DROP-02 DROP-03 DROP-05 DROP-06 DROP-07 DROP-08 DROP-09 DROP-10 DROP-11 DROP-16
-  DIAG-06 LAN-01 OWN-01 OWN-03 OFF-01 FB-06
-].include?(case_id)
+  DIAG-06 OWN-03 OFF-01 FB-06
+].include?(case_id) || CONNECTED.match?(case_id)
 account = Etc.getpwnam('vmtest')
 raise 'Expected the dedicated guest sudo identity' unless Process.euid.zero? && account.uid.positive? &&
   ENV['SUDO_USER'] == account.name && ENV['SUDO_UID'] == account.uid.to_s &&
@@ -357,8 +415,18 @@ end
 directory = File.join('/Volumes/My Shared Files/output', case_id)
 seen = {}
 worker = nil
-route = nil
+# Once a tunnel is up it owns the default route, so find en0 before that.
+route = CONNECTED.match?(case_id) ? network : nil
 Signal.trap('HUP', 'IGNORE')
+if case_id == 'OWN-TUN-17'
+  # The staged gateway answers through an SSH forward that reaches this guest
+  # from the router's address. Closing the home network would cut that too, and
+  # the tunnel with it, which no real gateway is. An anchor before the App's
+  # lets only those packets pass.
+  read_command('/bin/sh', '-c', 'printf "%s\\n" "$1" | "$2" -a "$3" -f - 2>/dev/null', 'sh',
+               "pass out quick on #{route.fetch(:interface)} inet proto tcp from any port 22 to #{route.fetch(:gateway)} no state",
+               PF, 'com.apple/100.VMTestGateway')
+end
 answer(directory, 'observer', account, { ready: true })
 if case_id == 'FB-06'
   begin
@@ -367,6 +435,7 @@ if case_id == 'FB-06'
     answer(directory, 'fallback-link', account, { error: error.message })
   end
 end
+at_exit { put_app_back }
 wait_for(280, 'The guest observer exceeded its deadline') do
   break if File.file?(File.join(directory, 'observer-stop'))
 
@@ -376,6 +445,10 @@ wait_for(280, 'The guest observer exceeded its deadline') do
     seen[name] = true
     begin
       case name
+      when 'gateway-channel-closed'
+        raise 'Unexpected gateway channel request' unless case_id == 'OWN-TUN-17'
+        read_command(PF, '-a', 'com.apple/100.VMTestGateway', '-F', 'rules')
+        answer(directory, name, account, { closed: true })
       when /\A(?:held|after|sample|released)-[0-9]{1,2}\z/
         guard!(account, 2)
         status = if name.start_with?('released-')
@@ -388,30 +461,43 @@ wait_for(280, 'The guest observer exceeded its deadline') do
         end
         answer(directory, name, account, status)
       when 'restart-helper'
-        raise 'Unexpected restart request' unless case_id == 'DROP-09'
+        raise 'Unexpected restart request' unless case_id == 'DROP-09' || CONNECTED.match?(case_id)
         answer(directory, name, account, restart_helper(account))
+      when 'take-app-away', 'put-app-back'
+        raise 'Unexpected App bundle request' unless case_id == 'DROP-08'
+        answer(directory, name, account, name == 'take-app-away' ? take_app_away(account) : put_app_back)
       when /\Aanchor-[0-9]\z/
         raise 'Unexpected anchor snapshot request' unless case_id == 'DIAG-06'
         guard!(account, 5)
         answer(directory, name, account, anchor_snapshot)
       when 'own-clean'
-        raise 'Unexpected own connection inspection' unless %w[OWN-01 OWN-03].include?(case_id)
+        raise 'Unexpected own connection inspection' unless %w[DROP-11 OWN-03].include?(case_id) || CONNECTED.match?(case_id)
         guard!(account, 5)
-        routes = '/Library/Application Support/AlwaysConnect/direct-routes'
-        answer(directory, name, account, { openconnect_processes: own_children.size,
-                                           direct_routes_absent: !(File.exist?(routes) || File.symlink?(routes)) })
+        journals = %w[route-ledger route-state direct-routes].select do |journal|
+          File.symlink?(File.join(SUPPORT, journal)) || File.exist?(File.join(SUPPORT, journal))
+        end
+        answer(directory, name, account, { openconnect_processes: own_children.size, route_journals: journals })
       when /\Akill-openconnect-[1-3]\z/
-        raise 'Unexpected OpenConnect kill request' unless case_id == 'OWN-03'
+        raise 'Unexpected OpenConnect kill request' unless case_id == 'OWN-03' || CONNECTED.match?(case_id)
         answer(directory, name, account, kill_openconnect(account))
       when 'capture-start'
-        raise 'Unexpected capture request' unless %w[DROP-02 DROP-05 DROP-06 DROP-07 DROP-16].include?(case_id) && worker.nil?
-        route = network
+        raise 'Unexpected capture request' unless worker.nil? &&
+          (%w[DROP-02 DROP-05 DROP-06 DROP-07 DROP-16].include?(case_id) || CONNECTED.match?(case_id))
+        route ||= network
         worker = Thread.new do
           capture_packets(directory, account, route, case_id)
         rescue StandardError => error
           answer(directory, File.file?(File.join(directory, 'capture-start.reply')) ? 'capture-result' : 'capture-start',
                  account, { error: error.message })
         end
+      when 'ipv6-up'
+        raise 'Unexpected IPv6 request' unless CONNECTED.match?(case_id)
+        guard!(account, 40)
+        ipv6_network(route.fetch(:interface), true)
+        answer(directory, name, account, { ipv6_network: true })
+      when 'ipv6-control'
+        raise 'Unexpected IPv6 request' unless CONNECTED.match?(case_id)
+        answer(directory, name, account, ipv6_control(route))
       when 'renew-dhcp'
         raise 'Unexpected DHCP renewal request' unless case_id == 'DROP-02' && worker&.alive? && route
         answer(directory, name, account, dhcp_renew(account, route))
@@ -426,6 +512,7 @@ wait_for(280, 'The guest observer exceeded its deadline') do
   end
   false
 end
+ipv6_network(route.fetch(:interface), false) if seen['ipv6-up']
 if worker && !worker.join(7)
   raise 'The guest capture worker did not stop'
 end
@@ -442,6 +529,31 @@ def _panel_caption(rows, holding):
     if any(caption in text for caption in held):
         return None
     return next((caption for caption in direct if caption in text), None)
+
+
+@contextmanager
+def root_observer(guest, output, case_id):
+    """Run the case's guest-root half: firewall reads, the en0 capture and the kills."""
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", _OBSERVER, case_id, timeout=292)
+        try:
+            def ready():
+                if observer.done():
+                    raise RuntimeError("The guest root observer exited before the protection test started")
+                return (output / "observer.reply").is_file()
+
+            _host().await_condition(18, "The guest root observer did not start", ready)
+            yield
+        finally:
+            (output / "observer-stop").touch()
+            primary = sys.exc_info()[0]
+            try:
+                observer.result(timeout=14)
+            except (subprocess.SubprocessError, TimeoutError) as error:
+                finished = (output / "observer-finished.reply").is_file()
+                disconnected = isinstance(error, subprocess.CalledProcessError) and error.returncode == 255
+                if primary is None and not (finished and disconnected):
+                    raise RuntimeError("The guest root observer did not exit cleanly") from error
 
 
 def _run(guest, output, case_id):
@@ -483,45 +595,27 @@ def _run(guest, output, case_id):
                 observed["timeout_seconds"] = error.timeout
             raise GuestCaseFailure(case_id, {"status": "blocked", "observed": observed,
                                              "notes": f"Protection preflight failed at {phase}"}) from error
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", _OBSERVER, case_id, timeout=292)
+        with root_observer(guest, output, case_id):
+            _launch(guest, output, case_id)
+            if case_id in OWN_VAULT_CASES:
+                host.wait_for_guest_case(guest, case_id, output / "exit-code")
+            panel = {}
+            if case_id == "DROP-09":
+                _await_file(output, "panel-ready", 115)
+                read_panel = _open_panel(guest)
+                caption = host.await_condition(10, "The panel did not show the hold the new service took over",
+                                               lambda: _panel_caption(read_panel(), holding=True))
+                panel = {"panel_caption": caption}
+                (output / "panel-verified").touch()
             try:
-                def ready():
-                    if observer.done():
-                        raise RuntimeError("The guest root observer exited before the protection test started")
-                    return (output / "observer.reply").is_file()
-
-                host.await_condition(18, "The guest root observer did not start", ready)
-                _launch(guest, output, case_id)
-                if case_id in OWN_VAULT_CASES:
-                    host.wait_for_guest_case(guest, case_id, output / "exit-code")
-                panel = {}
-                if case_id == "DROP-09":
-                    snapshot = json.loads(_await_file(output, "panel-ready", 115).read_text())
-                    read_panel = _open_panel(guest)
-                    caption = host.await_condition(10, "The protection panel and verified guest state differed",
-                                                   lambda: _panel_caption(read_panel(), snapshot["holding"]))
-                    panel = {"panel_caption": caption}
-                    (output / "panel-verified").touch()
-                try:
-                    observed = _guest_result(output, 270 if case_id == "DROP-08" else 180)
-                finally:
-                    if case_id in ("DROP-05", "DROP-06", "OFF-01", "FB-06"):
-                        guest.connect(same_boot=True)
-                if case_id == "FB-06":
-                    observed.update(_fb_06_verdict(guest, output, since, observed))
-                host.await_condition(5, "The guarded guest run left a fallback registration", lambda: _fallback_clean(guest))
-                return {**observed, **panel}
+                observed = _guest_result(output, 270 if case_id == "DROP-08" else 180)
             finally:
-                (output / "observer-stop").touch()
-                primary = sys.exc_info()[0]
-                try:
-                    observer.result(timeout=14)
-                except (subprocess.SubprocessError, TimeoutError) as error:
-                    finished = (output / "observer-finished.reply").is_file()
-                    disconnected = isinstance(error, subprocess.CalledProcessError) and error.returncode == 255
-                    if primary is None and not (finished and disconnected):
-                        raise RuntimeError("The guest root observer did not exit cleanly") from error
+                if case_id in ("DROP-05", "DROP-06", "OFF-01", "FB-06"):
+                    guest.connect(same_boot=True)
+            if case_id == "FB-06":
+                observed.update(_fb_06_verdict(guest, output, since, observed))
+            host.await_condition(5, "The guarded guest run left a fallback registration", lambda: _fallback_clean(guest))
+            return {**observed, **panel}
 
 
 def case_drop_01(guest, output):
@@ -570,16 +664,8 @@ def case_drop_16(guest, output):
     return _run(guest, output, "DROP-16")
 
 
-def case_lan_01(guest, output):
-    return _run(guest, output, "LAN-01")
-
-
 def case_diag_06(guest, output):
     return _run(guest, output, "DIAG-06")
-
-
-def case_own_01(guest, output):
-    return _run(guest, output, "OWN-01")
 
 
 def case_own_03(guest, output):

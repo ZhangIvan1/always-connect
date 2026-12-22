@@ -75,10 +75,11 @@ def _selected_rows(data, args, tier, groups):
             rows = [row for row in rows if row[key] in requested]
     if args.case:
         try:
-            batch.diagnostic_group(data, args.case)
+            for case_id in args.case:
+                batch.diagnostic_group(data, case_id)
         except RuntimeError as error:
             raise ValueError(str(error)) from error
-        return [row for row in rows if row["id"] == args.case]
+        return [row for row in rows if row["id"] in args.case]
     if tier == "smoke":
         return [row for row in rows if row["group"] == "smoke"]
     regular = [row for row in rows if tier != "p0" or row["priority"] == "P0"]
@@ -112,7 +113,8 @@ def _print_plan(data, args, rows, details):
               row["method"] in ("vm", "vm-approx") and row.get("harness") == "batch"]
     groups = batch.regression_groups(data, (row["id"] for row in guests))
     waves = {name: [{"name": unit.name, "case_ids": [row["id"] for row in unit.rows]} for unit in units]
-             for name, units in zip(("smoke", "guest", "service"), regression_plan.waves(guests)) if units}
+             for name, units in zip(("smoke", "guest", "service"),
+                                    regression_plan.waves(guests, per_case=bool(args.case))) if units}
     if args.json:
         print(json.dumps({**details, "groups": groups, "waves": waves, "guest_cases": len(guests),
                           "slots": args.slots}, ensure_ascii=True))
@@ -261,6 +263,7 @@ def _start(host, args, data, selected, tier, *, min_free_gib=None, output=None):
     settings = None if mode == "resume" else {
         "tier": tier,
         "continue_on_smoke_fail": args.continue_on_smoke_fail,
+        "per_case": bool(getattr(args, "case", None)),
     }
     if mode == "resume" and args.continue_on_smoke_fail:
         settings = {"continue_on_smoke_fail": True}

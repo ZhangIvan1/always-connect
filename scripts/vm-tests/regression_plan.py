@@ -45,18 +45,22 @@ class Unit:
 def _bucket(row):
     fixtures = set(row["requires"])
     guest_dns = bool(fixtures & {"dns", "dns_control", "product_probe"})
+    # A saved credential makes the App ask for the keychain. Cases that do not
+    # expect that question must not share a guest with one (PRX-10).
+    if "hysteria_vault" in fixtures:
+        return "vault-dns" if guest_dns else "vault-system"
     if row["group"] == "ui" or "console" in fixtures:
         return "console-dns" if guest_dns else "console-system"
-    if fixtures & {"tls_cert", "hysteria_vault", "hysteria_rejections", "dns_control", "direct_origin"}:
+    if fixtures & {"tls_cert", "dns_control", "direct_origin"}:
         return "proxy-dns" if guest_dns else "proxy-system"
     return "control-dns" if guest_dns else "control-system"
 
 
-def _units(rows, wave):
+def _units(rows, wave, per_case=False):
     buckets = {}
     for row in rows:
         isolation = row["isolation"]
-        if isolation == "fresh-base":
+        if isolation == "fresh-base" or per_case and isolation == "fresh-clone":
             # Installation and uninstall cases can consume the entire guest.
             key = (row["id"], isolation)
         elif isolation == "fresh-clone":
@@ -70,7 +74,8 @@ def _units(rows, wave):
             for (name, isolation), members in buckets.items()]
 
 
-def waves(rows, history=None):
+def waves(rows, history=None, *, per_case=False):
+    """per_case lets a short list of isolated cases use both guest slots."""
     smoke, parallel, tail = [], [], []
     for row in rows:
         if row["group"] == "smoke":
@@ -80,5 +85,5 @@ def waves(rows, history=None):
         else:
             parallel.append(row)
     return (_units(smoke, "smoke"),
-            sorted(_units(parallel, "guest"), key=lambda unit: (-estimated_seconds(unit.rows, history), unit.name)),
+            sorted(_units(parallel, "guest", per_case), key=lambda unit: (-estimated_seconds(unit.rows, history), unit.name)),
             _units(tail, "service"))

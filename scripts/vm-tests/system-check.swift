@@ -22,6 +22,10 @@ struct SystemCheck {
             && (try? String(contentsOf: marker, encoding: .utf8)) == "alwaysconnect-test-guest\n"
     }
 
+    static func printFrame(_ bounds: CGRect, in display: CGRect) {
+        print("\((bounds.minX - display.minX) / display.width) \((bounds.minY - display.minY) / display.height) \(bounds.width / display.width) \(bounds.height / display.height)")
+    }
+
     static func uiWindow(_ kind: String) {
         let applicationPIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.alwaysconnect.app")
             .map(\.processIdentifier))
@@ -39,7 +43,18 @@ struct SystemCheck {
                 }
             case "settings-window":
                 if bounds.width >= 850, bounds.height >= 400 {
-                    print("\((bounds.minX - display.minX) / display.width) \((bounds.minY - display.minY) / display.height) \(bounds.width / display.width) \(bounds.height / display.height)")
+                    printFrame(bounds, in: display)
+                    return
+                }
+            case "menu-panel":
+                // MenuPanel hangs from the menu bar and is always 340 points wide.
+                if bounds.width == 340, bounds.height >= 200 {
+                    printFrame(bounds, in: display)
+                    return
+                }
+            case "wizard-window":
+                if bounds.size == CGSize(width: 640, height: 540) {
+                    printFrame(bounds, in: display)
                     return
                 }
             default:
@@ -62,7 +77,7 @@ struct SystemCheck {
             return
         }
         guard args.count == 2, isTestGuest() else { exit(2) }
-        if ["menu-button", "settings-window"].contains(args[1]) {
+        if ["menu-button", "settings-window", "menu-panel", "wizard-window"].contains(args[1]) {
             uiWindow(args[1])
             return
         }

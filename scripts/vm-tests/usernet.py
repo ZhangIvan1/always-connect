@@ -31,6 +31,11 @@ SHA256 = "25d14c07b1aa04a99ceca014be7fb723be045a8884320b59e5b14dbe58e1eff3"
 GATEWAY_ADDRESS = "192.168.127.1"
 GUEST_ADDRESS = "192.168.127.2"
 HOST_ADDRESS = "192.168.127.254"
+# The same router under a second address, for a guest that changes networks.
+SECOND_ROUTER = "192.168.127.253"
+# A device one router further than the guest's own network, like the modem's
+# page at home. It leads to host loopback too, so nothing real is contacted.
+SECOND_HOP = "192.168.200.1"
 # Virtualization.framework wants a receive buffer at least four times the
 # send buffer on a file-handle network attachment; gvproxy uses the same.
 SEND_BUFFER = 1 << 20
@@ -79,8 +84,11 @@ def _free_port():
 def configuration(mac, ssh_port):
     """gvproxy's config file. Its built-in lease of GUEST_ADDRESS is for one
     fixed MAC, and Tart gives a clone a new MAC when another running VM uses
-    the same one, so each VM's network leases the address to its own MAC."""
+    the same one, so each VM's network leases the address to its own MAC.
+    gvproxy's own defaults are HOST_ADDRESS in both of the next entries."""
     return {"stack": {"dhcpStaticLeases": {GUEST_ADDRESS: mac},
+                      "nat": {HOST_ADDRESS: "127.0.0.1", SECOND_HOP: "127.0.0.1"},
+                      "gatewayVirtualIPs": [HOST_ADDRESS, SECOND_ROUTER],
                       "forwards": {f"127.0.0.1:{ssh_port}": f"{GUEST_ADDRESS}:22"}}}
 
 
