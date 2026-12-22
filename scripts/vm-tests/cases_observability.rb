@@ -43,7 +43,6 @@ def obs_guarded_login(scratch, protected_login: true, fault: 'observability-gate
       cli('config', 'set', 'general.auto_connect_on_launch', 'off')
       cli('config', 'set', 'local.on_demand_enabled', 'off')
       cli('config', 'set', 'cisco.server', JSON.generate([{ name: 'VPN-A', address: OBS_LOGIN_GATEWAY }]))
-      cli('mode', 'set', 'own')
       cli('server', 'select', 'VPN-A')
       command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
       if protected_login

@@ -153,7 +153,7 @@ def _status(guest, version):
     # Configured drop protection is normally on even while fully disconnected.
     # Compare the saved preference and direct split state rather than toggling them.
     preferences = (value("connection", "engine"), value("drop_protection", "on"), value("split", "direct"))
-    _check(preferences[0] in ("cisco", "own") and all(type(flag) is bool for flag in preferences[1:]),
+    _check(preferences[0] == "own" and all(type(flag) is bool for flag in preferences[1:]),
            "Incomplete App status")
     return _fingerprint((version, preferences))
 

@@ -57,7 +57,7 @@ def _green_badge_pixels(frame, location):
 
 
 def _replacement_badge(rows):
-    titles = [row for row in rows if "".join(row["text"].split()) == "自建连接的DNS"]
+    titles = [row for row in rows if "".join(row["text"].split()) == "Cisco的DNS"]
     if len(titles) != 1:
         return None
     title = titles[0]

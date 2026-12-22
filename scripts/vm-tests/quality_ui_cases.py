@@ -121,7 +121,7 @@ class GuestUI:
                     # spacing in a 52-point bar. This Retina fixture is 2x.
                     offset = (entries.index(page) - 3) * 128
                     screen.click(round((x + width / 2) * screen.width + offset), round(y * screen.height + 52))
-        heading = {"连接": "打开 App 时自动连接", "分流": "按网站分流", "出口保护": "添加保护"}.get(page)
+        heading = {"连接": "打开 App 时自动连接", "分流": "同一网站命中多处时", "出口保护": "添加保护"}.get(page)
         if heading:
             self.text(heading, read=lambda: self.rows(region=self.settings_bounds))
         return self.settings_bounds

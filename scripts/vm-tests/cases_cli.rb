@@ -393,7 +393,6 @@ public def case_diag_04(scratch)
     rule = "full:#{marker}-rule.example"
     certificate = "#{marker}-certificate"
     settings = JSON.parse(File.read(original)).fetch('settings')
-    settings['connectionMode'] = 'own'
     cli_case_with_certificate(scratch, certificate) do |fingerprint|
       settings['clientCertificate'] = fingerprint
       cli_case_with_preferences(settings, username: username) do
@@ -732,27 +731,21 @@ public def case_cli_09(scratch)
   cli_case_guest_without_credentials
   cli_case_with_snapshot(scratch) do |original|
     settings = JSON.parse(File.read(original)).fetch('settings')
-    settings['connectionMode'] = 'cisco'
     cli_case_with_preferences(settings) do
       cli_case_seed_servers
       baseline = cli_case_snapshot(scratch, 'before')
       codes = %w[failed usage unavailable needs_human timeout]
       retry_login = cli_case_failure('retry-login', limit: 15, codes: codes)
       cli_case_snapshot_matches(baseline, cli_case_snapshot(scratch, 'after-retry'))
-
-      mode, mode_status, mode_seconds = cli_case_observe('mode', 'set', 'own', limit: 15)
-      check(mode_status.success? && mode.dig('result', 'accepted') == true &&
-            setting('local.connection_mode') == 'own', 'Offline mode change did not take effect')
-      with_own = cli_case_snapshot(scratch, 'after-mode')
       connect = cli_case_failure('connect', limit: 15, codes: codes)
-      cli_case_snapshot_matches(with_own, cli_case_snapshot(scratch, 'after-connect'))
+      cli_case_snapshot_matches(baseline, cli_case_snapshot(scratch, 'after-connect'))
 
       switch, switch_status, switch_seconds = cli_case_observe('server', 'switch', 'VPN-B', limit: 15)
       check(switch_status.success? && switch.dig('result', 'accepted') == true &&
             setting('cisco.selected') == 'VPN-B', 'Offline server selection did not take effect')
       check(online?, 'Public HTTPS failed after unattended actions')
       cli_case_direct
-      { retry: retry_login, connect: connect, mode_switch_seconds: mode_seconds.round(3),
+      { retry: retry_login, connect: connect,
         server_switch_seconds: switch_seconds.round(3), https_reachable: true }
     end
   end
@@ -762,7 +755,6 @@ public def case_csc_01(scratch)
   cli_case_direct
   cli_case_guest_without_cisco
   cli_case_guest_without_credentials
-  check(setting('local.connection_mode') == 'cisco', 'Cisco connection mode is required')
   cli_case_with_snapshot(scratch) do
     cli_case_seed_servers
     network = cli_case_network_state
@@ -831,8 +823,6 @@ end
 public def case_spd_01(scratch)
   baseline_route = cli_case_network_state.take(2)
   cli_case_with_snapshot(scratch) do
-    cli_case_set('local.connection_mode', 'own')
-    check(setting('local.connection_mode') == 'own', 'The guest did not switch to the own connection mode')
     states = %w[off on].map do |state|
       cli_case_result('split', 'direct', state)
       value = setting('local.split_direct')

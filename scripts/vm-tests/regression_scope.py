@@ -16,7 +16,7 @@ GROUPS_BY_PREFIX = (
      ("dns", "proxy")),
     (("core/src/egress_", "Sources/App/Egress", "Sources/Helper/Egress"),
      ("egress",)),
-    (("core/src/pf", "core/src/kill_switch", "core/src/network_guard", "Sources/Helper/KillSwitch",
+    (("core/src/pf", "core/src/network_guard",
       "Sources/Helper/NetworkGuard", "Sources/Helper/Pf"), ("protection", "fallback", "network-faults", "own-tunnel")),
     (("core/src/network_fallback", "Sources/Helper/NetworkFallback"), ("protection", "fallback", "network-faults")),
     (("core/src/oc_engine", "Sources/App/CertificateRelay", "scripts/vm-tests/mock_cstp_gateway.py",

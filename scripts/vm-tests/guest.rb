@@ -339,7 +339,6 @@ def fallback_hold(dir)
   # The account and host are synthetic. The IP is reserved for documentation.
   cli('config', 'set', 'general.auto_connect_on_launch', 'off')
   cli('config', 'set', 'cisco.server', JSON.generate([{ name: 'VPN-A', address: '192.0.2.29' }]))
-  cli('mode', 'set', 'own')
   cli('drop-protection', 'on')
   command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
   cli('connect')

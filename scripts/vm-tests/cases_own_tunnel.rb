@@ -65,7 +65,7 @@ def own_tun_configure(scratch, endpoint, placeholder: false)
     'allowNetworks' => [], 'servers' => servers
   )
   settings = configuration.fetch('settings')
-  settings.merge!('connectionMode' => 'own', 'dropProtection' => false, 'egressProtection' => nil,
+  settings.merge!('dropProtection' => false, 'egressProtection' => nil,
                   'directSites' => [], 'directExceptions' => [], 'tunnelDNS' => nil, 'onDemandEnabled' => false)
   File.write(snapshot, JSON.generate(configuration))
   cli('config', 'import', snapshot, '--snapshot')

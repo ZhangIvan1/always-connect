@@ -163,7 +163,6 @@ def protection_guard(scratch, id, seconds: 140)
       cli('config', 'set', 'local.on_demand_enabled', 'off')
       cli('config', 'set', 'general.auto_lan', 'on')
       cli('config', 'set', 'cisco.server', JSON.generate([{ name: 'VPN-A', address: PROTECTION_TARGET }]))
-      cli('mode', 'set', 'own')
       cli('server', 'select', 'VPN-A')
       command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
       outcome = yield ip
