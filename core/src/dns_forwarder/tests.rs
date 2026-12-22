@@ -986,6 +986,29 @@ fn ask(q: &[u8], port: u16) -> Option<Vec<u8>> {
     Some(buf[..n].to_vec())
 }
 
+/// DESIGN §54.7: right after a stop the old port can stay taken for a few
+/// milliseconds. A restart waits that out; a port in real use is an error.
+#[test]
+fn a_restart_waits_out_a_port_that_is_about_to_be_free() {
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port());
+    let forwarder = Forwarder::new(address, 53, Duration::from_secs(1), Vec::new(),
+        Upstreams { tunnel: Vec::new(), local: Vec::new(), physical_if: None, tunnel_if: None }, None);
+    let lingering = crate::child_io::udp_bind(address).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        drop(lingering);
+    });
+    let started = forwarder.start();
+    release.join().unwrap();
+    assert!(started.is_ok(), "a port released after 20 ms must be taken: {started:?}");
+    forwarder.stop();
+
+    let _other = crate::child_io::udp_bind(address).unwrap();
+    let begun = Instant::now();
+    assert_eq!(forwarder.start().unwrap_err().kind(), io::ErrorKind::AddrInUse);
+    assert!(begun.elapsed() < Duration::from_secs(1), "a busy port must be reported promptly");
+}
+
 fn free_port() -> u16 {
     // Keep listener fixtures away from ordinary clients' default ephemeral
     // range. Register the temporary reservations with the same exec fence.

@@ -5775,6 +5775,26 @@ expect = ["网关看到两个候选的查询；失败行和成功行与夹具吻
 refs = ["DESIGN §一百零七", "L79"]
 
 [[case]]
+id = "DNS-24"
+feature = "route-dns"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test dns_forwarder"
+timeout_sec = 600
+title = "DNS 监听停下后马上重启，端口晚几毫秒释放也能启动"
+run = ["cd core && cargo test dns_forwarder"]
+expect = [
+  "端口 20 毫秒后释放时启动成功；一直被别的程序占用时在 1 秒内报错",
+]
+refs = ["DESIGN §54.7"]
+notes = "本机全套测试里发现：关掉套接字后立刻重新绑定，偶尔仍报地址已被占用，0.1–15 毫秒后才释放。"
+
+[[case]]
 id = "CFG-12"
 feature = "config-share"
 type = "complex"

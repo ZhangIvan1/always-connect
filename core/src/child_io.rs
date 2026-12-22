@@ -53,6 +53,8 @@ pub(crate) fn tcp_connect(address: &SocketAddr, timeout: std::time::Duration) ->
 /// Wait only for in-progress exec handoffs after closing a private descriptor.
 /// CLOEXEC removes transient fork copies at exec, not at the parent's close.
 /// New spawns cannot copy a descriptor the parent has already closed.
+/// `spawn` returns when exec closes its own pipe, so the child may still be
+/// dropping other copies: rebinding a port allows a few milliseconds (§54.7).
 pub(crate) fn after_close() {
     PROCESS_WINDOW.within(|| ());
 }
@@ -222,7 +224,14 @@ mod tests {
             early.unwrap_or_else(|| child_rx.recv_timeout(Duration::from_secs(2)).unwrap());
         drop(socket);
         after_close();
-        let rebound = creation(|| UdpSocket::bind(address));
+        // exec may still be closing the child's copy (DESIGN §54.7); a copy
+        // that survived exec would hold the port for the child's 5 seconds.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let rebound = loop {
+            let rebound = creation(|| UdpSocket::bind(address));
+            if rebound.is_ok() || std::time::Instant::now() >= deadline { break rebound; }
+            std::thread::sleep(Duration::from_millis(1));
+        };
         child.kill().unwrap();
         child.wait().unwrap();
         worker.join().unwrap();

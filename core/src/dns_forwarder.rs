@@ -711,13 +711,22 @@ pub struct Forwarder {
     listening: Mutex<Option<Listening>>,
 }
 
+/// How long a restart waits for its own port. A child started just before the
+/// old listener closed keeps a copy until its exec is done, which has taken up
+/// to 15 ms (DESIGN §54.7). Another program's listener still fails, after this.
+const REBIND_LIMIT: Duration = Duration::from_millis(100);
+
 fn listener(ty: Type, address: SocketAddrV4) -> io::Result<Socket> {
     let proto = if ty == Type::DGRAM { Protocol::UDP } else { Protocol::TCP };
     let s = crate::child_io::socket(Domain::IPV4, ty, Some(proto))?;
     s.set_reuse_address(true)?;
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     s.set_nosigpipe(true)?;
-    s.bind(&SockAddr::from(address))?;
+    let deadline = Instant::now() + REBIND_LIMIT;
+    while let Err(error) = s.bind(&SockAddr::from(address)) {
+        if error.kind() != io::ErrorKind::AddrInUse || Instant::now() >= deadline { return Err(error); }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     if ty == Type::STREAM {
         s.listen(16)?;
     }
