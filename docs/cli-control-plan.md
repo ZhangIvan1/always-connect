@@ -137,7 +137,7 @@ root 侧兜底（W2）：
 | 状态 | `status`、`watch`、`wait --until <connected/disconnected/holding/direct> --timeout <秒>`、`version`、`actions` | W1 |
 | 读数据 | `connections`（连接页）、`drops`（掉线记录）、`egress.status`、`split.status`、`config.get [键]`、`config.export <文件> [--snapshot]` | W1 |
 | 检查 | `checkup [--json]`（一键体检，含主动防漏）、`diag.export <路径>` | W1 |
-| 连接 | `connect [--server]`、`disconnect`、`retry-login`、`server.switch <名>`、`mode.set <cisco/own>` | W4 |
+| 连接 | `connect [--server]`、`disconnect`、`retry-login`、`server.switch <名>` | W4 |
 | 开关 | `split.direct.set`、`split.proxy.set`、`drop-protection.set`、`egress.set`、`egress.recheck <规则>`，以及面板上其余每个开关 | W4 |
 | 设置 | `config.set <键> <值>`、`config.import <文件> [--replace-dns]`，与设置窗口走同一条保存和生效路径。已有不同 DNS 时默认保留 | W4 |
 | 其他 | `recover`（同面板「恢复网络」）、`drops.clear`、`geo.update`、`helper.install`（弹系统管理员密码框）、`app.quit` | W4 |

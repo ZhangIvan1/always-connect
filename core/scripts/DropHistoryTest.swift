@@ -35,7 +35,7 @@ struct DropHistoryTest {
         check(manyAttempts.summary.contains("连接重试 29 轮后恢复，等待登录确认 2 次"),
               "transport attempts and approval waits remain distinct")
         check(r1?.summary == "断了 37 秒，连接重试 2 轮后恢复，等待登录确认 1 次", "summary: \(r1?.summary ?? "")")
-        check(r1?.outcomeLabel == "已恢复" && r1?.engineLabel == "经 Cisco", "labels")
+        check(r1?.outcomeLabel == "已恢复" && r1?.engineLabel == "旧连接方式", "labels")
         check(tracker.episode == nil, "episode closed")
 
         // 2 came back by itself

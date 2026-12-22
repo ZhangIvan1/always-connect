@@ -49,7 +49,7 @@ pub const ACTIONS: &[Action] = &[
         "connections",
         &["connections"],
         &[],
-        "cisco",
+        "own-connection",
         "列出配置的连接线路",
     ),
     Action::read(

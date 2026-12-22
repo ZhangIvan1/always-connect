@@ -71,13 +71,9 @@ struct ServerListSection: View {
                 ? "本机 Cisco 里没有保存的服务器，请点「添加服务器」填网关地址。"
                 : "没有找到 Cisco，请点「添加服务器」填网关地址。"
         }
-        let pick = servers.contains { $0.ciscoName != nil }
-            ? "点圆圈选用；标着 Cisco 的条目从本机 Cisco 自动导入，并随 Cisco 的改动更新。"
+        return servers.contains { $0.ciscoName != nil }
+            ? "点圆圈选用；标着 Cisco 的条目从本机 Cisco 自动导入，并随 Cisco 的改动更新，连接时用它的网关地址。"
             : "点圆圈选用。"
-        if !CiscoEngine.isAvailable { return pick }
-        return HelperClient.shared.usesCisco
-            ? pick + "经 Cisco 连接时按名称连接，证书由 Cisco 自动出示。"
-            : pick + "自建连接时自动换成它的网关地址。"
     }
 
     /// Bring the list in step with Cisco (DESIGN.md §三十八). Shown
@@ -321,15 +317,12 @@ struct CredentialForm: View {
 }
 
 /// The login certificate (DESIGN.md §23.10), in 账号 since 2026-11-26
-/// (user: "证书那个挪走"; it was on 分流 because only the own connection
-/// uses it). One line, automatic by default; the choice is only offered
+/// (user: "证书那个挪走"). One line, automatic by default; the choice is only offered
 /// on demand, login certificates only.
 struct LoginCertificateSection: View {
     var preview = false
-    @ObservedObject private var manager = HelperClient.shared
     @State private var settings = ProfileStore.loadAppSettings()
     @State private var certificates: [CertificateRelay.ClientIdentity] = []
-    private var own: Bool { preview || manager.ownConnection }
 
     var body: some View {
         Section {
@@ -356,10 +349,8 @@ struct LoginCertificateSection: View {
             }
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
-                Footnote(own
-                    ? "按网站分流开着时，AlwaysConnect 自己连 Cisco，登录时出示这张证书；私钥不离开钥匙串。"
-                    : "只在按网站分流开着时用；现在经 Cisco 连接，证书由 Cisco 出示。")
-                if own, !preview, let problem = LoginCertificate.problem(settings.clientCertificate, certificates) {
+                Footnote("登录时出示这张证书；私钥不离开钥匙串。")
+                if !preview, let problem = LoginCertificate.problem(settings.clientCertificate, certificates) {
                     Text(problem).font(.caption).foregroundStyle(.red)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -411,11 +402,8 @@ enum LoginCertificate {
         return "\(item.name)（\(expiry)，\(item.digest.prefix(4))…）"
     }
 
-    /// What the own connection still needs on this Mac, if anything.
+    /// What connecting still needs on this Mac, if anything.
     static func problem(_ choice: String?, _ certificates: [CertificateRelay.ClientIdentity]) -> String? {
-        if #unavailable(macOS 15.0), choice != "none" {
-            return "证书转接需要 macOS 15 或更新。"
-        }
         // The App ships openconnect (§27.3); the installer puts it next
         // to the background service. Homebrew's is a developer fallback.
         let paths = ["/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect",

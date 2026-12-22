@@ -5,9 +5,10 @@ import Foundation
 /// host: openconnect cannot resolve it. Cisco keeps the mapping to
 /// the real HostAddress in its profile XML on this Mac, so the App
 /// looks the name up there at connect time instead of the repository
-/// carrying company hostnames. A server that already looks like an
-/// address (has a dot or a colon), or a name no profile knows, is
-/// passed through unchanged.
+/// carrying company hostnames. Without Cisco Secure Client (no longer
+/// needed, §124) the address saved with the imported entry answers. A
+/// server that already looks like an address (has a dot or a colon), or
+/// a name nothing knows, is passed through unchanged.
 enum CiscoProfiles {
     static let directories = [
         "/opt/cisco/secureclient/vpn/profile",
@@ -19,32 +20,9 @@ enum CiscoProfiles {
         guard !name.isEmpty, !name.contains("."), !name.contains(":") else {
             return name
         }
-        return hostEntries()[name] ?? name
-    }
-
-    /// The user's Cisco "Allow local (LAN) access" preference. Cisco
-    /// Secure Client 5 keeps it in the machine-wide preferences file
-    /// (/opt/cisco/secureclient/vpn/.anyconnect_global, observed
-    /// 2026-11-03 with the box ticked); older AnyConnect used
-    /// ~/.anyconnect. The first file that mentions it wins. nil = no
-    /// preferences file mentions it yet (the profile default, off).
-    static func localLanAccessEnabled() -> Bool? {
-        for path in preferenceFiles {
-            guard let text = try? String(contentsOfFile: path, encoding: .utf8),
-                  text.contains("<LocalLanAccess")
-            else { continue }
-            return localLanAccess(in: text)
-        }
-        return nil
-    }
-
-    private static func localLanAccess(in text: String) -> Bool {
-        guard let open = text.range(of: "<LocalLanAccess"),
-              let close = text.range(of: "</LocalLanAccess>", range: open.upperBound..<text.endIndex),
-              let gt = text.range(of: ">", range: open.upperBound..<close.lowerBound)
-        else { return false }
-        return text[gt.upperBound..<close.lowerBound]
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+        return hostEntries()[name]
+            ?? ProfileStore.loadProfile().servers.first { $0.ciscoName == name && !$0.address.isEmpty }?.address
+            ?? name
     }
 
     /// Cisco's preferences files, newest wins for the last connection

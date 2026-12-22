@@ -37,8 +37,8 @@ import regression_cli
 import regression_guest
 import scheduled
 from console import Console, endpoint
-import cisco_start_cases
 import lifecycle_cases
+import startup_cases
 import protection_cases
 import cli_extra_cases
 import service_cases
@@ -2441,7 +2441,7 @@ def run_case(guest, output, case_id, dns_control=None):
     case_dir.mkdir()
     method = "case_" + case_id.lower().replace("-", "_")
     host_case = next((getattr(module, method) for module in
-                      (protection_cases, lifecycle_cases, cisco_start_cases, cli_extra_cases, service_cases,
+                      (protection_cases, lifecycle_cases, startup_cases, cli_extra_cases, service_cases,
                        release_recovery_cases, sharing_cases, dns_picker_cases, security_cases, proxy_input_cases,
                        quality_system_cases, quality_ui_cases)
                       if hasattr(module, method)), globals().get(method))
@@ -2642,7 +2642,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     isolated = ISOLATED_CASES | OWN_TUN_CASES | service_cases.ISOLATED | quality_system_cases.PERFORMANCE_CASES | {
         row["id"] for row in rows
         if row["isolation"] == "fresh-base" and group != "smoke"
-        or group in ("utun", "diagnostics", "fallback", "network-faults", "protection", "cisco-startup")
+        or group in ("utun", "diagnostics", "fallback", "network-faults", "protection", "startup")
         and row["isolation"] == "fresh-clone"
     }
     by_id = {row["id"]: row for row in rows}

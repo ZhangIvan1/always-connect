@@ -12,7 +12,7 @@
 
 1. **宿主机零网络副作用**：宿主机只负责签名构建与仓库现有无副作用模拟，绝不改宿主机网络配置，也绝不碰宿主机「应用程序」里的正式 App。
 2. **只维护一台 macOS 虚拟机**：使用 Apple Silicon 原生虚拟化（Tart，默认 NAT）建立一份干净基线镜像，每次测试做 APFS 克隆、跑完即删；**不搭**第二台并发 macOS 虚拟机，也**不搭** Linux `ocserv` 测试网关和自建 VPN 证书体系。
-3. **连公司 VPN 做不了的直接走 mock**：公司网关认证、Cisco 客户端交互、手机上确认登录、证书转接和 Cookie 复用继续依赖仓库现有夹具与 CI，不在虚拟机里强造复杂替代品。
+3. **连公司 VPN 做不了的直接走 mock**：公司网关认证、手机上确认登录、证书转接和 Cookie 复用继续依赖仓库现有夹具与 CI，不在虚拟机里强造复杂替代品。
 4. **验证级别诚实分开**：汇报与文档回写严格区分「模拟断言 / CI」「单 macOS 来宾系统实测」「真机实测」，绝不把来宾结果冒充为公司网关或真机通过。
 
 ## 二、两层架构与分工
@@ -32,7 +32,6 @@ flowchart LR
 
 - **构建与打包校验**：在固定 Git SHA 下执行 `scripts/build-local.sh`（正式发版前用与 `scripts/package-release.sh` 同口径的签名构建），确认 `AlwaysConnect.app`、`AlwaysConnectHelper` 及内置的 `openconnect`、`hysteria`、`alwaysconnect-gate` 全部齐全且经同一证书签名；输出 `.zip` 与 `.sha256` 传给来宾。
 - **无副作用模拟回归**：运行 `cd core && cargo test` 与 `scripts/local-checks.sh`，覆盖：
-  - 假 Cisco CLI 引擎逻辑（`scripts/cisco-engine-test.sh`）
   - 模拟 AnyConnect 网关、Cookie 复用、等手机批准超时（`scripts/approval-wait-test.sh`）
   - 证书转接、mTLS 与 DTLS framing（`scripts/relay-test.sh`）
   - 签名控制套接字与协议校验（`scripts/control-test.sh`）
@@ -91,7 +90,7 @@ flowchart LR
 | 清单编号 | 对应设计 | 执行方式 | 优先级 | 关键操作 | 通过标准与证据 |
 | --- | --- | --- | --- | --- | --- |
 | `O1`（单来宾子集） | DESIGN §89.1 | 全自动 + 1 次目视面板 | P0 | 在签名 App 与匹配后台服务下运行 `actions --json`、`status --json`、`watch --json`、`wait`、`checkup --json`；验证 App 未启动（退出码 3）、未签名/异名客户端被拒（退出码 4）、`wait` 超时（退出码 5）、退出后套接字清理 | 退出码与 JSON 字段符合契约；只开代理和已断开状态下与面板一致；无敏感原文泄漏。*真实 Cisco/自建态留真机* |
-| `O2`（`run` 回滚子集） | DESIGN §89.5 | 全自动 | P0 | 用 `alwaysconnect run` 包住 `config set`，分别覆盖子命令正常退出、返回 23、超时（返回 5）和中断；另测并发 `run` 互斥锁、缺 App 及旧后台服务拒绝启动 | 启动前生成 0600 私有快照并登记兜底，结束精确恢复原值并清理快照；缺恢复能力时子命令未执行。*`drop-test.sh` 依赖真实 Cisco，留真机* |
+| `O2`（`run` 回滚子集） | DESIGN §89.5 | 全自动 | P0 | 用 `alwaysconnect run` 包住 `config set`，分别覆盖子命令正常退出、返回 23、超时（返回 5）和中断；另测并发 `run` 互斥锁、缺 App 及旧后台服务拒绝启动 | 启动前生成 0600 私有快照并登记兜底，结束精确恢复原值并清理快照；缺恢复能力时子命令未执行。*`own-drop-test.sh` 依赖真实 VPN，留真机* |
 | `L58` | DESIGN §89.2 | 全自动 | P0 | 开启断线保护，用 `run` 登记短截止时间。用一个没有可信地址缓存的测试端点发起自建连接，核对认证前拦截状态、已装载的 `com.apple/300.AlwaysConnect` 规则和公网 HTTPS 失败，再强制结束 App 与后台服务。另测到期前已连通、主动撤销、重启旧记录作废和卸载清理 | 到期仍断网时，独立 `launchd` 任务探测后运行恢复脚本，恢复 HTTPS、清空项目锚点与路由台账、删除截止记录。已连通或撤销时清除记录。重启后旧记录作废。空闲时任务无进程 |
 | `L45`（单来宾配置与 CLI 导入子集） | DESIGN §八十六 | 全自动 + 1 次目视勾选 | P0 | 在同一来宾用两份独立配置（或两个来宾测试账号）完成 `config export` 与 4 种 CLI 导入：① `config import <分享> --json`；② `--replace-dns`；③ `--snapshot`；④ `--snapshot --replace-dns` 互斥；设置页目视核对遇到不同 DNS 时默认不勾选替换 | 默认保留本机 DNS 与内网名单且 `result.tunnel_dns_preserved == true`；`--replace-dns` 替换 DNS 并合并去重规则；`--snapshot` 精确还原原值与顺序；互斥参数返回退出码 2（`usage`）且配置未变。*真实公司网关下发后缀留真机* |
 | `L46`（只开代理子集） | DESIGN §八十七 | 全自动 | P0 | 在只开代理模式下，配置可控主备测试 DNS/DoH 解析器，依次触发首选故障切备用、主备均失败、回落生效、首选恢复，以及改规则/开关切换 | `split status` 与面板按当前线路准确显示告警与恢复清除，旧代次告警不残留，回执仅含脱敏字段。*自建隧道线路与严格开销留真机* |
@@ -110,7 +109,7 @@ flowchart LR
 
 | 类别 | 对应清单项 | 不在单 VM 硬做的原因 | 替代与最终验证方式 |
 | --- | --- | --- | --- |
-| 真实公司 Cisco 登录、手机批准、设备准入 | `H1`–`H8`、`A1`–`A4`、`D7`、`D9`、`L50`、`O1`/`O2` 的 Cisco 部分 | 来宾无公司设备证书与真实手机推送 | 假 Cisco CLI（`scripts/cisco-engine-test.sh`）、`approval-wait-test.sh` + 真机按需抽验 |
+| 真实公司 Cisco 登录、手机批准、设备准入 | `H8`、`I50`、`A1`–`A4`、`D7`、`D9`、`L50`、`O1`/`O2` 的 Cisco 部分 | 来宾无公司设备证书与真实手机推送 | `session-test.sh`、`approval-wait-test.sh` + 真机按需抽验 |
 | 真实 `utun` 隧道、DTLS、自建连接掉线重连与网关下发后缀 | `I1`–`I16`、`I41`–`I43`、`L44`、`L45`/`L46`/`L52`/`L56` 的隧道部分 | 精简方案不维护 Linux `ocserv` 虚拟机与自签 VPN PKI | Rust 单测、`relay-test.sh`、Linux CI `ocserv` + `gate-harness.sh` + 改动隧道底层时真机抽验 |
 | 物理 Wi-Fi 漫游、热点切换、合盖暗唤醒、公司安全组件共存 | `I13`、`D8`、`I35`–`I37`、`I40`、`L33`、`L38`、`L42`、`L56` 换网 | 虚拟网卡无物理 Wi-Fi/合盖硬件与公司网络扩展 | 现有状态机/事件夹具 + 真机清单 |
 | 公网 IPv6 防漏 | `I37`/`I39` IPv6 项 | Tart 默认 NAT 无公网 IPv6，`leak_probe` 自动降级为信息项 | 具备公网 IPv6 的家庭网络真机实测 |

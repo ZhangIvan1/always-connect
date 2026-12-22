@@ -138,12 +138,11 @@ fn rules_require_a_reachable_unconditional_anchor_and_successful_reads() {
     );
 }
 
-fn policy(carrier_udp: bool) -> BlockingPolicy {
+fn policy() -> BlockingPolicy {
     BlockingPolicy::new(
         "en0",
         &["203.0.113.1".into(), "2001:db8:1::1".into()],
         443,
-        carrier_udp,
         &["192.0.2.0/24".into(), "2001:db8:2::/64".into()],
     )
     .unwrap()
@@ -177,7 +176,6 @@ fn preserves_bound_loopback_and_exact_outbound_allowances() {
     let permitted = [
         "lo0 tcp 127.0.0.1:54000 -> 127.0.0.1:8000 ESTABLISHED:ESTABLISHED",
         "en0 tcp 192.0.2.2:54000 -> 203.0.113.1:443 ESTABLISHED:ESTABLISHED",
-        "en0 udp 2001:db8:2::2[54000] -> 2001:db8:1::1[443] MULTIPLE:MULTIPLE",
         "en0 tcp 192.0.2.2:54000 -> 192.0.2.4:22 ESTABLISHED:ESTABLISHED",
         "en0 udp 0.0.0.0:68 -> 255.255.255.255:67 SINGLE:NO_TRAFFIC",
         "en0 udp 192.0.2.2:5353 -> 224.0.0.251:5353 SINGLE:NO_TRAFFIC",
@@ -191,14 +189,13 @@ fn preserves_bound_loopback_and_exact_outbound_allowances() {
     .map(|(i, head)| row(i as u64 + 1, head))
     .collect::<String>();
     assert_eq!(
-        run_steps([states(&permitted)], |run| clear_states(&policy(true), run)),
+        run_steps([states(&permitted)], |run| clear_states(&policy(), run)),
         Ok(())
     );
+    // The gateway passes over TCP only; its own UDP state is an old session's.
+    let datagram = row(99, "en0 udp 2001:db8:2::2[54000] -> 2001:db8:1::1[443] MULTIPLE:MULTIPLE");
     assert_eq!(
-        run_steps([states(&permitted)], |run| check_states(
-            &policy(false),
-            run
-        )),
+        run_steps([states(&datagram)], |run| check_states(&policy(), run)),
         Err(StateError::BlockedStateRemains)
     );
 }
@@ -222,7 +219,7 @@ fn cleans_only_unique_bound_blocked_state_and_reads_back() {
                 kill("en0", "192.0.2.2", "198.51.100.1", 1),
                 states(&allowed),
             ],
-            |run| clear_states(&policy(false), run)
+            |run| clear_states(&policy(), run)
         ),
         Ok(())
     );
@@ -231,7 +228,7 @@ fn cleans_only_unique_bound_blocked_state_and_reads_back() {
 #[test]
 fn existing_unverified_tunnel_is_retained_but_never_confirms_a_cold_login() {
     let active = row(3, "utun2 tcp 192.0.2.2:54001 -> 198.51.100.1:443 ESTABLISHED:ESTABLISHED");
-    assert_eq!(run_steps([states(&active)], |run| clear_states(&policy(false), run)),
+    assert_eq!(run_steps([states(&active)], |run| clear_states(&policy(), run)),
                Err(StateError::UnknownInterface));
 }
 
@@ -245,7 +242,7 @@ fn dns_barrier_precedes_lan_gateway_and_link_local_permissions() {
         };
         let content = row(1, &format!("en0 udp {local} -> {remote} SINGLE:NO_TRAFFIC"));
         assert_eq!(
-            run_steps([states(&content)], |run| check_states(&policy(true), run)),
+            run_steps([states(&content)], |run| check_states(&policy(), run)),
             Err(StateError::BlockedStateRemains)
         );
     }
@@ -265,7 +262,7 @@ fn selector_reverses_inbound_and_canonicalizes_ipv6() {
                 kill("en0", "2001:db8:3::1", "2001:db8:2::2", 1),
                 states(""),
             ],
-            |run| clear_states(&policy(false), run)
+            |run| clear_states(&policy(), run)
         ),
         Ok(())
     );
@@ -284,7 +281,7 @@ fn ambiguous_address_pair_or_hidden_translation_never_issues_a_kill() {
     ] {
         let content = format!("{blocked}{}", row(2, other));
         assert_eq!(
-            run_steps([states(&content)], |run| clear_states(&policy(false), run)),
+            run_steps([states(&content)], |run| clear_states(&policy(), run)),
             Err(StateError::AmbiguousSelector)
         );
     }
@@ -294,7 +291,7 @@ fn ambiguous_address_pair_or_hidden_translation_never_issues_a_kill() {
     );
     assert_eq!(
         run_steps([states(&translated)], |run| clear_states(
-            &policy(false),
+            &policy(),
             run
         )),
         Err(StateError::TranslatedState)
@@ -310,7 +307,7 @@ fn unrecognized_or_unconfirmed_rows_do_not_certify_protection() {
     let malformed = format!("{blocked}en0 tcp unexpected");
     assert_eq!(
         run_steps([states(&malformed)], |run| clear_states(
-            &policy(false),
+            &policy(),
             run
         )),
         Err(StateError::UnrecognizedState)
@@ -324,16 +321,16 @@ fn unrecognized_or_unconfirmed_rows_do_not_certify_protection() {
             &format!("{interface} tcp 192.0.2.2:54000 -> 198.51.100.1:443 ESTABLISHED:ESTABLISHED"),
         );
         assert_eq!(
-            run_steps([states(&content)], |run| clear_states(&policy(false), run)),
+            run_steps([states(&content)], |run| clear_states(&policy(), run)),
             Err(error)
         );
     }
     assert_eq!(
-        clear_states(&policy(false), |_| Err::<PfOutput, _>(())),
+        clear_states(&policy(), |_| Err::<PfOutput, _>(())),
         Err(StateError::ReadFailed)
     );
     assert_eq!(
-        clear_states(&policy(false), |_| Ok::<_, ()>(PfOutput {
+        clear_states(&policy(), |_| Ok::<_, ()>(PfOutput {
             stdout: String::new(),
             stderr: "pfctl: DIOCGETSTATES: Permission denied".to_owned(),
         })),
@@ -348,7 +345,7 @@ fn replacement_multiple_kills_and_residual_states_are_failures() {
     let replacement = row(2, head);
     assert_eq!(
         run_steps([states(&original), states(&replacement)], |run| {
-            clear_states(&policy(false), run)
+            clear_states(&policy(), run)
         }),
         Err(StateError::StateChanged)
     );
@@ -359,7 +356,7 @@ fn replacement_multiple_kills_and_residual_states_are_failures() {
                 states(&original),
                 kill("en0", "192.0.2.2", "198.51.100.1", 2),
             ],
-            |run| clear_states(&policy(false), run)
+            |run| clear_states(&policy(), run)
         ),
         Err(StateError::DeleteFailed)
     );
@@ -371,7 +368,7 @@ fn replacement_multiple_kills_and_residual_states_are_failures() {
                 kill("en0", "192.0.2.2", "198.51.100.1", 0),
                 states(&original),
             ],
-            |run| clear_states(&policy(false), run)
+            |run| clear_states(&policy(), run)
         ),
         Err(StateError::BlockedStateRemains)
     );
@@ -412,7 +409,7 @@ fn vm_nat_table(age: &str) -> String {
 fn whole_table_fallback_clears_every_interface_but_loopback() {
     let table = vm_nat_table("06:56:54");
     assert_eq!(
-        run_steps([states(&table)], |run| clear_states(&policy(false), run)),
+        run_steps([states(&table)], |run| clear_states(&policy(), run)),
         Err(StateError::UnrecognizedState),
         "the exact cleanup must still refuse this table"
     );

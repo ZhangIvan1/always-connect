@@ -6,7 +6,7 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 
 mod app_policy;
-mod cisco;
+mod cisco_import;
 mod diagnostics;
 mod dns;
 mod dns_picker;
@@ -17,7 +17,7 @@ mod proxy;
 mod relay;
 
 pub use self::{
-    app_policy::*, cisco::*, diagnostics::*, dns::*, dns_picker::*, engine::*, network::*, oc::*, proxy::*,
+    app_policy::*, cisco_import::*, diagnostics::*, dns::*, dns_picker::*, engine::*, network::*, oc::*, proxy::*,
     relay::*,
 };
 

@@ -41,7 +41,7 @@ enum ControlStatus {
         return [
             "version": version,
             "connection": [
-                "engine": manager.usesCisco ? "cisco" : "own",
+                "engine": "own",
                 "state": state,
                 "pause_reason": pauseReason as Any? ?? null,
                 "server": profile.server.isEmpty ? null as Any : "<已隐去>",
@@ -138,7 +138,7 @@ enum ControlStatus {
     }
 
     private static func refreshDNSHealth(_ manager: HelperClient) async {
-        guard (!manager.usesCisco && manager.showsConnected || manager.proxyOnlyRunning),
+        guard manager.showsConnected || manager.proxyOnlyRunning,
               HelperInstaller.installedHelperMatchesBundle else {
             clearDNSHealth()
             return
@@ -298,11 +298,10 @@ enum ControlStatus {
     }
 
     private static func split(_ settings: AppSettings, _ manager: HelperClient) -> [String: Any] {
-        let native = manager.usesCisco
-        return [
-            "direct": !native && settings.directOn,
+        [
+            "direct": settings.directOn,
             "proxy": settings.proxiesOn && !settings.activeProxyRoutes.isEmpty,
-            "proxy_running": manager.proxyOnlyRunning || (!native && manager.showsConnected && !settings.activeProxyRoutes.isEmpty),
+            "proxy_running": manager.proxyOnlyRunning || (manager.showsConnected && !settings.activeProxyRoutes.isEmpty),
         ]
     }
 
@@ -426,7 +425,6 @@ enum ControlStatus {
         if let key, key.hasPrefix("local.") {
             let value: Any
             switch key {
-            case "local.connection_mode": value = settings.usesOwnConnection ? "own" : "cisco"
             case "local.direct_paused": value = settings.directPaused ?? false
             case "local.proxies_paused": value = settings.proxiesPaused ?? false
             case "local.split_direct": value = settings.directOn

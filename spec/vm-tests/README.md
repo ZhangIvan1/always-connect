@@ -100,7 +100,7 @@ python3 scripts/vm-tests/host.py regress run --changed-from origin/main --plan-o
 | 代理、上游、证书指纹故障 | 来宾真实触发 | 夹具开关 | 失败原因、不改走直连、恢复 | 无 |
 | 真实公网网站、真实证书与真实出口国家 | 来宾真实触发（只用固定的通用测试地址） | `public-net` 组：来宾经用户态网络直连公网，SOCKS5 夹具把规则命中的名字转发到真实网站 | 真实 DNS 与路由、系统证书校验、代理收到域名、未命中的网站走物理网卡、出口保护读真实 `/cdn-cgi/trace` 后放行与拦截 | 真实代理服务器、Hysteria2 与 QUIC 丢弃：真机 L1、L18、L27 |
 | 公网 IPv6 | 不在来宾做 | Tart 的 NAT 没有公网 IPv6 | 无 | 真机 I37、I39、L35 |
-| 公司网关登录、手机批准、Cisco | 不在来宾做 | 无 | 无 | mock：`cisco-engine-test`、`approval-wait-test`、`login-gateway-test`、CI 的 ocserv；真机 H、A 节 |
+| 公司网关登录、手机批准 | 不在来宾做 | 无 | 无 | mock：`approval-wait-test`、`login-gateway-test`、CI 的 ocserv；真机 A、I 节 |
 | 真实隧道（utun、DTLS、隧道里掉线重连） | 不在来宾做 | 无 | 无 | mock：`session-test`、`relay-test`、CI rust-linux 的 ocserv 与 gate-harness；真机 I 节 |
 | 两层路由的家庭网络、公司安全软件共存 | 不在来宾做 | 无 | 无 | 真机 I31 等 |
 | 通知送达、全局热键 | 不在来宾做 | 需要辅助功能权限和真实通知中心 | 无 | 真机 D4 |
@@ -214,14 +214,14 @@ python3 scripts/vm-tests/host.py regress rerun-failed --slots 2 --background
 
 `regress resume` 在同一签名候选上执行尚未落盘的用例。`regress rerun-failed` 从上一次记录选择失败、波动、环境阻塞和注入失败的入口。修复后可以在新提交上重跑，报告按用例注明实际验证的提交。缺入口和真机项仍需另做验收，发版前仍核对完整用例与宿主机中断演练。
 
-### Cisco 启动时序复跑
+### 启动时序复跑
 
 在维护者 Mac 上手动启动这个分组，适合改动启动、后台服务或断线保护后定期复跑。先保存当前工作，只在虚拟机空闲时运行。
 
 ```bash
-python3 scripts/test-cases-check.py --group cisco-startup
-python3 scripts/vm-tests/host.py regress run --groups cisco-startup --tier full --plan-only --json
-python3 scripts/vm-tests/host.py regress run --groups cisco-startup --tier full --slots 1
+python3 scripts/test-cases-check.py --group startup
+python3 scripts/vm-tests/host.py regress run --groups startup --tier full --plan-only --json
+python3 scripts/vm-tests/host.py regress run --groups startup --tier full --slots 1
 ```
 
 | 用例 | 注入顺序 | 通过条件 |
@@ -231,7 +231,7 @@ python3 scripts/vm-tests/host.py regress run --groups cisco-startup --tier full 
 | CSTART-03 | App 启动 → 后台服务应答 → DHCP | 后台服务先装拦截；DHCP 恢复前登录次数为零 |
 | CSTART-04 | App 启动 → DHCP 恢复再掉线 → 后台服务应答 → DHCP 稳定 | 短暂就绪时无登录；稳定后发起一次 |
 
-每条用独立签名来宾，启动真正的菜单栏 App 和后台服务，以合成 Cisco CLI 计数。用例末尾核对手动断开、拦截清除和直连 HTTPS。整批校验宿主机网络恢复回执并回收来宾。真实操作系统登录项、Cisco 网关和手机确认按 [H9](../../docs/mac-proof-checklist.md) 做真机验收。
+每条用独立签名来宾，启动真正的菜单栏 App 和后台服务，按后台服务日志里登录进程的启动次数计数。用例末尾核对手动断开、拦截清除和直连 HTTPS。整批校验宿主机网络恢复回执并回收来宾。真实操作系统登录项、VPN 网关和手机确认按 [H9](../../docs/mac-proof-checklist.md) 做真机验收。
 
 ### 本机巡检
 

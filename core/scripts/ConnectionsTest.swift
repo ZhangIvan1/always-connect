@@ -18,7 +18,7 @@ struct ConnectionsTest {
         for _ in 0..<500 { _ = RouteCache.interface(for: "8.8.8.8") }
         check("route lookups are cheap (\(Int(Date().timeIntervalSince(t0) * 1000)) ms for 500)",
               Date().timeIntervalSince(t0) < 1)
-        let raw = ac_oc_connections_json(nil, "")
+        let raw = ac_oc_connections_json(nil)
         let json = raw.map { String(cString: $0) } ?? "[]"
         ac_string_free(raw)
         let rows = try? JSONDecoder().decode([ConnectionRow].self, from: Data(json.utf8))
@@ -30,6 +30,6 @@ struct ConnectionsTest {
 }
 
 @_silgen_name("ac_oc_connections_json")
-func ac_oc_connections_json(_ e: OpaquePointer?, _ fallback: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+func ac_oc_connections_json(_ e: OpaquePointer?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_string_free")
 func ac_string_free(_ s: UnsafeMutablePointer<CChar>?)

@@ -20,14 +20,14 @@ enum LoginGatewayHarness {
     }
 
     static func prepared(_ target: GatewayAddress, anchor: SecCertificate?, expected: (String?, Bool),
-                         intent: GatewayAddress? = nil, ipv4Only: Bool = false,
+                         intent: GatewayAddress? = nil,
                          failures: [LoginGatewayPreparation.Status] = [.unavailable], label: String) {
         let preparation = LoginGatewayPreparation()
         let finished = DispatchSemaphore(value: 0)
         preparation.onTestFinish = { finished.signal() }
         preparation.testAnchor = anchor
         preparation.confirmDirect()
-        check(preparation.prepareWhileDirect(target, ipv4Only: ipv4Only) == .preparing, "\(label) starts preparing")
+        check(preparation.prepareWhileDirect(target) == .preparing, "\(label) starts preparing")
         check(finished.wait(timeout: .now() + 3) == .success, "\(label) finishes")
         let states: [LoginGatewayPreparation.Status] = expected.0 != nil ? [.ready]
             : expected.1 || intent != nil ? [.certificateRejected] : failures
@@ -51,7 +51,7 @@ enum LoginGatewayHarness {
         let redirectEntry = GatewayAddress("https://localhost:\(redirectPort)")!
         let badRedirectEntry = GatewayAddress("https://localhost:\(args[8])")!
 
-        prepared(gateway, anchor: anchor, expected: ("127.0.0.1", false), ipv4Only: true,
+        prepared(gateway, anchor: anchor, expected: ("127.0.0.1", false),
                  label: "trusted hostname gives the numeric IPv4 TLS peer")
         prepared(wrongName, anchor: anchor, expected: (nil, true), label: "wrong hostname reports trust rejection without an address")
         prepared(gateway, anchor: nil, expected: (nil, true), label: "untrusted issuer reports trust rejection without an address")
@@ -105,7 +105,7 @@ enum LoginGatewayHarness {
         joining.confirmDirect()
         joining.prepareWhileDirect(stalled) { passiveReplies += 1 }
         let joinTime = DispatchTime.now()
-        let joined = joining.prepareWhileDirect(stalled, ipv4Only: false,
+        let joined = joining.prepareWhileDirect(stalled,
                                                 deadline: joinTime + .milliseconds(200)) { joinedReplies += 1 }
         check(joined == .preparing && starts == 1, "joining a live lookup reuses the same TLS transport")
         check(waitFor { joinedReplies == 1 }, "only the new observer receives completion")
@@ -128,14 +128,14 @@ enum LoginGatewayHarness {
         redirectPrep.onTestFinish = { redirectDone.signal() }
         redirectPrep.testAnchor = anchor
         redirectPrep.confirmDirect()
-        check(redirectPrep.prepareWhileDirect(redirectEntry, ipv4Only: true) == .preparing,
+        check(redirectPrep.prepareWhileDirect(redirectEntry) == .preparing,
               "redirect gateway starts preparing")
         check(redirectDone.wait(timeout: .now() + 3) == .success, "redirect gateway finishes")
         let landed = redirectPrep.takeLandingForIntent(redirectEntry)
         check(landed.address == "127.0.0.1" && landed.server == "127.0.0.1:\(redirectPort)" && !landed.certificateRejected,
               "trusted HTTPS 302 redirect verifies and returns the landing server and peer")
 
-        prepared(badRedirectEntry, anchor: anchor, expected: (nil, true), ipv4Only: true,
+        prepared(badRedirectEntry, anchor: anchor, expected: (nil, true),
                  label: "HTTPS 302 redirect to a host with an untrusted certificate fails closed")
 
         let defaultTarget = GatewayAddress("https://entry.example.test:\(redirectPort)")!

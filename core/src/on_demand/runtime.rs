@@ -4,83 +4,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 mod proxy_startup;
 
-/// Revocable protection intent. Swift holds only the returned session/intent ticket.
-#[derive(Debug, Serialize, Deserialize)]
+/// Identity of the current connection attempt. Swift holds only the number.
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Protection {
-    /// Changes at connection boundaries, including explicit stops and mode switches.
+pub struct Session {
+    /// Changes at every connection boundary, explicit stops included.
     pub session: u64,
-    /// Changes for every new protection request, including off requests.
-    pub intent: u64,
-    /// Whether this intent may still report a result or warning.
-    pub live: bool,
-    /// Exactly one callback may submit this intent to the service.
-    pub pending: bool,
-    /// Startup may adopt an owned Cisco session; a stop closes this until a new start.
-    pub accepts_nonzero: bool,
 }
-impl Default for Protection {
-    fn default() -> Self {
-        Self {
-            session: 0,
-            intent: 0,
-            live: false,
-            pending: false,
-            accepts_nonzero: true,
-        }
-    }
-}
-impl Protection {
-    fn current(&self, event: &Value) -> bool {
-        self.live
-            && event["session"].as_u64() == Some(self.session)
-            && event["intent"].as_u64() == Some(self.intent)
-    }
-    fn boundary(&mut self, accepts_nonzero: bool) {
-        self.session = self.session.wrapping_add(1);
-        self.intent = self.intent.wrapping_add(1);
-        self.live = false;
-        self.pending = false;
-        self.accepts_nonzero = accepts_nonzero;
-    }
-    /// Claim before sending an RPC; later invalidation cannot recall an RPC already sent.
-    pub fn event(&mut self, event: &Value, actions: &mut Vec<Value>) -> bool {
+impl Session {
+    pub fn event(&mut self, event: &Value) -> bool {
         match event["kind"].as_str().unwrap_or("") {
-            "session_start" => self.boundary(event["uses_cisco"].as_bool().unwrap_or(false)),
-            "restore_abandoned" => {
-                self.boundary(
-                    event["managing"].as_bool().unwrap_or(false)
-                        && event["uses_cisco"].as_bool().unwrap_or(false),
-                );
-                if self.accepts_nonzero {
-                    actions.push(json!({"kind":"rearm"}));
-                }
-            }
-            "manual_stop" | "forced_restore" | "mode_changed" | "server_changed"
-            | "on_demand_stop" | "disconnect" => self.boundary(false),
-            "request" => {
-                self.intent = self.intent.wrapping_add(1);
-                self.live = false;
-                self.pending = false;
-                if let Some(mode @ 0..=2) = event["mode"].as_i64() {
-                    if mode == 0 || self.accepts_nonzero {
-                        self.live = true;
-                        self.pending = true;
-                        actions.push(json!({"kind":"ticket", "session":self.session,
-                            "intent":self.intent, "mode":mode}));
-                    }
-                }
-            }
-            "claim" if self.current(event) && self.pending => {
-                self.pending = false;
-                return true;
-            }
-            "is_current" => return self.current(event),
+            "session_start" | "manual_stop" | "forced_restore" | "server_changed"
+            | "on_demand_stop" | "disconnect" => self.session = self.session.wrapping_add(1),
             "session_current" => return event["session"].as_u64() == Some(self.session),
             "claim_orphaned_own_session" if self.session == 0 => {
                 // Only a freshly launched App can inherit an orphan. Its own
                 // start or stop has already taken precedence over adoption.
-                self.boundary(false);
+                self.session = 1;
                 return true;
             }
             _ => (),
@@ -89,7 +29,7 @@ impl Protection {
     }
 }
 
-/// One disconnect's lifetime, including the local Cisco stop and status observation.
+/// One disconnect's lifetime, including the local stop and status observation.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Disconnect {
@@ -99,7 +39,7 @@ pub struct Disconnect {
     pub generation: u64,
     /// Identity of the current observation, invalidated by recovery events.
     pub verification: u64,
-    /// Local Cisco stop completion has arrived (not an early UI notification).
+    /// Local stop completion has arrived (not an early UI notification).
     pub local_stopped: bool,
     /// One observation is outstanding; no idle polling is scheduled.
     pub checking: bool,
@@ -121,7 +61,7 @@ impl Disconnect {
             self.checking = true;
             self.verification = self.verification.wrapping_add(1);
             actions.push(
-                json!({"kind":"verify", "token":self.generation, "observation":self.verification, "seconds":6, "cli_seconds":5}),
+                json!({"kind":"verify", "token":self.generation, "observation":self.verification, "seconds":6}),
             );
         }
     }
@@ -155,7 +95,7 @@ impl Disconnect {
             }
             "reply" if self.current(event) => self.reconcile(actions),
             "deadline" if self.current(event) => {
-                // A slow local Cisco stop is not evidence of an unresponsive service.
+                // A slow local stop is not evidence of an unresponsive service.
                 self.reconcile(actions);
             }
             "release_deadline" if self.current(event) && self.local_stopped => {
@@ -195,9 +135,7 @@ impl Disconnect {
                 self.invalidate();
                 let idle = event["kind"] == "result"
                     && event["status"].as_i64() == Some(0)
-                    && event["held"].as_bool() == Some(false)
-                    && (!event["uses_cisco"].as_bool().unwrap_or(true)
-                        || event["cisco"].as_str() == Some("Disconnected"));
+                    && event["held"].as_bool() == Some(false);
                 if idle && !self.suspended {
                     self.finish(actions, false);
                 }
@@ -500,7 +438,7 @@ pub struct LoginWatch {
 }
 
 /// Seconds without any step before the login counts as stuck. The slowest
-/// normal step (asking the Mac's Cisco for its state) may take 8 s.
+/// normal step (asking the Mac's Cisco client for its state) may take 8 s.
 pub const LOGIN_STEP_SECONDS: u64 = 15;
 /// Fresh starts before the App gives up and says why.
 pub const LOGIN_RETRIES: u32 = 2;
@@ -584,10 +522,10 @@ pub fn step(request: Value) -> Value {
             serde_json::from_value(request["state"].clone()).unwrap_or_default();
         let allowed = state.event(event, &mut actions);
         json!({"state":state,"actions":actions,"allowed":allowed})
-    } else if request["kind"] == "protection" {
-        let mut state: Protection =
+    } else if request["kind"] == "session" {
+        let mut state: Session =
             serde_json::from_value(request["state"].clone()).unwrap_or_default();
-        let allowed = state.event(event, &mut actions);
+        let allowed = state.event(event);
         json!({"state":state,"actions":actions,"allowed":allowed})
     } else {
         let mut state: Controller =
@@ -613,9 +551,9 @@ mod tests {
     fn has(out: &[Value], kind: &str) -> bool {
         out.iter().any(|a| a["kind"] == kind)
     }
-    fn result(s: &Disconnect, status: i64, held: bool, cisco: Option<&str>) -> Value {
+    fn result(s: &Disconnect, status: i64, held: bool) -> Value {
         json!({"kind":"result","token":s.generation,"observation":s.verification,
-            "status":status,"held":held,"uses_cisco":cisco.is_some(),"cisco":cisco})
+            "status":status,"held":held})
     }
     fn begin(s: &mut Disconnect) -> Vec<Value> {
         assert!(has(&d(s, json!({"kind":"begin"})), "stop"));
@@ -630,7 +568,7 @@ mod tests {
         assert!(!has(&out, "attention"));
         assert!(s.waiting);
         assert!(!has(&out, "settled"));
-        let observation = result(&s, 0, false, None);
+        let observation = result(&s, 0, false);
         assert!(has(&d(&mut s, observation.clone()), "settled"));
         assert!(!s.waiting);
         assert!(d(&mut s, observation).is_empty());
@@ -642,7 +580,7 @@ mod tests {
         let actions = begin(&mut s);
         assert!(has(&actions, "release_deadline"));
         let token = s.generation;
-        let late_result = result(&s, 0, false, Some("Disconnected"));
+        let late_result = result(&s, 0, false);
         let actions = d(&mut s, json!({"kind":"release_deadline", "token":token}));
         assert!(has(&actions, "settled"));
         assert!(!s.waiting);
@@ -716,52 +654,20 @@ mod tests {
         ));
     }
     #[test]
-    fn normal_state_cli_exit_grace_fits_verification_window() {
-        let mut s = Disconnect::default();
-        let actions = begin(&mut s);
-        let verify = actions.iter().find(|a| a["kind"] == "verify").unwrap();
-        let seconds = verify["cli_seconds"].as_u64().unwrap();
-        assert!(verify["seconds"].as_u64().unwrap() > seconds);
-        // The real state command can print Disconnected yet take >2 s to exit.
-        // Use a shell substitute, never the installed Cisco CLI in cargo test.
-        let reply = crate::cisco::run(
-            "/bin/sh",
-            &[
-                "-c",
-                "printf '>> state: Unknown\n>> state: Disconnected\n'; sleep 2.25",
-            ],
-            None,
-            std::time::Duration::from_secs(seconds),
-            &mut |_| {},
-            &mut |_| {},
-        );
-        assert_eq!(reply.status, 0);
-        assert_eq!(
-            crate::cisco::parse_state(&reply.output).as_deref(),
-            Some("Disconnected")
-        );
-    }
-    #[test]
-    fn active_held_unknown_and_cisco_not_stopped_never_release() {
-        for (status, held, cisco) in [
-            (1, false, None),
-            (0, true, None),
-            (-1, false, None),
-            (0, false, Some("Connected")),
-            (0, false, Some("Unknown")),
-        ] {
+    fn active_held_and_unknown_never_release() {
+        for (status, held) in [(1, false), (0, true), (-1, false)] {
             let mut s = Disconnect::default();
             begin(&mut s);
-            let reply = result(&s, status, held, cisco);
+            let reply = result(&s, status, held);
             assert!(!has(&d(&mut s, reply), "settled"));
             assert!(s.waiting);
             assert!(has(&d(&mut s, json!({"kind":"recheck"})), "verify"));
-            let reply = result(&s, 0, false, Some("Disconnected"));
+            let reply = result(&s, 0, false);
             assert!(has(&d(&mut s, reply), "settled"));
         }
     }
     #[test]
-    fn local_cisco_stop_fences_status_reads_and_queued_disconnect() {
+    fn local_stop_fences_status_reads_and_queued_disconnect() {
         let mut s = Disconnect::default();
         d(&mut s, json!({"kind":"begin"}));
         let token = s.generation;
@@ -775,7 +681,7 @@ mod tests {
             &d(&mut s, json!({"kind":"local_stopped","token":token})),
             "verify"
         ));
-        let reply = result(&s, 0, false, Some("Disconnected"));
+        let reply = result(&s, 0, false);
         assert!(has(&d(&mut s, reply.clone()), "settled"));
         d(&mut s, json!({"kind":"begin"}));
         assert_ne!(token, s.generation);
@@ -786,7 +692,7 @@ mod tests {
     fn recovered_transport_supersedes_lost_old_connection_observations() {
         let mut s = Disconnect::default();
         begin(&mut s);
-        let old = result(&s, 0, false, None);
+        let old = result(&s, 0, false);
         assert!(has(
             &d(&mut s, json!({"kind":"transport_lost"})),
             "recover_service"
@@ -794,7 +700,7 @@ mod tests {
         assert!(has(&d(&mut s, json!({"kind":"recover"})), "verify"));
         assert!(d(&mut s, old).is_empty());
         assert!(s.waiting);
-        let current = result(&s, 0, false, None);
+        let current = result(&s, 0, false);
         assert!(has(&d(&mut s, current), "settled"));
     }
     #[test]
@@ -802,14 +708,14 @@ mod tests {
         for _finished in [false, true] {
             let mut s = Disconnect::default();
             begin(&mut s);
-            let old = result(&s, 0, false, None);
+            let old = result(&s, 0, false);
             d(&mut s, json!({"kind":"suspend"}));
             assert!(s.suspended);
             assert!(d(&mut s, old.clone()).is_empty());
             assert!(!has(&d(&mut s, json!({"kind":"recheck"})), "verify"));
             assert!(has(&d(&mut s, json!({"kind":"recover"})), "verify"));
             assert!(d(&mut s, old).is_empty());
-            let current = result(&s, 0, false, None);
+            let current = result(&s, 0, false);
             assert!(has(&d(&mut s, current), "settled"));
         }
     }
@@ -817,7 +723,7 @@ mod tests {
     fn verification_timeout_and_duplicate_replies_cannot_release_new_observation() {
         let mut s = Disconnect::default();
         begin(&mut s);
-        let old = result(&s, 0, false, None);
+        let old = result(&s, 0, false);
         let timeout =
             json!({"kind":"verify_timeout","token":s.generation,"observation":s.verification});
         d(&mut s, timeout);
@@ -825,7 +731,7 @@ mod tests {
         assert!(d(&mut s, old.clone()).is_empty());
         d(&mut s, json!({"kind":"recheck"}));
         assert!(d(&mut s, old).is_empty());
-        let current = result(&s, 0, false, None);
+        let current = result(&s, 0, false);
         assert!(has(&d(&mut s, current), "settled"));
     }
     #[test]
@@ -1116,115 +1022,34 @@ mod controller_sequences {
 }
 
 #[cfg(test)]
-mod protection_tests {
+mod session_tests {
     use super::*;
-    fn request(state: &mut Protection, mode: i32) -> Value {
-        let mut out = vec![];
-        state.event(&json!({"kind":"request","mode":mode}), &mut out);
-        out.into_iter().next().unwrap_or(Value::Null)
-    }
-    fn check(state: &mut Protection, ticket: &Value, kind: &str) -> bool {
-        state.event(
-            &json!({"kind":kind,"session":ticket["session"],"intent":ticket["intent"]}),
-            &mut vec![],
-        )
-    }
+
     #[test]
-    fn every_stop_boundary_cancels_arm_off_and_stale_warning() {
-        for kind in [
-            "manual_stop",
-            "forced_restore",
-            "mode_changed",
-            "server_changed",
-            "on_demand_stop",
-            "disconnect",
-        ] {
-            for mode in [0, 1, 2] {
-                let mut state = Protection::default();
-                let old = request(&mut state, mode);
-                state.event(&json!({"kind":kind}), &mut vec![]);
-                assert!(!state.event(&json!({"kind":"claim_orphaned_own_session"}), &mut vec![]));
-                assert!(!check(&mut state, &old, "claim"), "{kind} / {mode}");
-                assert!(!check(&mut state, &old, "is_current"));
-                assert!(
-                    request(&mut state, 2).is_null(),
-                    "late engine hook after {kind}"
-                );
-                assert!(!request(&mut state, 0).is_null());
-            }
+    fn every_boundary_retires_the_previous_session() {
+        for kind in ["session_start", "manual_stop", "forced_restore", "server_changed", "on_demand_stop", "disconnect"] {
+            let mut state = Session::default();
+            state.event(&json!({"kind":"session_start"}));
+            let old = state.session;
+            assert!(state.event(&json!({"kind":"session_current","session":old})));
+            state.event(&json!({"kind":kind}));
+            assert!(!state.event(&json!({"kind":"session_current","session":old})), "{kind}");
+            assert!(state.event(&json!({"kind":"session_current","session":state.session})));
         }
     }
+
     #[test]
     fn only_a_fresh_app_can_adopt_an_orphaned_own_session_once() {
         let claim = json!({"kind":"claim_orphaned_own_session"});
-        let mut at_launch = Protection::default();
-        assert!(at_launch.event(&claim, &mut vec![]));
-        assert!(!at_launch.event(&claim, &mut vec![]));
+        let mut at_launch = Session::default();
+        assert!(at_launch.event(&claim));
+        assert!(!at_launch.event(&claim));
 
-        let mut started_here = Protection::default();
-        started_here.event(&json!({"kind":"session_start","uses_cisco":false}), &mut vec![]);
-        assert!(!started_here.event(&claim, &mut vec![]));
-    }
-    #[test]
-    fn latest_intent_wins_in_both_callback_orders_and_claims_once() {
-        for (first, last) in [(0, 2), (2, 0), (2, 1), (1, 2)] {
-            for newest_first in [false, true] {
-                let mut state = Protection::default();
-                let old = request(&mut state, first);
-                let new = request(&mut state, last);
-                if newest_first {
-                    assert!(check(&mut state, &new, "claim"));
-                }
-                assert!(!check(&mut state, &old, "claim"));
-                assert!(!check(&mut state, &old, "is_current"));
-                if !newest_first {
-                    assert!(check(&mut state, &new, "claim"));
-                }
-                assert!(!check(&mut state, &new, "claim"));
-                assert!(check(&mut state, &new, "is_current"));
-            }
+        for kind in ["session_start", "manual_stop", "disconnect"] {
+            let mut started_here = Session::default();
+            started_here.event(&json!({"kind":kind}));
+            assert!(!started_here.event(&claim), "{kind}");
         }
-    }
-    #[test]
-    fn cancelled_restore_rearms_a_surviving_cisco_session_with_a_new_ticket_only() {
-        for managing in [false, true] {
-            for cisco in [false, true] {
-                let mut state = Protection::default();
-                let old = request(&mut state, 2);
-                state.event(&json!({"kind":"forced_restore"}), &mut vec![]);
-                let mut actions = vec![];
-                state.event(
-                    &json!({"kind":"restore_abandoned","managing":managing,"uses_cisco":cisco}),
-                    &mut actions,
-                );
-                assert!(!check(&mut state, &old, "claim"));
-                assert_eq!(!actions.is_empty(), managing && cisco);
-                assert_eq!(!request(&mut state, 2).is_null(), managing && cisco);
-            }
-        }
-    }
-    #[test]
-    fn new_session_rejects_old_off_and_queries_but_allows_new_arm() {
-        let mut state = Protection::default();
-        let old = request(&mut state, 0);
-        let session = state.session;
-        state.event(
-            &json!({"kind":"session_start","uses_cisco":true}),
-            &mut vec![],
-        );
-        assert!(!state.event(
-            &json!({"kind":"session_current","session":session}),
-            &mut vec![]
-        ));
-        assert!(!check(&mut state, &old, "claim"));
-        let new = request(&mut state, 2);
-        assert!(check(&mut state, &new, "claim"));
-        state.event(
-            &json!({"kind":"session_start","uses_cisco":false}),
-            &mut vec![],
-        );
-        assert!(request(&mut state, 1).is_null());
-        assert!(!request(&mut state, 0).is_null());
     }
 }
 

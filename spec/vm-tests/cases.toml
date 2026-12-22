@@ -74,11 +74,11 @@ order = 2
 method = "vm"
 cuts_network = true
 title = "重启与开机"
-[groups.cisco-startup]
+[groups.startup]
 order = 2
 method = "vm"
 cuts_network = true
-title = "Cisco 自动连接启动时序"
+title = "自动连接启动时序"
 [groups.protection]
 order = 2
 method = "vm"
@@ -644,13 +644,13 @@ entry = "ruby:cases_cli:case_cli_09"
 timeout_sec = 90
 harness = "batch"
 title = "需要人的动作在无人值守时不卡住"
-actions = ["retry-login", "mode.set", "connect", "server.switch"]
+actions = ["retry-login", "connect", "server.switch"]
 steps = [
-  "未连接、没有保存凭据时依次运行 retry-login、mode set own、connect、server switch VPN-B，每条计时",
+  "未连接、没有保存凭据时依次运行 retry-login、connect、server switch VPN-B，每条计时",
 ]
 expect = [
   "每条在 15 秒内返回，retry-login 和 connect 给出结构化失败，前后设置快照相同",
-  "离线切换模式和服务器成功，读回选项，保持断开且公网 HTTPS 仍可达",
+  "离线切换服务器成功，读回选项，保持断开且公网 HTTPS 仍可达",
 ]
 refs = ["DESIGN §89.4"]
 
@@ -1419,9 +1419,9 @@ requires = []
 entry = "mock:scripts/session-test.sh"
 timeout_sec = 600
 title = "隧道掉线封网与重连（模拟引擎）"
-run = ["scripts/session-test.sh", "scripts/cisco-engine-test.sh"]
-expect = ["两者全绿；CI 的 rust-linux（ocserv）全绿"]
-refs = ["DESIGN §二十五", "DESIGN §21.5"]
+run = ["scripts/session-test.sh"]
+expect = ["全绿；CI 的 rust-linux（ocserv）全绿"]
+refs = ["DESIGN §二十五"]
 notes = "真实隧道掉线需真机：H2、I2、B1"
 
 [[case]]
@@ -1599,23 +1599,21 @@ cuts_network = false
 requires = []
 entry = "mock:scripts/approval-prompt-test.sh"
 timeout_sec = 300
-title = "无需手机确认或隧道前失败时不弹确认窗，多登录组与横幅可正常连接（整环模拟）"
+title = "无需手机确认或隧道前失败时不弹确认窗，登录组不对时说清楚（整环模拟）"
 run = [
   "scripts/approval-prompt-test.sh",
-  "scripts/cisco-engine-test.sh",
   "scripts/approval-wait-test.sh",
 ]
 expect = [
   "快速通过登录与隧道前失败退避（含「连接在隧道建立前中断」）均不弹出手机确认气泡，回应后退出立即收起卡片",
-  "Cisco 引擎在多登录组 Group: 提示与 accept? [y/n]: 横幅下按配置的组名应答并直接连上，全程无 awaitingApproval",
   "真实 openconnect 遇到错登录组或额外验证输入时直接以 auth-failure 停下并给出准确提示，无 awaiting-approval 且不无限重试",
 ]
 refs = ["DESIGN §120", "I48"]
-notes = "2026-12-19 用户反馈无需手机确认的 VPN 仍弹出确认窗口且自动消不掉，同时连不上：自建连接把失败退避当成登录中每轮重弹带手机图标的气泡，Cisco 引擎在 Username: 立刻上报 awaitingApproval 且未识别旧版 AnyConnect CLI 与 Group:/横幅交互，OpenConnect 错组和额外输入被吞成「连接在隧道建立前中断」无限重试"
+notes = "2026-12-19 用户反馈无需手机确认的 VPN 仍弹出确认窗口且自动消不掉，同时连不上：失败退避被当成登录中，每轮重弹带手机图标的气泡，OpenConnect 错组和额外输入被吞成「连接在隧道建立前中断」无限重试。当时另一半问题出在已删除的原生 Cisco 链路（DESIGN §124）"
 
 [[case]]
 id = "OWN-09"
-feature = "cisco"
+feature = "own-connection"
 type = "regression"
 priority = "P1"
 method = "mock"
@@ -1623,19 +1621,78 @@ group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:scripts/cisco-engine-test.sh"
+entry = "mock:scripts/login-gateway-test.sh"
 timeout_sec = 300
-title = "Cisco 登录横幅含 Username: 不误触发提密，HTTPS 302 跳转型网关在登录准备期验签落地（整环模拟）"
-run = [
-  "scripts/cisco-engine-test.sh",
-  "scripts/login-gateway-test.sh",
-]
+title = "HTTPS 302 跳转型网关在登录准备期验签落地（整环模拟）"
+run = ["scripts/login-gateway-test.sh"]
 expect = [
-  "Cisco CLI 在 Group: 之前打印含 >> Username: 的 Connection Banner 时不提前写入凭据，正确选择目标登录组并完成连接",
   "直连准备阶段遇到 HTTPS 302 跳转网关时，验证跳转目标 TLS 证书并返回落地主机名与 IP；跳转目标证书不可信或端口越界时故障关闭拒绝",
 ]
 refs = ["DESIGN §123", "I49"]
-notes = "2026-12-20 外部贡献回归：多组网关的 Connection Banner 含 >> Username: 导致 cisco.rs 提前提交凭据并报登录失败；302 负载均衡入口与登录前刷空 DNS 缓存在预登录封网下阻塞 Cisco 与自建连接。"
+notes = "2026-12-20 外部贡献回归：302 负载均衡入口与登录前刷空 DNS 缓存在预登录封网下阻塞登录。"
+
+[[case]]
+id = "OWN-10"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh old-cisco-hold-takeover"
+timeout_sec = 300
+title = "旧版本留下的封网由新版接管，不出现空档也不把用户困住（整环模拟）"
+run = ["scripts/session-test.sh old-cisco-hold-takeover"]
+expect = [
+  "旧版原生链路写下的封网记录（holder 为 cisco）被新后台服务认领，期间拦截不断",
+  "第一次自建连接登录直接接管这份封网，手动断开后恢复直连、记录清除",
+]
+refs = ["DESIGN §124"]
+notes = "删除原生 Cisco 链路时预防性登记：换上新版那一刻旧版可能正封着网，记录里的持有者已经没有对应的代码"
+
+[[case]]
+id = "OWN-11"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/config-share-test.sh"
+timeout_sec = 300
+title = "旧设置搬到唯一的连接方式：直连名单保持停用，只告诉真正用过原生链路的人"
+run = ["scripts/config-share-test.sh"]
+expect = [
+  "旧设置未写或写着原生 Cisco 时改为自建连接，原来没生效的直连名单保留但停用，不会让网站悄悄绕过 VPN",
+  "存过用户名且装着 Cisco Secure Client 的人看到一次说明，其他人不打扰；本来就用自建连接的设置一项不变",
+  "从 Cisco 导入的服务器在卸载 Cisco Secure Client 之后仍能换成存下来的地址去连接",
+]
+refs = ["DESIGN §124", "I50"]
+notes = "真实升级见 UPD-03，真实网关登录见 I50"
+
+[[case]]
+id = "OWN-12"
+feature = "own-connection"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test cisco_client"
+timeout_sec = 600
+title = "Cisco Secure Client 自己连着时先让它断开，再登录（桩命令）"
+run = ["cd core && cargo test cisco_client"]
+expect = [
+  "它自己的状态是已连接时先断开并等命令结束；没装或没连着时不发断开",
+]
+refs = ["DESIGN §124"]
+notes = "原生链路删除后，本机仍可能有 Cisco Secure Client 自己拨上的会话，两条隧道会抢默认路由"
 
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
@@ -4140,10 +4197,11 @@ harness = "batch"
 title = "从上一正式版升级到候选版"
 actions = ["app.update.install"]
 steps = [
-  "新克隆先装上一正式版，再用 install.sh 的本地归档参数装候选版；之后试装更低版本"
+  "新克隆先装上一正式版并写好直连名单，再用 install.sh 的本地归档参数装候选版；之后试装更低版本"
 ]
 expect = [
-  "升级成功、后台服务自动更新；降级默认被拒、旧版保持"
+  "升级成功、后台服务自动更新；降级默认被拒、旧版保持",
+  "从 0.7.23 及更早升级时设置搬到自建连接，直连名单保留但停用（DESIGN §124）"
 ]
 refs = ["I20", "I28"]
 notes = "需要上一正式版的归档；app update install 走 GitHub 的正式版，这里只验本地归档路径"
@@ -4164,6 +4222,27 @@ title = "安装与更新脚本（模拟）"
 run = ["scripts/install-test.sh", "scripts/install-policy-test.sh", "scripts/update-check-test.sh"]
 expect = ["全绿"]
 refs = ["DESIGN §三十五"]
+
+[[case]]
+id = "UPD-06"
+feature = "app-update"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/install-test.sh"
+timeout_sec = 600
+title = "系统版本太低时明说不支持，现有的 App 原样保留"
+run = ["scripts/install-test.sh"]
+expect = [
+  "低于 macOS 15 的系统更新时，提示需要的版本、本机版本和「已不受支持」，已装的 App 不被替换也不被退出",
+  "首次安装时提示先升级 macOS，不留下装了打不开的 App",
+]
+refs = ["DESIGN §124", "DESIGN §三十五"]
+notes = "维护者 2026-12-22：「老版本提示清楚用户不支持」"
 
 [[case]]
 id = "UPD-05"
@@ -4717,7 +4796,7 @@ cuts_network = false
 requires = []
 entry = "manual"
 timeout_sec = 0
-title = "真实 Cisco 与隧道下的体检"
+title = "真实隧道下的体检"
 refs = ["L35", "L50", "O1"]
 
 [[case]]
@@ -4989,7 +5068,7 @@ run = ["scripts/config-share-test.sh", "scripts/settings-transport-test.sh"]
 expect = ["全绿"]
 refs = ["DESIGN §七十五"]
 
-# ───────────────────────── 流量 traffic / Cisco 系列 / 其他界面功能 ─────────────────────────
+# ───────────────────────── 流量 traffic / Cisco 导入 / 其他界面功能 ─────────────────────────
 
 [[case]]
 id = "TRF-01"
@@ -5070,7 +5149,7 @@ refs = ["D3", "I34", "L15"]
 
 [[case]]
 id = "CSC-01"
-feature = "cisco"
+feature = "own-connection"
 type = "edge"
 priority = "P1"
 method = "vm"
@@ -5092,38 +5171,6 @@ expect = [
   "未连接时 disconnect 成功返回，connections 仍保有相同服务器列表和选中项"
 ]
 refs = ["DESIGN §89.4"]
-
-[[case]]
-id = "CSC-02"
-feature = "cisco"
-type = "functional"
-priority = "P0"
-method = "mock"
-group = "host-mock"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "mock:scripts/cisco-engine-test.sh"
-timeout_sec = 600
-title = "Cisco 引擎（假 Cisco CLI）"
-run = ["scripts/cisco-engine-test.sh", "scripts/cisco-traffic-test.sh", "scripts/gateway-status-test.sh"]
-expect = ["全绿"]
-refs = ["DESIGN §二十一"]
-
-[[case]]
-id = "CSC-03"
-feature = "cisco"
-type = "functional"
-priority = "P0"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
-title = "真实 Cisco"
-refs = ["H1", "H2", "H3", "H4", "H8", "A1", "A2", "A4"]
 
 [[case]]
 id = "CIMP-01"
@@ -5728,6 +5775,26 @@ expect = ["网关看到两个候选的查询；失败行和成功行与夹具吻
 refs = ["DESIGN §一百零七", "L79"]
 
 [[case]]
+id = "DNS-24"
+feature = "route-dns"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test dns_forwarder"
+timeout_sec = 600
+title = "DNS 监听停下后马上重启，端口晚几毫秒释放也能启动"
+run = ["cd core && cargo test dns_forwarder"]
+expect = [
+  "端口 20 毫秒后释放时启动成功；一直被别的程序占用时在 1 秒内报错",
+]
+refs = ["DESIGN §54.7"]
+notes = "本机全套测试里发现：关掉套接字后立刻重新绑定，偶尔仍报地址已被占用，0.1–15 毫秒后才释放。"
+
+[[case]]
 id = "CFG-12"
 feature = "config-share"
 type = "complex"
@@ -6108,63 +6175,63 @@ notes = "2026-12-18 巡检本机时发现：后台服务日志里的现场带着
 
 [[case]]
 id = "CSTART-01"
-feature = "cisco"
+feature = "own-connection"
 type = "regression"
 priority = "P0"
 method = "vm"
-group = "cisco-startup"
+group = "startup"
 isolation = "fresh-clone"
 cuts_network = true
 requires = ["console", "graphical"]
-entry = "py:cisco_start_cases:case_cstart_01"
+entry = "py:startup_cases:case_cstart_01"
 timeout_sec = 250
 harness = "batch"
-title = "Cisco 开机自动连接等待 DHCP"
+title = "开机自动连接等待 DHCP"
 steps = [
   "在独立来宾准备已缓存的合成网关和签名 App，先撤掉物理地址，再启动 App",
-  "观察登录前防火墙与合成 Cisco CLI 调用，恢复 DHCP",
+  "观察登录前防火墙与登录进程的启动次数，恢复 DHCP",
 ]
 expect = [
-  "没有物理路由时持续拦截，Cisco 登录次数为零",
-  "DHCP 恢复后自动启动一次 Cisco 登录，手动断开后外网可达",
+  "没有物理路由时持续拦截，登录次数为零",
+  "DHCP 恢复后自动启动一次登录，手动断开后外网可达",
 ]
 refs = ["DESIGN §106", "H9"]
 
 [[case]]
 id = "CSTART-02"
-feature = "cisco"
+feature = "own-connection"
 type = "functional"
 priority = "P0"
 method = "vm"
-group = "cisco-startup"
+group = "startup"
 isolation = "fresh-clone"
 cuts_network = true
 requires = ["console", "graphical"]
-entry = "py:cisco_start_cases:case_cstart_02"
+entry = "py:startup_cases:case_cstart_02"
 timeout_sec = 250
 harness = "batch"
-title = "Cisco 开机自动连接等待后台服务"
+title = "开机自动连接等待后台服务"
 steps = [
   "暂停已注册的签名后台服务，再启动 App，等待超过旧版重试上限",
-  "恢复后台服务，读取防火墙和合成 Cisco CLI 的调用次数",
+  "恢复后台服务，读取防火墙和登录进程的启动次数",
 ]
 expect = [
-  "后台服务暂停期间防火墙未被改动，Cisco 登录次数为零",
+  "后台服务暂停期间防火墙未被改动，登录次数为零",
   "后台服务恢复后确认防火墙并自动启动一次登录，手动断开后外网可达",
 ]
 refs = ["DESIGN §106", "H9"]
 
 [[case]]
 id = "CSTART-03"
-feature = "cisco"
+feature = "own-connection"
 type = "regression"
 priority = "P0"
 method = "vm"
-group = "cisco-startup"
+group = "startup"
 isolation = "fresh-clone"
 cuts_network = true
 requires = ["console", "graphical"]
-entry = "py:cisco_start_cases:case_cstart_03"
+entry = "py:startup_cases:case_cstart_03"
 timeout_sec = 250
 harness = "batch"
 title = "后台服务与 DHCP 都晚于 App"
@@ -6173,25 +6240,25 @@ steps = [
   "先恢复后台服务，在仍没有物理路由时检查防火墙，再恢复 DHCP",
 ]
 expect = [
-  "后台服务开始应答后装上拦截，此时 Cisco 登录次数仍为零",
+  "后台服务开始应答后装上拦截，此时 登录次数仍为零",
   "DHCP 恢复后只启动一次受保护登录，手动断开后外网可达",
 ]
 refs = ["DESIGN §106", "H9"]
 
 [[case]]
 id = "CSTART-04"
-feature = "cisco"
+feature = "own-connection"
 type = "functional"
 priority = "P1"
 method = "vm"
-group = "cisco-startup"
+group = "startup"
 isolation = "fresh-clone"
 cuts_network = true
 requires = ["console", "graphical"]
-entry = "py:cisco_start_cases:case_cstart_04"
+entry = "py:startup_cases:case_cstart_04"
 timeout_sec = 250
 harness = "batch"
-title = "Cisco 开机等待时物理网络抖动"
+title = "开机等待时物理网络抖动"
 steps = [
   "在服务迟到期间让 DHCP 恢复一次，再次撤掉物理地址",
   "恢复服务并观察断线保护，最后再恢复 DHCP",
@@ -6478,12 +6545,11 @@ title = "真机网络卡（链路图）与体检一致，不再误报网站打�
 actions = ["checkup"]
 steps = [
   "办公室 Wi-Fi 拥挤时打开面板，看结论与各栏；接网线再看一次",
-  "分别在自建连接、Cisco、只开代理三种状态下打开面板",
+  "分别在连着 Cisco、只开代理两种状态下打开面板",
   "运行一键体检，看「网络状况」一行",
 ]
 expect = [
   "Wi-Fi 慢时结论为「慢在本机 Wi-Fi」，隧道与直连栏为灰色空心点；有线时显示「有线」",
-  "Cisco 下直连栏有数字，或在 Cisco 拦旁路连接时为「测不到」且不报警",
   "体检一行与面板结论一致；关掉面板后开销回到改前基线",
   "后台服务日志不再有代理网卡自身地址、组播的失败和「应答已过期」",
 ]
@@ -6493,7 +6559,7 @@ refs = ["DESIGN §一百一十二", "L88", "L89"]
 
 [[case]]
 id = "UI-01"
-feature = "cisco"
+feature = "own-connection"
 type = "regression"
 priority = "P1"
 method = "mock"
@@ -6507,11 +6573,11 @@ title = "菜单栏面板长服务器名不溢出、分组表单脚注左对齐�
 run = ["scripts/connections-ui-test.sh"]
 expect = [
   "短名、22 字符与 41 字符服务器名下菜单栏面板保持 340 pt 宽度，全部子视图落在 [0, 340] 内不左移裁切",
-  "Footnote 与 SplitOrderStrip 在尾对齐容器内占满宽度并左对齐，避免 macOS 13–14 分组表单单行脚注靠右",
+  "Footnote 与 SplitOrderStrip 在尾对齐容器内占满宽度并左对齐，单行脚注不靠右",
   "SettingsWindow 根与全部 7 个标签页 NSHostingController 均清空 sizingOptions，由 NSWindow 管理窗口尺寸",
 ]
 refs = ["DESIGN §一百一十八", "L91"]
-notes = "复现 macOS 14.2 现场长域名导致面板总控卡下方整块左移裁切与分组表单单行脚注右对齐。本机无 macOS 13/14 虚拟机，真机对应系统版本视觉核对见 L91。"
+notes = "复现 macOS 14.2 现场长域名导致面板总控卡下方整块左移裁切与分组表单单行脚注右对齐。0.7.24 起最低 macOS 15（DESIGN §124），约束仍保留。"
 
 # ───────────────────────── 首次安装引导 ─────────────────────────
 
@@ -6527,16 +6593,15 @@ cuts_network = false
 requires = []
 entry = "mock:scripts/connections-ui-test.sh"
 timeout_sec = 180
-title = "三步安装引导布局、自动保存账号校验与模式推荐（回归）"
+title = "三步安装引导布局、自动保存账号校验（回归）"
 run = ["scripts/connections-ui-test.sh"]
 expect = [
   "账号步在 640x540 窗口内一屏展示（2 台服务器无滚动条），去掉单独的「保存」按钮，「下一步」直接可点且完整可见",
   "缺服务器、用户名或密码时校验返回中文提示且不提前落盘用户名；已有密码时留空允许通过",
-  "导入分流规则且本机条件满足时推荐按网站分流，不满足（如 macOS 14 缺证书转接）时回落经 Cisco",
   "准备步在后台服务未安装时禁用导入与下一步，装好后启用；跳过账号完成写入 wizardCompleted 后不再重弹",
 ]
 refs = ["DESIGN §一百一十九", "I47"]
-notes = "回归用户反馈：旧 560x480 向导账号页把保存按钮挤到滚动区下方且点保存前下一步置灰，同时补齐配置导入与连接方式对齐。"
+notes = "回归用户反馈：旧 560x480 向导账号页把保存按钮挤到滚动区下方且点保存前下一步置灰，同时补齐配置导入。"
 
 [[case]]
 id = "WIZ-02"
@@ -6554,7 +6619,7 @@ title = "真机首次安装引导走通安装服务、导入配置与自动保�
 steps = [
   "在未保存账号的状态启动新版，第 1 步安装后台服务并导入一份 .toml 分享配置",
   "第 2 步核对已自动带入的服务器与用户名，只填密码点「下一步」",
-  "第 3 步确认连接方式推荐与快捷开关，分别验证「完成并连接」「稍后连接」与跳过账号",
+  "第 3 步确认快捷开关，分别验证「完成并连接」「稍后连接」与跳过账号",
 ]
 expect = [
   "2–3 台服务器时账号步无需滚动、无独立保存按钮，点下一步即保存并前进",

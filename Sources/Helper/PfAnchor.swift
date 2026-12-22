@@ -6,8 +6,7 @@ import Foundation
 /// allowDirectEgress selects the pf set (DESIGN.md §17.5): false =
 /// blocking set (fail-closed default), true = connected set
 /// (physical outbound passes, so pumped direct traffic can egress).
-/// allowDNS lets port 53 out to any address (DESIGN.md §二十一);
-/// localDNSServers lets it out to those only, and directTable declares
+/// localDNSServers lets port 53 out to those only, and directTable declares
 /// and passes <ac_direct> (plan v2, §25.8). The blocking set covers
 /// every interface, not just the physical one (§25.3).
 enum PfAnchor {
@@ -17,7 +16,6 @@ enum PfAnchor {
         gatewayIps: [String],
         allowNetworks: [String],
         allowDirectEgress: Bool = false,
-        allowDNS: Bool = false,
         localDNSServers: [String] = [],
         directTable: Bool = false
     ) -> String? {
@@ -26,8 +24,7 @@ enum PfAnchor {
                 gatewayIps.joined(separator: ",").withCString { gw in
                     allowNetworks.joined(separator: ",").withCString { allow in
                         localDNSServers.joined(separator: ",").withCString { dns in
-                            let flags: Int32 = (allowDirectEgress ? 1 : 0) | (allowDNS ? 2 : 0)
-                                | (directTable ? 4 : 0)
+                            let flags: Int32 = (allowDirectEgress ? 1 : 0) | (directTable ? 4 : 0)
                             guard let raw = ac_pf_generate(phys, tun, gw, allow, dns, flags) else {
                                 return nil
                             }

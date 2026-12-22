@@ -1,9 +1,10 @@
 # 交接说明
 
-AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自动重连和断线保护，分流由 Cisco 执行。自建连接通过钥匙串证书登录 OpenConnect，支持按网站和网段分流直连或走代理。两种方式都可访问本地局域网。
+AlwaysConnect 是 macOS 菜单栏 VPN 助手，最低 macOS 15。用钥匙串里的证书经内置 OpenConnect 登录单位网关，负责自动登录、重连和断线保护，支持按网站和网段分流直连或走代理，连着时照常访问本地局域网。0.7.24 起只有这一种连接方式。
 
 ## 当前状态
 
+- **0.7.24（构建 64）** 删除原生 Cisco 链路（调用本机 Cisco Secure Client 命令行），只留自建连接；最低系统提高到 macOS 15，低版本更新和安装时明说不支持，原来的 App 保留。起因是 0.7.22 起原生登录送不出用户名和密码。旧设置自动搬过来，直连名单保留但停用，只告诉真正用过原生链路的人；从 Cisco 导入的服务器在卸载 Cisco 后仍能连接。新增 `OWN-10`～`OWN-12`、`UPD-06`，`CSTART` 分组改名 `startup`。真机待测 I50、I51。[DESIGN §一百二十四](DESIGN.md#一百二十四删除原生-cisco-链路只留一种连接方式2026-12-22)
 - **0.7.23（构建 63）** 分流代理按顺序自动降级：一个网站先走规则取到它的代理，连不上时先改经它的备用，再依次改走排在后面、规则也命中这个网站的代理（例外规则排除的不算），失败的代理一分钟内先被跳过，都不通才打不开、不改走直连或 Cisco；面板对被跳过的代理写「改用「后面的代理」」。设置里代理列表可拖动调整顺序。[PR #213](https://github.com/weiazm/always-connect/pull/213) · [DESIGN §一百二十二](DESIGN.md#一百二十二分流代理按顺序自动降级拖动调整顺序2026-12-20)
 - **0.7.22（构建 62）**
   - **统一精简版 sing-box 托管代理引擎**：仅 SOCKS5、HTTP 保留在 Rust，Trojan、Hysteria2、VLESS-Reality、AnyTLS、SS2022、TUIC v5、VMess-WS/WSS 七种协议统一接入单个精简版 `sing-box`（`v1.14.10`，GPL-3.0-or-later，仅注册 `socks` 入站与 7 种出站，`run -c stdin` 零落盘）进程 `alwaysconnect-proxy`，并彻底移除旧 Rust Trojan 与旧独立 Hysteria2 客户端实现及打包脚本。维护五项最小兼容补丁（叶证书 DER 指纹、Trojan 预连接、SOCKS5 分类错误码与 UDP 锁定、精简白名单入口含 `GOMAXPROCS=1` / `GOGC=50` 调优、WebSocket 查询参数保留），支持按需启动与 35 秒零活跃流 0 Hz 安全空闲释放（长连接 TCP/UDP 保活不中断）、0 Hz `kqueue` 崩溃自启、节点重排零重启、Keychain 原子提交与回滚、版本化安全降级编码及 `dev-helper.sh` 失败回滚与旧 Hysteria2 升级清理；沉淀跨语言端到端回归 `SGP-02`–`SGP-06` 与修订的 `TRJ-02`。[PR #211](https://github.com/weiazm/always-connect/pull/211) · [DESIGN §一百二十一](DESIGN.md#一百二十一七种分流代理统一接入精简版-sing-box2026-12-19) · [方案](spec/sing-box-proxy.md)
@@ -44,14 +45,14 @@ AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自�
 
 - DNS 同表选择已接入自建连接、出口保护和分流代理。签名来宾已通过自建连接的点选保存、线路测速及切页停测。真实线路与整机开销见 [L79](docs/mac-proof-checklist.md)。
 
-- 开机自动连接在后台服务或物理网络晚到时会等待恢复。[启动时序分组](spec/vm-tests/README.md#cisco-启动时序复跑) 包含四条已通过的签名来宾回归。真实开机、手机确认及常驻开销看 H9。
+- 开机自动连接在后台服务或物理网络晚到时会等待恢复。[启动时序分组](spec/vm-tests/README.md#启动时序复跑) 包含四条已通过的签名来宾回归。真实开机、手机确认及常驻开销看 H9。
 
 - [签名来宾验收回归](DESIGN.md#一百零五签名来宾验收发现的界面与配置恢复问题)需核对组件维修提示、流量和出口保护的代理名称、物理服务搜索域，以及撤销配置后经原代理的 HTTPS（I24、I35、L77、L78）。
 
 - 虚拟机回归提速（[DESIGN §108.6](DESIGN.md#1086-虚拟机回归提速)、[§108.7](DESIGN.md#1087-batch-用候选镜像)、[方案](spec/vm-speedup.md)）：每台克隆的分段耗时、冒烟同时先跑最长一组、按实测耗时排序已实测（同三组 19 分钟降到 17 分钟）；`batch` 冒烟之后从候选镜像克隆，每台准备从 55 秒降到 41–44 秒。相邻 `fresh-clone` 用例共用克隆试过、因夹具准备不能重复而撤回。`regress` 入口的证书预置仍需实测；测试账户自动登录待维护者决定。
 
 - 现场回归统一看 [Mac 实测清单](docs/mac-proof-checklist.md)。当前重点是分流代理网卡、旧版升级、长连接、后台服务开销与实际工作网络留证（L68–L74），Hysteria2 停服与恢复（L19、HY-02），挡 UDP 网络上改用 Trojan 备用与 Trojan 经 Cisco（L90），七种托管代理真机连通、升级清理与真实 `root -> nobody` 降权验收（L92），以及 Intel 安装和运行（N1–N6）。
-- [功能登记](docs/features.toml) 29 项功能均已补齐（0 pending entries），[架构门禁](scripts/arch-guard-check.py) 历史大文件与旧 FFI 豁免均已清零。
+- [功能登记](docs/features.toml) 30 项功能均已补齐（0 pending entries），[架构门禁](scripts/arch-guard-check.py) 历史大文件与旧 FFI 豁免均已清零。
 
 ## 工作入口
 

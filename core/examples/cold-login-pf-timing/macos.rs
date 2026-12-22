@@ -769,7 +769,6 @@ fn run(watchdog: &Watchdog) -> Result<()> {
         &holder,
         &physical,
         443,
-        false,
         start + CUTOFF_MS * 1_000_000,
     );
     if ticket == 0 {

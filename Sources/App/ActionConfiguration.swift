@@ -9,7 +9,7 @@ extension ActionDispatcher {
         "egress.rule",
         "general.approval_card", "general.auto_connect_on_launch", "general.auto_lan", "general.drop_protection",
         "general.site_lists_auto_update",
-        "local.connection_mode", "local.direct_paused", "local.egress_enabled", "local.egress_half_life",
+        "local.direct_paused", "local.egress_enabled", "local.egress_half_life",
         "local.egress_prefetch", "local.egress_steer", "local.global_hotkey_enabled", "local.hotkey",
         "local.login_item", "local.notification_aggregation", "local.on_demand", "local.on_demand_enabled",
         "local.on_demand_rules", "local.proxies_paused", "local.proxy_enabled", "local.proxy_order",
@@ -42,9 +42,6 @@ extension ActionDispatcher {
             return
         case "cisco.selected":
             dispatch("server.switch", args: ["name": value], source: source, completion: finish)
-            return
-        case "local.connection_mode":
-            dispatch("mode.set", args: ["mode": value], source: source, completion: finish)
             return
         case "general.auto_lan":
             guard let on else { finish(invalid); return }
@@ -396,7 +393,7 @@ extension ActionDispatcher {
 
     private static func setTunnelDNS(_ key: String, value: String, finish: @escaping (Reply) -> Void) {
         var settings = ProfileStore.loadAppSettings()
-        let invalid = Reply.failure("usage", "自建连接的 DNS 或内网规则写法无效。")
+        let invalid = Reply.failure("usage", "Cisco 的 DNS 或内网规则写法无效。")
         let next: TunnelDNSSettings?
         switch key {
         case "tunnel_dns.dns":
@@ -552,7 +549,7 @@ extension ActionDispatcher {
             if outcome.undo == nil || outcome.partial {
                 finish(.failure("failed", outcome.line))
             } else {
-                let message = preserveDNS ? outcome.line + " 已保留本机自建连接的 DNS。" : outcome.line
+                let message = preserveDNS ? outcome.line + " 已保留本机 Cisco 的 DNS。" : outcome.line
                 finish(.success(["message": message, "tunnel_dns_preserved": preserveDNS]))
             }
         }
@@ -576,13 +573,14 @@ extension ActionDispatcher {
             return
         }
         let client = HelperClient.shared
-        guard !client.splitSwitchPending, !client.resettingNetwork else {
-            finish(.failure("busy", "正在切换连接或恢复网络。"))
+        guard !client.resettingNetwork else {
+            finish(.failure("busy", "正在恢复网络。"))
             return
         }
         let beforeSettings = ProfileStore.loadAppSettings()
         let beforeProfile = ProfileStore.loadProfile()
-        var next = snapshot.settings
+        // A snapshot from before §124 may still name the retired connection method.
+        var next = snapshot.settings.movedToOwnConnection()
         next.clientCertificate = beforeSettings.clientCertificate
         next.proxyRoutes = snapshot.settings.proxyRoutes?.map { route in
             var route = route
@@ -594,8 +592,6 @@ extension ActionDispatcher {
             route.wsPathStamp = current?.wsPathStamp
             return route
         }
-        let beforeMode = beforeSettings.usesOwnConnection
-        let nextMode = next.usesOwnConnection
         let beforeEgress = beforeSettings.egressProtection ?? EgressProtection()
         let afterEgress = next.egressProtection ?? EgressProtection()
         // The egress save validates activation against the current protection.
@@ -619,35 +615,16 @@ extension ActionDispatcher {
         let nextProfile = snapshot.profile
         let moveConnection = beforeProfile.server != nextProfile.server || beforeProfile.group != nextProfile.group
         let active = client.switchIsOn
-        // While saving the profile keep the active target recorded until
-        // HelperClient either schedules the mode change or switches servers.
+        // Keep the active target recorded until HelperClient switches servers.
         var profile = nextProfile
-        if beforeMode == nextMode && moveConnection { profile.server = beforeProfile.server }
+        if moveConnection { profile.server = beforeProfile.server }
         ProfileStore.saveProfile(profile)
-        // A Cisco-managed connection cannot have live AlwaysConnect egress
-        // rules. Keep the restored preferences for the next eligible session.
-        let egressCanApply = !client.usesCisco || client.state == .disconnected
-        let writeEgressNow = beforeMode != nextMode || !egressCanApply || beforeEgress == afterEgress
-        if beforeMode != nextMode { next.connectionMode = beforeSettings.connectionMode }
+        let writeEgressNow = beforeEgress == afterEgress
         ProfileStore.saveAppSettings(next, updatingEgress: writeEgressNow)
         applyChanges(from: beforeSettings, to: next)
         func complete(_ reply: Reply) {
             notifyPreferencesChanged()
             finish(reply)
-        }
-        if beforeMode != nextMode {
-            client.setSplit(on: nextMode) { ok in
-                if ok {
-                    var restored = ProfileStore.loadAppSettings()
-                    let savedMode = snapshot.settings.connectionMode
-                    if restored.connectionMode != savedMode {
-                        restored.connectionMode = savedMode
-                        ProfileStore.saveAppSettings(restored)
-                    }
-                }
-                complete(ok ? .success() : .failure("failed", "无法恢复连接方式。"))
-            }
-            return
         }
         if moveConnection {
             if beforeProfile.server != nextProfile.server {

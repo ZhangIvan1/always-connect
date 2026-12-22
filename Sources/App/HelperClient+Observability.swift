@@ -1,11 +1,11 @@
 import Foundation
 
 extension HelperClient {
-    func startObservationAttempt(withHelper: Bool, gateway: String?) {
+    func startObservationAttempt(gateway: String?) {
         let attempt = UInt32.random(in: 1...UInt32.max)
         Observability.setAttempt(attempt)
         Observability.record(.loginStart)
-        if withHelper { noteObservation(.loginStart, attempt: attempt, gateway: gateway ?? "") }
+        noteObservation(.loginStart, attempt: attempt, gateway: gateway ?? "")
     }
 
     func noteObservation(_ event: Observability.Event, detail: Observability.Detail = .none,

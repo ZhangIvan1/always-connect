@@ -22,7 +22,6 @@ pub struct BlockingPolicy {
     physical: String,
     gateways: BTreeSet<IpAddr>,
     carrier_port: u16,
-    carrier_udp: bool,
     lan: Vec<Network>,
 }
 
@@ -31,7 +30,6 @@ impl BlockingPolicy {
         physical_interface: &str,
         verified_gateways: &[String],
         carrier_port: u16,
-        carrier_udp: bool,
         lan_networks: &[String],
     ) -> Result<Self, StateError> {
         let invalid_interface = if physical_interface.is_empty() {
@@ -53,7 +51,6 @@ impl BlockingPolicy {
                 .collect::<Result<_, _>>()
                 .map_err(|_| StateError::InvalidPolicy)?,
             carrier_port,
-            carrier_udp,
             lan: lan_networks
                 .iter()
                 .map(|value| Network::parse(value))
@@ -84,9 +81,7 @@ impl BlockingPolicy {
         if tcp_or_udp && port == Some(53) {
             return false;
         }
-        let carrier_protocol = state.protocol == Protocol::Tcp
-            || (state.protocol == Protocol::Udp && self.carrier_udp);
-        if carrier_protocol && port == Some(self.carrier_port) && self.gateways.contains(&ip) {
+        if state.protocol == Protocol::Tcp && port == Some(self.carrier_port) && self.gateways.contains(&ip) {
             return true;
         }
         if self.lan.iter().any(|network| network.contains(ip)) {

@@ -15,7 +15,6 @@ final class NetworkGuard {
         var gatewayIps: [String]
         var physicalIf: String
         var allowNetworks: [String]
-        var allowDNS: Bool
         /// Plan v2 (§25.8): port 53 passes to these only.
         var localDNSServers: [String] = []
         var tunnelDNSServers: [String] = []
@@ -24,7 +23,6 @@ final class NetworkGuard {
         var strictDNS: Bool = false
         var blockDirect: Bool = false
         var loginPort: UInt16?
-        var loginUDP: Bool?
     }
 
     /// guard.json as written (the harness writes records of earlier runs).
@@ -64,8 +62,6 @@ final class NetworkGuard {
     /// Called off the gate's thread when a hold outlived its owner.
     var onGraceExpired: (() -> Void)?
 
-    static let ciscoHolder = "cisco"
-
     private init() {
         let pfctl: String? = TestSeam.isActive ? TestSeam.tool("pfctl")
             : ["/sbin/pfctl", "/usr/sbin/pfctl"].first { FileManager.default.isExecutableFile(atPath: $0) }
@@ -89,8 +85,8 @@ final class NetworkGuard {
     }
 
     func installLogin(holder: String, physical: String, gateways: [String],
-                      port: UInt16, cisco: Bool, verify: Bool) -> String? {
-        Self.take(ac_guard_login(holder, physical, gateways.joined(separator: ","), port, cisco, verify))
+                      port: UInt16, verify: Bool) -> String? {
+        Self.take(ac_guard_login(holder, physical, gateways.joined(separator: ","), port, verify))
     }
 
     enum LoginDeadlineStatus: Int32 {
@@ -100,8 +96,8 @@ final class NetworkGuard {
 
     /// `deadline` is the connection intent's absolute DispatchTime uptime.
     /// Zero requires the service to skip preparation while direct.
-    func armLoginDeadline(holder: String, physical: String, port: UInt16, cisco: Bool, deadline: UInt64) -> UInt64 {
-        ac_guard_arm_login_deadline(holder, physical, port, cisco, deadline)
+    func armLoginDeadline(holder: String, physical: String, port: UInt16, deadline: UInt64) -> UInt64 {
+        ac_guard_arm_login_deadline(holder, physical, port, deadline)
     }
 
     /// Nil confirms the strict rules and old state for this live ticket.
@@ -165,7 +161,12 @@ final class NetworkGuard {
         (Self.take(ac_guard_direct_addresses()) ?? "").split(separator: ",").map(String.init)
     }
 
-    static func isIPAddress(_ s: String) -> Bool { isValidIP(s) }
+    /// IPv4 or IPv6 literal (inet_pton), the only gateway form pf accepts.
+    static func isIPAddress(_ value: String) -> Bool {
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        return inet_pton(AF_INET, value, &v4) == 1 || inet_pton(AF_INET6, value, &v6) == 1
+    }
 
     var holder: String? { Self.take(ac_guard_holder()) }
 
@@ -215,8 +216,8 @@ extension JSONDecoder {
 
 extension NetworkGuard.Inputs {
     private enum CodingKeys: String, CodingKey {
-        case loginPort, loginUDP
-        case tunnelIf, gatewayIps, physicalIf, allowNetworks, allowDNS, localDNSServers, tunnelDNSServers, directTable, strictDNS, blockDirect
+        case loginPort
+        case tunnelIf, gatewayIps, physicalIf, allowNetworks, localDNSServers, tunnelDNSServers, directTable, strictDNS, blockDirect
     }
 
     /// Older records omit optional DNS and table fields (synthesized
@@ -227,14 +228,12 @@ extension NetworkGuard.Inputs {
         gatewayIps = try c.decode([String].self, forKey: .gatewayIps)
         physicalIf = try c.decode(String.self, forKey: .physicalIf)
         allowNetworks = try c.decode([String].self, forKey: .allowNetworks)
-        allowDNS = try c.decode(Bool.self, forKey: .allowDNS)
         localDNSServers = try c.decodeIfPresent([String].self, forKey: .localDNSServers) ?? []
         tunnelDNSServers = try c.decodeIfPresent([String].self, forKey: .tunnelDNSServers) ?? []
         directTable = try c.decodeIfPresent(Bool.self, forKey: .directTable) ?? false
         strictDNS = try c.decodeIfPresent(Bool.self, forKey: .strictDNS) ?? false
         blockDirect = try c.decodeIfPresent(Bool.self, forKey: .blockDirect) ?? false
         loginPort = try c.decodeIfPresent(UInt16.self, forKey: .loginPort)
-        loginUDP = try c.decodeIfPresent(Bool.self, forKey: .loginUDP)
     }
 }
 
@@ -244,9 +243,9 @@ func ac_guard_init(_ supportDir: UnsafePointer<CChar>, _ boot: UnsafePointer<CCh
 @_silgen_name("ac_guard_new_own_holder") func ac_guard_new_own_holder() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_old_state_notice_json") func ac_guard_old_state_notice_json() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_arm_login_deadline")
-private func ac_guard_arm_login_deadline_c32(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ port: UInt32, _ cisco: UInt32, _ deadline: UInt64) -> UInt64
+private func ac_guard_arm_login_deadline_c32(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ port: UInt32, _ deadline: UInt64) -> UInt64
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
-func ac_guard_arm_login_deadline(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ port: UInt16, _ cisco: Bool, _ deadline: UInt64) -> UInt64 { ac_guard_arm_login_deadline_c32(holder, physical, UInt32(port), cisco ? 1 : 0, deadline) }
+func ac_guard_arm_login_deadline(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ port: UInt16, _ deadline: UInt64) -> UInt64 { ac_guard_arm_login_deadline_c32(holder, physical, UInt32(port), deadline) }
 @_silgen_name("ac_guard_finish_login_deadline")
 func ac_guard_finish_login_deadline(_ token: UInt64, _ gateways: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_login_deadline_status") func ac_guard_login_deadline_status(_ token: UInt64) -> Int32
@@ -284,6 +283,6 @@ func ac_guard_text(_ connected: Bool, _ inputs: UnsafePointer<CChar>) -> UnsafeM
 
 
 @_silgen_name("ac_guard_login")
-private func ac_guard_login_c32(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ gateways: UnsafePointer<CChar>, _ port: UInt32, _ cisco: UInt32, _ verify: UInt32) -> UnsafeMutablePointer<CChar>?
+private func ac_guard_login_c32(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ gateways: UnsafePointer<CChar>, _ port: UInt32, _ verify: UInt32) -> UnsafeMutablePointer<CChar>?
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
-private func ac_guard_login(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ gateways: UnsafePointer<CChar>, _ port: UInt16, _ cisco: Bool, _ verify: Bool) -> UnsafeMutablePointer<CChar>? { ac_guard_login_c32(holder, physical, gateways, UInt32(port), cisco ? 1 : 0, verify ? 1 : 0) }
+private func ac_guard_login(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ gateways: UnsafePointer<CChar>, _ port: UInt16, _ verify: Bool) -> UnsafeMutablePointer<CChar>? { ac_guard_login_c32(holder, physical, gateways, UInt32(port), verify ? 1 : 0) }

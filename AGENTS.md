@@ -1,25 +1,24 @@
 # AGENTS.md
 
 给在这个仓库里干活的人和 AI 助手。先读 HANDOVER.md（当前状态与后续方向），
-再读 DESIGN.md（契约与每条实测结论，§二十 起是真实 Mac 上的实测与 Cisco 引擎），
+再读 DESIGN.md（契约与每条实测结论，§二十 起是真实 Mac 上的实测），
 UI-DESIGN.md 只管界面。不要凭记忆复述设计，设计变了以 DESIGN.md 为准。
 
 ## 项目一句话
 
-macOS 菜单栏 App：借本机 Cisco Secure Client 连公司 VPN（证书由 Cisco 出示），
-自己负责自动登录、掉线无限重连、断线期间 pf 封网不漏、家里局域网可达。
-另有一套 OpenConnect 自有引擎（"自建连接"）：经 App 内证书转接出示钥匙串证书，是分流的基础（DESIGN §二十三）。
+macOS 菜单栏 App（最低 macOS 15）：用内置 OpenConnect 连公司 VPN，经 App 内证书转接出示钥匙串证书（DESIGN §二十三），
+自己负责自动登录、掉线无限重连、断线期间 pf 封网不漏、家里局域网可达，并在此之上做分流。
+借本机 Cisco Secure Client 连接的原生链路已删除（DESIGN §一百二十四），不要再加回来；界面里仍把这条连接叫「Cisco」。
 
 ## 构建与验证
 
 ```bash
 scripts/build-local.sh --tests      # 只需 Command Line Tools：编 Rust + App 与后台服务两个 Swift 目标，
                                     # 组装 .local-build/AlwaysConnect.app，跑本机断言（local-checks）
-scripts/cisco-engine-test.sh        # Cisco 引擎逻辑（假 Cisco CLI，9 个场景）
 scripts/feature-coverage-check-test.sh  # 功能注册表与反例（Python 3.11+，也随本机检查和 Linux CI 运行）
 scripts/relay-test.sh               # 自建连接的证书转接（测试证书 + 要求客户端证书的模拟网关）
 cd core && cargo test               # Rust 核心
-scripts/drop-test.sh                # 真实断线测：需已连 VPN、App 在跑、用户手机批准一次
+sudo scripts/own-drop-test.sh       # 真实断线测：需已连 VPN、App 在跑、用户在场，超时自动恢复直连
 scripts/alwaysconnect status --json # 读正在运行的已签名 App 的连接状态
 scripts/alwaysconnect run -- <命令> # 测试前保存设置并登记断网兜底，测试后回滚设置和核对外网
 ```
@@ -41,7 +40,7 @@ scripts/alwaysconnect run -- <命令> # 测试前保存设置并登记断网兜�
 - 给用户装到"应用程序"：`scripts/install-app.sh`（先正常退出正在运行的那份，替换前要告诉用户）。
 - 干净卸载：设置 → 通用 → 卸载…，或 `sudo bash <App>/Contents/Resources/uninstall.sh`（`--dry-run` 只列清单；DESIGN §三十一）。
   App 新写到系统里的任何文件、偏好或钥匙串条目，都要同批加进 uninstall.sh 与 scripts/uninstall-test.sh。
-- 自包含（DESIGN §二十七）：用户机器只需 macOS（经 Cisco 时另需 Cisco）；openconnect 由 `scripts/bundle-openconnect.sh` 打进 App，
+- 自包含（DESIGN §二十七）：用户机器只需 macOS 15 或更新；openconnect 由 `scripts/bundle-openconnect.sh` 打进 App，
   构建机才需要 Homebrew 的 openconnect。root 只运行安装到 `/Library/PrivilegedHelperTools/AlwaysConnect-openconnect` 的那份。
   不要再引入依赖用户安装的软件包；界面与默认值里不写任何公司特有的名字。
 - 签名：build-local.sh 有本地自签身份"AlwaysConnect Local Dev"（scripts/dev-signing-identity.sh）
@@ -56,7 +55,7 @@ scripts/alwaysconnect run -- <命令> # 测试前保存设置并登记断网兜�
 
 - CI 编译：只证明能编、能链接。
 - 脚本级断言：伪造 env / 桩命令跑脚本分支，证明逻辑，不证明 Mac 上的实际效果。
-- CI harness：mock 网关、假 openconnect、假 Cisco CLI，证明引擎逻辑整环。
+- CI harness：mock 网关、假 openconnect，证明引擎逻辑整环。
 - 本机实测：真实 Mac + 真实网关（需用户在场：密码、手机批准、管理员密码）。
   已测项与待测项见 docs/mac-proof-checklist.md；没跑过的写"需实测"，不写"已验证"。
 
@@ -77,7 +76,7 @@ scripts/alwaysconnect run -- <命令> # 测试前保存设置并登记断网兜�
 - 会动到用户本机网络的测试（封网、断线）先说明影响和恢复办法，需要用户配合的给出一步步指令。
 - 动网络之前先留退路（用户两次被断网后的硬要求，DESIGN §24.6）：恢复工具就位且用户知道怎么用；
   测试本身要有自动回退（连通性探测失败即撤销改动），不许让用户在没有退路的情况下测。
-- 可能断网的验证优先在虚拟机里做（来宾自己的 `run` 兜底，DESIGN §108.5）。宿主机上只有维护者在场的真实网关实测（如 `drop-test.sh`）
+- 可能断网的验证优先在虚拟机里做（来宾自己的 `run` 兜底，DESIGN §108.5）。宿主机上只有维护者在场的真实网关实测（如 `accept-check.sh`）
   才用 `scripts/alwaysconnect run -- <命令>` 包着执行（DESIGN §八十九）：agent 自己要联网，断网期间它无法自救；`run` 结束前恢复设置与网络，
   App 或后台服务出 bug 时由 root 兜底在截止时间恢复直连。不许用宿主机的 `run` 包长时间、无人值守的任务。
 - 虚拟机不许改宿主机的网络（维护者，2026-12-12："虚拟机不应该直接改我宿主机的网络状态啊"）。在维护者的 Mac 上只经
@@ -113,8 +112,8 @@ scripts/alwaysconnect run -- <命令> # 测试前保存设置并登记断网兜�
 - **退出 = 不开 VPN**：退出 App 断开 VPN、恢复直连，后台服务空闲自退；只有崩溃才保持封网，且最多 2 分钟
   （网络闸门的宽限期，期间尝试把 App 拉起来；DESIGN §25.2）。关机/重启等同退出：别的开机留下的封网记录一律作废，
   开机时绝不封网（DESIGN §23.12，用户曾因此整机断网）。pf 只能经 NetworkGuard 写，不许另开写入点。
-- **不绕过公司管控**：Cisco 连接期间由 Cisco 执行公司的分流名单，不做任何绕过 Cisco 过滤器、
-  篡改其路由的功能（自定义域名直连的合规路线见 DESIGN §二十二）。
+- **不绕过公司管控**：默认全部流量走公司 VPN，只有本地局域网和用户自己写的名单例外；不做任何绕过 Cisco Secure Client
+  过滤器、篡改其路由的功能。它自己连着时先让它断开再登录（DESIGN §一百二十四）。
 - **公开仓库零敏感信息**（仓库是公开的；2026-11-06 曾为此改写全部历史、删掉发布包和旧 CI 记录，不许再犯）。
   进仓库的任何东西都不能让人看出用户在哪家公司、公司内网怎么配置、用户是谁，具体如下：
   - 不写：公司名，公司网关域名/IP，公司内部 CA 或证书名，公司内部系统和工具名（包括登录审批用的聊天/认证 App，
@@ -173,9 +172,8 @@ scripts/alwaysconnect run -- <命令> # 测试前保存设置并登记断网兜�
 
 ## 目录
 
-- `Sources/App/` 菜单栏 App：面板、设置七页（通用/账号/连接/分流/出口保护/流量/诊断；分流含分流直连、分流代理、局域网；共用的设计语言在 SettingsDesign）、分流名单规则与数据（ListRules、GeoData）、向导、Cisco 引擎（CiscoEngine）、证书转接（CertificateRelay）、钥匙串、图标
-- `Sources/Helper/` 后台服务（root LaunchDaemon）：openconnect 引擎、vpnc-script、pf（PfController、
-  KillSwitch）、诊断
+- `Sources/App/` 菜单栏 App：面板、设置七页（通用/账号/连接/分流/出口保护/流量/诊断；分流含分流直连、分流代理、局域网；共用的设计语言在 SettingsDesign）、分流名单规则与数据（ListRules、GeoData）、向导、从本机 Cisco 导入服务器（CiscoProfiles）、证书转接（CertificateRelay）、钥匙串、图标
+- `Sources/Helper/` 后台服务（root LaunchDaemon）：openconnect 引擎、vpnc-script、pf（PfController）、诊断
 - `Sources/Shared/` App 与后台服务共用的模型与 XPC 协议
 - `core/` Rust 核心：规则引擎、pf 文本生成、会话驱动、FFI；`core/scripts/` 测试用的假网关与桩
 - `scripts/` 本机构建、检查、安装、实测脚本；`docs/` 研究输入、实测清单、README 截图与架构图（`scripts/make-overview-diagram.py` 生成）

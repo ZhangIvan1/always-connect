@@ -407,11 +407,10 @@ jobs:
           fi
           # pfctl is the final validator (DESIGN.md §20.5): parse both
           # sets under the real anchor path, no load (-n needs no root).
-          for C in "" --connected --allow-dns "--dns 192.168.1.1,fd00::1 --direct-table"; do
+          for C in "" --connected "--dns 192.168.1.1,fd00::1 --direct-table"; do
             "$HELPER" generate-pf --phys en0 --tun utun5 --gateway 203.0.113.10 --allow 192.168.0.0/16 $C > /tmp/ac-pf.conf
             pfctl -n -a com.apple/300.AlwaysConnect -f /tmp/ac-pf.conf
           done
-          "$HELPER" generate-pf --phys en0 --tun utun5 --gateway 203.0.113.10 --allow-dns | grep -q "proto { udp tcp } to any port 53"
       - name: Real pf keeps pre-existing loopback connections (split set)
         # DESIGN.md §26.8: the split set ends in a block; a stateful
         # lo0 pass cut openconnect's link to the relay on a real Mac.
@@ -463,8 +462,6 @@ jobs:
           "$HELPER" dump-script > /tmp/ac-vpnc-plan.sh
           chmod +x /tmp/ac-vpnc-plan.sh
           core/scripts/vpnc-route-plan-test.sh /tmp/ac-vpnc-plan.sh
-      - name: Cisco session traffic parser
-        run: scripts/cisco-traffic-test.sh
       - name: Quit cleanup (descendant processes, SIGTERM then SIGKILL)
         # Sources/Shared/ProcessSweep.swift against real local child
         # processes (DESIGN.md §23.11). The App's and the background
@@ -579,15 +576,8 @@ jobs:
             AC_PROXY_ENGINE_BIN=/tmp/proxy-engine-bundle/bin/alwaysconnect-proxy \
             AC_PROXY_TEST_SERVER=/tmp/proxy-engine-server \
             scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-only-check
-      - name: Cisco engine harness (fake Cisco CLI)
-        # Sources/App/CiscoEngine.swift against core/scripts/
-        # fake-cisco-vpn.sh (DESIGN.md §21.4): connect, drop + re-login,
-        # manual disconnect, rejected login without retry, transient
-        # retry, adopting a live session. Logic only; Cisco itself is
-        # Mac proof.
-        run: scripts/cisco-engine-test.sh
       - name: Background-service lifecycle (session harness, pfctl stand-in)
-        # HelperSession + kill switch + engine with a logging pfctl
+        # HelperSession + the network guard + engine with a logging pfctl
         # stub and fake-openconnect (DESIGN.md §二十五): every
         # disconnect/release path gives pf back. Real pf is Mac proof.
         run: scripts/session-test.sh

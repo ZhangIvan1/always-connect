@@ -20,7 +20,7 @@ members = [
     'enum State: Int', 'var ownLoginProgressText: String?', 'var panelConnectionState: State', 'var stateLine: String', 'var showsConnected: Bool',
     'var certificateProtectionText: String', 'func showGatewayRejection()',
     'func observeRelayTrust(', 'func confirmRelayRecovery()',
-    'func updateCiscoTrust(', 'func updateNetworkHeld(',
+    'func updateNetworkHeld(',
 ]
 status_source = (repo / 'Sources/App/ControlStatus.swift').read_text()
 holding = re.search(r'"drop_protection": \["on": [^,]+, "holding": ([^\]]+)\]', status_source)[1]
@@ -58,7 +58,6 @@ final class HelperClient {
     var hasCredentials = true
     var onDemandPaused = false
     var onDemandRuleName: String?
-    var usesCisco = false
     var dropRetryCount = 0
     var networkHeld = false
     private var holdReadVersion: UInt64 = 0
@@ -75,7 +74,6 @@ final class HelperClient {
     var preparingEngine = false
     var pendingProtectedStart: UInt64?
     var protectedLoginRetryPending = false
-    var awaitingCiscoStart = false
     var relayGeneration = 1
     var connectedSince: Date?
     var sessionProven = true

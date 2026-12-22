@@ -186,12 +186,11 @@ pub extern "C" fn ac_oc_split_status(e: *const oc_engine::Engine) -> *mut c_char
 }
 
 #[no_mangle]
-pub extern "C" fn ac_oc_connections_json(e: *const oc_engine::Engine, fallback_gateways: *const c_char) -> *mut c_char {
-    let fallback = c_list(fallback_gateways, ',');
+pub extern "C" fn ac_oc_connections_json(e: *const oc_engine::Engine) -> *mut c_char {
     let json = match unsafe { e.as_ref() } {
-        Some(e) => e.connections_json(&fallback),
+        Some(e) => e.connections_json(),
         None => crate::connections::to_json(&crate::connections::list(&crate::connections::Context {
-            gateway_ips: fallback,
+            gateway_ips: Vec::new(),
             direct_addresses: Vec::new(),
             direct_networks: Vec::new(),
             names: None,

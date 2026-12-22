@@ -34,7 +34,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published private(set) var state: State = .disconnected
     @Published var detail: String = ""
     @Published var lastError: String?
-    /// The own connection stopped itself after its self-check found no
+    /// The connection stopped itself after its self-check found no
     /// usable network (§26.11); shown on the panel until the next connect.
     @Published var autoStopNotice: String?
     @Published var gatewayTrustFailed = false
@@ -42,7 +42,6 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var relayIncident: UInt64 = 0
     var revalidatedRelayPin: String?
     var pendingRecovery: UInt64?
-    var awaitingCiscoStart = false
     var showsConnected: Bool { state == .connected && !gatewayTrustFailed }
     var certificateProtectionText: String {
         if !protectsDrops { return "断线保护已关闭。请联系 IT 管理员。" }
@@ -98,7 +97,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// in 5 s (DESIGN.md §25.5, F9): the panel then offers the forced
     /// restore behind the administrator password.
     @Published var helperUnresponsive = false
-    /// Kill switch not in force (Cisco engine): shown in red on the
+    /// The protection rules are not in force: shown in red on the
     /// panel. Nil when pf is applied or nothing needs it.
     @Published var pfWarning: String?
     /// Old connections the pre-login cleanup could not clear; login went
@@ -141,7 +140,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
 
     /// Localized details shared by the panel and the menu tooltip.
     var ownLoginProgressText: String? {
-        guard !usesCisco, [.authenticating, .awaitingApproval, .reconnecting].contains(state) else { return nil }
+        guard [.authenticating, .awaitingApproval, .reconnecting].contains(state) else { return nil }
         switch ApprovalPromptTracker.ownLoginSignal(detail) {
         case .gatewayReply: return "网关已回应，等待连接结果"
         case .configuring: return "隧道协商完成，正在配置 Cisco 网络"
@@ -171,18 +170,17 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             return networkHeld ? "未连接，网络仍处暂停（断开即恢复直连）" : "未连接（直连网络）"
         case .connecting: return "连接中…"
         case .authenticating:
-            // Own connection: the phone only comes in once the password
+            // The phone only comes in once the password
             // reached the gateway, which is .awaitingApproval (§30.9). Until
             // then say what the login is doing, or why the last attempt
             // ended — the router lost, the gateway silent (§116).
-            if usesCisco { return "认证中…" }
             return lastError.flatMap(Self.ownLoginError) ?? "正在连 VPN 网关…"
         case .awaitingApproval: return "等你在手机上确认登录"
         case .connected: return "已连接 · \(ProfileStore.loadProfile().server)"
         case .reconnecting:
             if detail == "等待网络恢复" { return detail }
             let progress = dropRetryCount > 0 ? "连接重试 \(dropRetryCount) 轮" : "正在重连"
-            if networkHeld || (usesCisco && protectsDrops) { return "网络已拦截 · " + progress }
+            if networkHeld { return "网络已拦截 · " + progress }
             if !protectsDrops {
                 return "断线保护已关，流量走本地网络 · " + progress
             }
@@ -196,7 +194,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     let onDemand = OnDemandController()
     var onDemandProbe: OnDemandNetworkProbe?
     let onDemandDisconnect = OnDemandDisconnect()
-    let protection = OnDemandProtection()
+    let sessions = SessionTickets()
     var onDemandDebounce: DispatchWorkItem?
     var onDemandPathReady = false
     var pendingOnDemandFacts: (Bool, (OnDemandFacts) -> Void)?
@@ -234,19 +232,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         passwordLock.unlock()
     }
 
-    /// The tunnel engine (DESIGN.md §二十一, §二十三): Cisco Secure
-    /// Client via its CLI when it is installed, unless the user chose
-    /// the own connection; else the Helper's own openconnect engine,
-    /// through the App's certificate relay when a client certificate is
-    /// in use. With Cisco, the Helper only runs the pf kill switch and
-    /// its own engine state is ignored.
-    let ciscoEngine: CiscoEngine? = CiscoEngine.isAvailable ? CiscoEngine() : nil
-    @Published var ownConnection = ProfileStore.loadAppSettings().usesOwnConnection
-    var cisco: CiscoEngine? { ownConnection ? nil : ciscoEngine }
-    var usesCisco: Bool { cisco != nil }
-    var ciscoInstalled: Bool { ciscoEngine != nil }
-
-    /// Own connection's certificate relay (§二十三): from connect until
+    /// The certificate relay (DESIGN.md §二十三): from connect until
     /// the next connect, a disconnect or quit (idle after a rejected
     /// login, it only ever accepts the Helper's certificate). Not
     /// stopped on a pushed "disconnected": a late push from the previous
@@ -255,12 +241,6 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// disconnects give up.
     var relay: CertificateRelay?
     var relayGeneration = 0
-    /// The gateway Cisco reported when its session came up (`vpn stats`),
-    /// for the panel's network health (§一百一十二).
-    var ciscoGateway: String?
-    /// TLS-verified HTTPS redirect landing server for the active Cisco session
-    /// (nil when connecting directly to `profile.server`).
-    var ciscoLoginEntryOverride: String?
 
     private override init() {
         super.init()
@@ -270,39 +250,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         // watch, no engine, nothing that acts.
         if AppRole.isSettings { return }
         ProfileStore.migrateSplitList()
+        if ProfileStore.retireCiscoConnection() { Notifier.shared.notifyConnectionMoved() }
         watchLocalNetwork()
         setupOnDemand()
         watchSleep()
-        guard let cisco = ciscoEngine else { return }
-        cisco.credentialsProvider = { [weak self] in
-            let profile = ProfileStore.loadProfile()
-            guard let username = ProfileStore.loadUsername(), !username.isEmpty,
-                  let password = self?.storedPassword(server: profile.server, username: username)
-            else { return nil }
-            return CiscoEngine.Credentials(
-                entry: self?.ciscoLoginEntryOverride ?? profile.server, group: profile.group, username: username, password: password)
-        }
-        // A Cisco engine still winding down after the switch to the own
-        // connection must not speak for the session any more.
-        cisco.onStatus = { [weak self] state, detail, rejected in
-            guard let self, self.usesCisco else { return }
-            self.updateCiscoTrust(rejected: rejected, state: state)
-            if state == .reconnecting {
-                self.dropRetryCount = cisco.episodeRetries
-            }
-            self.applyState(stateCode: state.rawValue, detail: detail)
-        }
-        cisco.onTerminal = { [weak self] reason in
-            guard self?.usesCisco == true else { return }
-            self?.terminalReasonCode = reason
-            self?.applyTerminalToDrop(reason)
-            Notifier.shared.notifyTerminal(reasonCode: reason)
-        }
-        cisco.onProtectionRequest = { [weak self] mode, tun, gateways, completion in
-            guard let self, self.usesCisco else { completion(false); return }
-            if mode == 1, let gateway = gateways.first { self.ciscoGateway = gateway }
-            self.setKillSwitch(mode, tunnelIf: tun, gatewayIps: gateways, completion: completion)
-        }
     }
 
     /// The Helper answered or pushed: it is up and talking.
@@ -321,7 +272,6 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     }
 
     private func updateOwnLoginError(state: State, detail: String) {
-        guard !usesCisco else { return }
         if let error = Self.ownLoginError(detail) {
             lastError = error
         } else if state == .connected || state == .disconnected {
@@ -350,17 +300,15 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// §69.18: one event for the login watch, and what its decisions do.
 
     /// A drop pauses the network when 断线保护 is on (DESIGN.md §26.19).
-    /// An own connection run by a background service that cannot take
+    /// A background service that cannot take
     /// the setting (older version) still pauses: say so, never claim
     /// the local network.
     var protectsDrops: Bool {
-        ProfileStore.loadAppSettings().isDropProtectionOn
-            || (!usesCisco && helperIgnoresDropSetting)
+        ProfileStore.loadAppSettings().isDropProtectionOn || helperIgnoresDropSetting
     }
 
     /// The background service did not take setDropProtection (older
-    /// version, or no answer in 3 s): its own connection keeps the
-    /// always-on protection.
+    /// version, or no answer in 3 s): it keeps the always-on protection.
     var helperIgnoresDropSetting = false
 
     /// Network paused by us right now (a drop being retried, or held
@@ -372,9 +320,6 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// relay: keep a detached relay a few seconds longer (§23.7). A new
     /// connect stops it at once (same 127.0.0.1 port).
     var retiringRelay: CertificateRelay?
-
-    /// Set while setSplit is reconnecting, for the panel.
-    @Published var splitSwitchPending = false
 
     /// Set while installHelper winds a session down, replaces the
     /// service and connects again, for the panel.
@@ -407,21 +352,19 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     }
 
     /// Proxies or exit protection on while no connection owns them (§69.20, §71).
-    /// Cisco's own client decides while connected; the own connection takes
-    /// over both proxies and exit protection while connected and hands back.
+    /// A connection takes over both while it is up and hands them back.
     var proxyOnlyWanted: Bool {
         guard !endingApp, !resettingNetwork else { return false }
         let settings = ProfileStore.loadAppSettings()
         let hasProxies = !settings.activeProxyRoutes.isEmpty
         let hasEgress = settings.isDropProtectionOn && settings.egressProtection?.isActive == true
-        guard hasProxies || hasEgress else { return false }
-        return !usesCisco || state == .disconnected
+        return hasProxies || hasEgress
     }
 
-    /// Exit protection is active now (either on the own connection or in
-    /// proxy-only mode while Cisco is off, §71).
+    /// Exit protection is active now (on the connection or in proxy-only
+    /// mode while Cisco is off, §71).
     var egressActiveNow: Bool {
-        proxyOnlyRunning || (helperAvailable && !usesCisco && showsConnected && protectsDrops)
+        proxyOnlyRunning || (helperAvailable && showsConnected && protectsDrops)
     }
 
     /// The rules, then whether the proxies run by themselves.
@@ -452,9 +395,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     func updateNetworkHeld(for phase: State) {
         holdReadVersion &+= 1
         let version = holdReadVersion
-        let wasCisco = usesCisco
         let apply: (Bool?) -> Void = { [weak self] held in
-            guard let self, self.holdReadVersion == version, self.state == phase, self.usesCisco == wasCisco else { return }
+            guard let self, self.holdReadVersion == version, self.state == phase else { return }
             if phase == .disconnected {
                 guard let held else { return }
                 self.networkHeld = held
@@ -468,7 +410,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         if phase == .disconnected {
             fetchNetworkHeld(completion: apply)
-        } else if phase == .connected || wasCisco {
+        } else if phase == .connected {
             networkHeld = false
         } else {
             egressRPC({ $0.getOwnProtectionHeld(withReply: $1) }, completion: apply)
@@ -487,21 +429,16 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 DispatchQueue.main.async {
                     guard let self else { return }
                     guard self.statusReadVersion == readVersion else {
-                        if !self.usesCisco { self.resumeOwnSessionIfOrphaned(stateCode: self.state.rawValue) }
+                        self.resumeOwnSessionIfOrphaned(stateCode: self.state.rawValue)
                         return
                     }
                     self.markHelperReachable()
                     self.onDemandDisconnect.recheck()
-                    if self.usesCisco {
-                        self.refreshHeld()
-                    } else {
-                        self.applyState(stateCode: stateCode, detail: detail)
-                        self.resumeOwnSessionIfOrphaned(stateCode: stateCode)
-                    }
+                    self.applyState(stateCode: stateCode, detail: detail)
+                    self.resumeOwnSessionIfOrphaned(stateCode: stateCode)
                 }
             }
         }
-        cisco?.refresh()
     }
 
     // MARK: - AlwaysConnectHelperClientProtocol (Helper -> App pushes)
@@ -514,18 +451,14 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             self.statusReadVersion &+= 1
             self.markHelperReachable()
             self.onDemandDisconnect.recheck()
-            // With the Cisco engine the Helper's own (idle) engine is
-            // not the tunnel; its pushes only prove the Helper is up.
-            if !self.usesCisco {
-                self.applyState(stateCode: state, detail: detail)
-            }
+            self.applyState(stateCode: state, detail: detail)
         }
     }
 
     /// Single funnel for every state update (push or poll): records
     /// drop history and drives notifications from transitions, so a
     /// repeated push of the same state never double-counts.
-    /// The own connection's self-check already ran for this session.
+    /// The self-check already ran for this session.
     var sessionProven = false
 
     func applyState(stateCode: Int, detail: String) {
@@ -541,7 +474,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             return
         }
         let rejectedWithHold = detail == "Cisco 网关证书校验失败，网络已拦截"
-        if !usesCisco && relay == nil && (detail == StatusLook.certificateHeadline || rejectedWithHold) {
+        if relay == nil && (detail == StatusLook.certificateHeadline || rejectedWithHold) {
             showGatewayRejection()
             rejectedLoginHeld = rejectedWithHold && protectsDrops
             revalidatedRelayPin = ""
@@ -568,13 +501,13 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         self.detail = detail
         if parsed != .connected { splitWarning = nil }
         if parsed != old || !canReadSplitActivity, dnsNotice != nil { dnsNotice = nil }
-        if parsed != old, !usesCisco {
+        if parsed != old {
             // Next to the relay's login trace (§30.9): what the App showed
             // and when, readable without administrator rights.
             RelayLog.write("app state: \(old) -> \(parsed)")
         }
-        if parsed == .reconnecting, old == .connected, !usesCisco {
-            // The own connection's count arrives later from the Helper;
+        if parsed == .reconnecting, old == .connected {
+            // The count arrives later from the Helper;
             // don't carry the previous episode's into this one.
             dropRetryCount = 0
         }
@@ -585,7 +518,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         if let record = dropTracker.handle(
             Self.dropEvent(parsed), previous: Self.dropEvent(old),
-            engine: usesCisco ? "cisco" : "own", retries: dropRetryCount) {
+            engine: "own", retries: dropRetryCount) {
             let id = appendDrop(record)
             recordAwaitingTerminal = parsed == .disconnected ? id.map { ($0, record.retries ?? 0) } : nil
         }
@@ -598,7 +531,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 // that comes back after a drop, a wake or a service
                 // restart was proven before, and 30 quiet seconds there
                 // must not turn the VPN off (§30.4).
-                if !usesCisco, !sessionProven, !gatewayTrustFailed {
+                if !sessionProven, !gatewayTrustFailed {
                     sessionProven = true
                     startConnectionCheck()
                 }
@@ -621,11 +554,6 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         // old is already .disconnected). A timeout means an old
         // Helper: counts stay 0 and no terminal notification fires,
         // exactly the pre-§十九 behavior.
-        if usesCisco {
-            // Retries and terminal reasons come from the Cisco engine
-            // (onState / onTerminal), not from the Helper's idle engine.
-            return
-        }
         if parsed == .reconnecting {
             fetchSessionInfo { [weak self] info in
                 guard let self, let (reason, retries) = info else { return }
@@ -697,7 +625,6 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             "terminalReasonCode": terminalReasonCode, "dropRetryCount": dropRetryCount,
             "preparingEngine": state == .disconnected && panelConnectionState == .connecting,
             "networkHeld": networkHeld, "helperUnresponsive": helperUnresponsive,
-            "ownConnection": ownConnection, "splitSwitchPending": splitSwitchPending,
             "onDemandPaused": onDemandPaused, "onDemandRuleName": onDemandRuleName ?? "",
             "helperUpdatePending": helperUpdatePending, "drops": dropHistory.count,
             "proxyOnlyRunning": proxyOnlyRunning,
@@ -727,8 +654,6 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         helperUnresponsive = json["helperUnresponsive"] as? Bool ?? false
         onDemandPaused = json["onDemandPaused"] as? Bool ?? false
         onDemandRuleName = json["onDemandRuleName"] as? String
-        ownConnection = json["ownConnection"] as? Bool ?? ownConnection
-        splitSwitchPending = json["splitSwitchPending"] as? Bool ?? false
         helperUpdatePending = json["helperUpdatePending"] as? Bool ?? false
         proxyOnlyRunning = json["proxyOnlyRunning"] as? Bool ?? false
         splitWarning = json["splitWarning"] as? String

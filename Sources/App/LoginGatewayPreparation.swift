@@ -41,15 +41,15 @@ final class LoginGatewayPreparation {
     }
 
     @discardableResult
-    func prepareWhileDirect(_ target: GatewayAddress, ipv4Only: Bool = false,
+    func prepareWhileDirect(_ target: GatewayAddress,
                             completion: (() -> Void)? = nil) -> Status {
-        prepareWhileDirect(target, ipv4Only: ipv4Only, deadline: .now() + .seconds(2), completion: completion)
+        prepareWhileDirect(target, deadline: .now() + .seconds(2), completion: completion)
     }
 
     /// Reuse an in-flight check for the same target. A caller can take over
     /// its completion and shorten its deadline without starting new I/O.
     @discardableResult
-    func prepareWhileDirect(_ target: GatewayAddress, ipv4Only: Bool, deadline: DispatchTime,
+    func prepareWhileDirect(_ target: GatewayAddress, deadline: DispatchTime,
                             joinOnly: Bool = false, completion: (() -> Void)?) -> Status {
         queue.sync {
             let now = DispatchTime.now()
@@ -69,7 +69,7 @@ final class LoginGatewayPreparation {
             stopTransport()
             request = token
             self.completion = completion
-            startTransport(target, ipv4Only: ipv4Only, token: token, deadline: deadline)
+            startTransport(target, token: token, deadline: deadline)
             return statusLocked(for: target)
         }
     }
@@ -119,7 +119,7 @@ final class LoginGatewayPreparation {
         _ = takeForIntent(nil)
     }
 
-    private func startTransport(_ target: GatewayAddress, ipv4Only: Bool, token: UInt64, deadline: DispatchTime,
+    private func startTransport(_ target: GatewayAddress, token: UInt64, deadline: DispatchTime,
                                 hop: Int = 0, redirected: Bool = false) {
         guard let port = NWEndpoint.Port(rawValue: target.port) else {
             finish(token)
@@ -166,7 +166,7 @@ final class LoginGatewayPreparation {
         // Network.framework resolves the configured host and reports the
         // numeric remote endpoint of the connection that completed TLS.
         let parameters = NWParameters(tls: tls)
-        if ipv4Only, let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+        if let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
             ip.version = .v4
         }
         let stream = NWConnection(host: NWEndpoint.Host(endpointHost), port: port, using: parameters)
@@ -175,7 +175,7 @@ final class LoginGatewayPreparation {
             guard let self, let stream, self.request == token, self.connection === stream else { return }
             switch state {
             case .ready:
-                let peer = self.certificateVerified ? Self.remoteAddress(of: stream, port: port, ipv4Only: ipv4Only) : nil
+                let peer = self.certificateVerified ? Self.remoteAddress(of: stream, port: port) : nil
                 guard let peer else {
                     self.finish(token)
                     return
@@ -183,7 +183,7 @@ final class LoginGatewayPreparation {
                 if hop < Self.maxRedirectHops, DispatchTime.now() < deadline {
                     stream.stateUpdateHandler = nil
                     self.probeRedirect(stream: stream, current: target, peer: peer,
-                                       ipv4Only: ipv4Only, token: token, deadline: deadline,
+                                       token: token, deadline: deadline,
                                        hop: hop, redirected: redirected)
                 } else {
                     self.finish(token, address: peer, landing: redirected ? target : nil)
@@ -204,7 +204,7 @@ final class LoginGatewayPreparation {
     }
 
     private func probeRedirect(stream: NWConnection, current: GatewayAddress, peer: String,
-                               ipv4Only: Bool, token: UInt64, deadline: DispatchTime,
+                               token: UInt64, deadline: DispatchTime,
                                hop: Int, redirected: Bool) {
         var settled = false
         let keepCurrent = { [weak self] in
@@ -244,7 +244,7 @@ final class LoginGatewayPreparation {
                    DispatchTime.now() < deadline {
                     self.connection?.forceCancel()
                     self.connection = nil
-                    self.startTransport(next, ipv4Only: ipv4Only, token: token,
+                    self.startTransport(next, token: token,
                                         deadline: deadline, hop: hop + 1, redirected: true)
                 } else {
                     self.finish(token, address: peer, landing: redirected ? current : nil)
@@ -291,12 +291,11 @@ final class LoginGatewayPreparation {
         }
     }
 
-    private static func remoteAddress(of stream: NWConnection?, port: NWEndpoint.Port, ipv4Only: Bool) -> String? {
+    private static func remoteAddress(of stream: NWConnection?, port: NWEndpoint.Port) -> String? {
         guard case .hostPort(let host, let remotePort) = stream?.currentPath?.remoteEndpoint,
               remotePort == port else { return nil }
         switch host {
         case .ipv4(let address): return address.debugDescription
-        case .ipv6(let address) where !ipv4Only: return address.debugDescription
         default: return nil
         }
     }

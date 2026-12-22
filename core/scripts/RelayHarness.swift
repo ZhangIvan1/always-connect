@@ -55,10 +55,6 @@ struct RelayHarness {
     }
 
     static func relay(_ a: [String]) {
-        guard #available(macOS 15.0, *) else {
-            print("SKIP memory-only import needs macOS 15")
-            exit(77)
-        }
         guard let p12 = FileManager.default.contents(atPath: a[0]),
               let caData = FileManager.default.contents(atPath: a[2]),
               let ca = SecCertificateCreateWithData(nil, caData as CFData),

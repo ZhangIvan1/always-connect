@@ -6,7 +6,7 @@
 
 pub mod backoff;
 pub(crate) mod child_io;
-pub mod cisco;
+pub mod cisco_client;
 pub mod cisco_import;
 pub mod config_share;
 pub mod control;
@@ -18,7 +18,6 @@ pub mod egress_control;
 pub mod egress_gate;
 mod event_history;
 pub mod ffi;
-pub mod kill_switch;
 pub mod leak_probe;
 pub mod login_cache;
 pub(crate) const MAX_NETWORK_FALLBACK_LEASE_SECONDS: i64 = 24 * 60 * 60;

@@ -1,6 +1,6 @@
 //! Proxy-only sessions, proxy links, and managed Hysteria2 clients.
 
-use super::{c_list, c_str, owned};
+use super::{c_str, owned};
 use std::ffi::{c_char, c_void, CString};
 
 #[no_mangle]
@@ -84,27 +84,20 @@ impl ProxyOnlyHandle {
 
 pub struct ProxyConnectionsJob {
     routing: std::sync::Arc<crate::split_proxy::Routing>,
-    gateways: Vec<String>,
 }
 
 #[no_mangle]
-pub extern "C" fn ac_proxy_only_connections_job(
-    handle: *const ProxyOnlyHandle,
-    gateways: *const c_char,
-) -> *mut ProxyConnectionsJob {
+pub extern "C" fn ac_proxy_only_connections_job(handle: *const ProxyOnlyHandle) -> *mut ProxyConnectionsJob {
     let routing = unsafe { handle.as_ref() }.and_then(|handle| handle.0.lock().unwrap().routing());
-    routing.map_or(std::ptr::null_mut(), |routing| Box::into_raw(Box::new(ProxyConnectionsJob {
-        routing,
-        gateways: c_list(gateways, ','),
-    })))
+    routing.map_or(std::ptr::null_mut(), |routing| Box::into_raw(Box::new(ProxyConnectionsJob { routing })))
 }
 
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_connections_run(job: *mut ProxyConnectionsJob) -> *mut c_char {
     if job.is_null() { return owned("[]".into()); }
-    let ProxyConnectionsJob { routing, gateways } = *unsafe { Box::from_raw(job) };
+    let ProxyConnectionsJob { routing } = *unsafe { Box::from_raw(job) };
     let context = crate::connections::Context {
-        gateway_ips: gateways,
+        gateway_ips: Vec::new(),
         direct_addresses: Vec::new(),
         direct_networks: Vec::new(),
         names: None,
@@ -374,12 +367,11 @@ pub extern "C" fn ac_managed_proxy_probe(server: *const c_char, rules: *const c_
 
 /// Whether it should run now (§69.20): the decision is the core's.
 #[no_mangle]
-pub extern "C" fn ac_proxy_only_should_run(wanted: u32, engine_active: u32, cisco_active: u32) -> bool {
+pub extern "C" fn ac_proxy_only_should_run(wanted: u32, engine_active: u32) -> bool {
     // 32-bit at the Swift boundary (DESIGN.md §79.5).
     let wanted = wanted != 0;
     let engine_active = engine_active != 0;
-    let cisco_active = cisco_active != 0;
-    crate::proxy_only::should_run(wanted, engine_active, cisco_active)
+    crate::proxy_only::should_run(wanted, engine_active)
 }
 
 /// A crashed service's DNS entry, removed at the next start.

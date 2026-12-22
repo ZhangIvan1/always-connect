@@ -18,7 +18,7 @@ struct DiagnosticsPage: View {
 
     private var currentMode: String {
         if manager.proxyOnlyRunning { return "只开代理" }
-        if manager.showsConnected { return manager.usesCisco ? "Cisco" : "自建连接" }
+        if manager.showsConnected { return "Cisco" }
         if manager.state != .disconnected { return "连接中" }
         return "未连接"
     }
@@ -166,8 +166,8 @@ struct DiagnosticsPage: View {
         }
         .formStyle(.grouped)
         .onAppear(perform: refreshStats)
-        .onChange(of: manager.showsConnected) { _ in refreshStats() }
-        .onChange(of: currentMode) { _ in
+        .onChange(of: manager.showsConnected) { refreshStats() }
+        .onChange(of: currentMode) {
             leakItems = nil
             checkupMode = nil
         }
@@ -261,8 +261,7 @@ struct DiagnosticsPage: View {
             if let (bytesIn, bytesOut, tunnelIf) = result, !tunnelIf.isEmpty {
                 stats = (bytesIn: bytesIn, bytesOut: bytesOut, tunnelIf: tunnelIf)
             } else {
-                statsMessage = manager.usesCisco ? "未读到 Cisco 流量，请刷新重试"
-                    : "未读到隧道流量，请检查后台服务"
+                statsMessage = "未读到 Cisco 流量，请检查后台服务"
             }
         }
     }

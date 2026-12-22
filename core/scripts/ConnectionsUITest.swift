@@ -47,7 +47,7 @@ struct ConnectionsUITest {
               && ProfileStore.loadProfile().server == "vpn-b.example.com", "server select stores the next target")
         check(run("server.switch", ["name": "missing"]).code == "usage", "server switch rejects an unknown target")
         check(run("connect", ["server": "missing"]).code == "usage", "connect cannot select an unknown target")
-        check(run("mode.set", ["mode": "invalid"]).code == "usage", "mode only accepts the registered engines")
+        check(run("mode.set", ["mode": "own"]).code == "unknown_action", "the retired mode switch is an unknown action")
         check(run("split.direct.set", ["on": 1]).code == "usage", "a JSON number is not a switch")
         check(run("split.direct.set", ["on": false]).ok && !ProfileStore.loadAppSettings().directOn,
               "the direct switch commits through the dispatcher")
@@ -164,7 +164,7 @@ struct ConnectionsUITest {
         checkEgressDomainException()
         checkTextTrim()
         checkActionDispatch()
-        checkLowMacOSLayout()
+        checkPanelLayout()
         checkWizard()
         if let output = ProcessInfo.processInfo.environment["AC_EGRESS_RENDER_DIR"] { renderEgress(to: output) }
         // Use the real settings process' snapshot entry. A late engine state
@@ -176,14 +176,14 @@ struct ConnectionsUITest {
         check(manager.lastError == componentFailure, "component repair remains visible after a successful status read")
         manager.clearOwnLoginError()
         check(manager.lastError == nil, "a new login clears the old component repair hint")
-        manager.applyRemoteSnapshot(#"{"state":0,"preparingEngine":true,"ownConnection":true}"#)
+        manager.applyRemoteSnapshot(#"{"state":0,"preparingEngine":true}"#)
         check(manager.panelConnectionState == .connecting && manager.switchIsOn && !manager.showsConnected,
               "accepted login shows preparation before the engine pushes state")
-        manager.applyRemoteSnapshot(#"{"state":5,"detail":"tunnel negotiation accepted","ownConnection":true}"#)
+        manager.applyRemoteSnapshot(#"{"state":5,"detail":"tunnel negotiation accepted"}"#)
         let progressing = PanelStatusHeader(client: manager, subtitle: "重试")
         check(progressing.look.headline == "正在连接…" && progressing.subtitle.contains("隧道协商完成"),
               "negotiated reconnect shows setup progress before confirmed connection")
-        manager.applyRemoteSnapshot(#"{"state":4,"gatewayTrustFailed":true,"rejectedLoginHeld":true,"ownConnection":true}"#)
+        manager.applyRemoteSnapshot(#"{"state":4,"gatewayTrustFailed":true,"rejectedLoginHeld":true}"#)
         let failed = PanelStatusHeader(client: manager, subtitle: "已连接")
         let menu = NSButton()
         StatusLook.updateMenuButton(menu, client: manager)
@@ -191,10 +191,9 @@ struct ConnectionsUITest {
         check(failed.look.headline == manager.stateLine && failed.badge == .alert
               && !failed.subtitle.contains("已连接") && menu.toolTip?.contains(manager.stateLine) == true,
               "menu, tooltip, panel and settings agree on certificate rejection")
-        manager.applyRemoteSnapshot(#"{"state":4,"gatewayTrustFailed":false,"ownConnection":true}"#)
+        manager.applyRemoteSnapshot(#"{"state":4,"gatewayTrustFailed":false}"#)
         check(manager.showsConnected && PanelStatusHeader(client: manager, subtitle: "").badge == .lock, "healthy settings snapshot restores the lock")
         manager.applyRemoteSnapshot(#"{"state":0}"#)
-        CiscoEngine.cliPath = "/nonexistent/connections-ui-test/vpn"
         let defaults = UserDefaults(suiteName: AppGroups.suiteName)!
         defaults.set("connections", forKey: "settingsTab")
         defer { defaults.removeObject(forKey: "settingsTab") }
@@ -490,12 +489,12 @@ struct ConnectionsUITest {
         print("PASS input auto-trim cleans paste and blur without fighting normal typing")
     }
 
-    /// Regression for macOS 13–14 window & panel layout (DESIGN §一百一十八):
+    /// Regression for window & panel layout (DESIGN §一百一十八):
     /// long server hostnames must stay inside the 340 pt panel without shifting
-    /// rows past the left edge; grouped Form footers must span full width so
-    /// macOS 13–14 does not trailing-align single-line footers; and Settings
+    /// rows past the left edge; grouped Form footers must span full width, or
+    /// a Form may trailing-align a single-line footer; and Settings
     /// hosting controllers must leave window sizing to NSWindow.
-    @MainActor private static func checkLowMacOSLayout() {
+    @MainActor private static func checkPanelLayout() {
         let client = HelperClient.shared
         let originalProfile = ProfileStore.loadProfile()
         let originalSettings = ProfileStore.loadAppSettings()
@@ -504,7 +503,7 @@ struct ConnectionsUITest {
             ProfileStore.saveAppSettings(originalSettings)
             client.applyRemoteSnapshot(#"{"state":0}"#)
         }
-        client.applyRemoteSnapshot(#"{"state":1,"networkHeld":true,"ownConnection":false,"loginProtectionNotice":"网络已拦截。暂无可信网关地址，请恢复直连后准备网关地址","detail":"网络已更新，等待确认 VPN 接口；断线保护已开启","hasCredentials":true}"#)
+        client.applyRemoteSnapshot(#"{"state":1,"networkHeld":true,"loginProtectionNotice":"网络已拦截。暂无可信网关地址，请恢复直连后准备网关地址","detail":"网络已更新，等待确认 VPN 接口；断线保护已开启","hasCredentials":true}"#)
         var settings = originalSettings
         settings.dropProtection = true
         settings.proxyRoutes = []
@@ -542,7 +541,7 @@ struct ConnectionsUITest {
             check(overflow == nil, "panel subviews stay inside 340 pt for server \(name): \(overflow ?? "")")
         }
 
-        // Emulate macOS 13–14 grouped Form trailing alignment for narrow footers:
+        // Emulate a grouped Form that trailing-aligns narrow footers:
         // a full-width leading footer must start at x=0 and fill the 600 pt container.
         func measureInTrailingContainer<V: View>(_ content: V) -> CGRect {
             var measured = CGRect.zero
@@ -567,10 +566,10 @@ struct ConnectionsUITest {
         }
         let footnoteRect = measureInTrailingContainer(Footnote("点圆圈选用。"))
         check(footnoteRect.minX <= 1 && footnoteRect.width >= 590,
-              "Footnote fills width and stays leading-aligned on macOS 13–14 (got \(footnoteRect))")
+              "Footnote fills width and stays leading-aligned (got \(footnoteRect))")
         let stripRect = measureInTrailingContainer(SplitOrderStrip())
         check(stripRect.minX <= 1 && stripRect.width >= 590,
-              "SplitOrderStrip fills width and stays leading-aligned on macOS 13–14 (got \(stripRect))")
+              "SplitOrderStrip fills width and stays leading-aligned (got \(stripRect))")
 
         let defaults = UserDefaults(suiteName: AppGroups.suiteName)!
         let settingsWindow = SettingsWindow.makeWindow(AnyView(SettingsView().defaultAppStorage(defaults)))
@@ -596,7 +595,7 @@ struct ConnectionsUITest {
             check(hosting.sizingOptions.isEmpty, "settings tab hosting controller clears sizingOptions")
         }
         settingsWindow.close()
-        print("PASS panel bounds, grouped Form footers and Settings hosting sizingOptions for macOS 13–14")
+        print("PASS panel bounds, grouped Form footers and Settings hosting sizingOptions")
     }
 
     @MainActor private static func renderEgress(to output: String) {
@@ -703,7 +702,6 @@ struct ConnectionsUITest {
         previewClient.applyRemoteSnapshot(#"{"state":0,"proxyOnlyRunning":true,"egressLine":"正常","egressLevel":"ok"}"#)
         let oldSettings = ProfileStore.loadAppSettings()
         var panelSettings = oldSettings
-        panelSettings.connectionMode = "own"
         panelSettings.dropProtection = true
         panelSettings.proxyRoutes = proxyRoutes
         panelSettings.egressProtection = config
@@ -715,9 +713,16 @@ struct ConnectionsUITest {
         render("panel-proxy-only", 340, 470, AnyView(PanelView(
             manager: previewClient, profile: previewProfile, onStart: {}, onStop: {},
             preview: PanelPreview(speed: totals))))
+        // The one-time note after the native Cisco method was removed (§124).
+        UserDefaults.standard.set(true, forKey: ProfileStore.connectionMovedNoteKey)
+        previewClient.applyRemoteSnapshot(#"{"state":0}"#)
+        render("panel-connection-moved", 340, 420, AnyView(PanelView(
+            manager: previewClient, profile: previewProfile, onStart: {}, onStop: {},
+            preview: PanelPreview(speed: totals, connectionMoved: true))))
+        UserDefaults.standard.removeObject(forKey: ProfileStore.connectionMovedNoteKey)
         // The speed card's network health (§一百一十二): connected, the Wi-Fi
         // at fault, the tunnel and the gateway only carrying its delay.
-        previewClient.applyRemoteSnapshot(#"{"state":4,"ownConnection":true,"egressLine":"正常","egressLevel":"ok"}"#)
+        previewClient.applyRemoteSnapshot(#"{"state":4,"egressLine":"正常","egressLevel":"ok"}"#)
         let seg = { (level: String, name: String, text: String) in NetVerdict.Seg(level: level, name: name, text: text, help: "") }
         let wifiSlow = NetVerdict(level: "slow", root: "local", headline: "Wi-Fi 慢",
             subtitle: "问题在本机网络，VPN 和代理本身正常",
@@ -786,23 +791,14 @@ struct ConnectionsUITest {
             server: "VPN-A", username: "alice", password: "pw", group: "Staff", hasSavedCredentials: false)) == nil,
             "complete account draft passes validation")
 
-        // 3. Mode recommendation & split feature summary.
-        check(WizardLogic.recommendedMode(hasSplitFeatures: true, splitProblem: nil) == "own",
-              "imported split config with ready Mac recommends own split mode")
-        check(WizardLogic.recommendedMode(hasSplitFeatures: true, splitProblem: "证书转接需要 macOS 15 或更新。") == "cisco",
-              "incompatible Mac falls back to Cisco even with imported split rules")
-        check(WizardLogic.recommendedMode(hasSplitFeatures: false, splitProblem: nil) == "cisco",
-              "fresh install without split rules defaults to Cisco")
-
+        // 3. Split feature summary.
         var splitSettings = AppSettings()
-        check(!WizardLogic.hasSplitFeatures(splitSettings) && WizardLogic.splitSummary(splitSettings) == nil,
-              "empty settings report no split features")
+        check(WizardLogic.splitSummary(splitSettings) == nil, "empty settings have no split summary")
         splitSettings.directSites = [DirectSite(name: "example.com", domains: ["example.com"])]
         splitSettings.proxyRoutes = [ProxyRoute(name: "P", kind: .socks5, host: "198.51.100.1", port: 1080, sites: ["example.org"])]
         splitSettings.egressProtection = EgressProtection(enabled: false, groups: [
             EgressProtection.Group(id: 1, name: "G", enabled: false, sites: ["example.net"], expect: ["SG"], unverified: .block),
         ])
-        check(WizardLogic.hasSplitFeatures(splitSettings), "settings with rules report split features")
         check(WizardLogic.splitSummary(splitSettings) == "1 条分流直连 · 1 个代理 · 1 条出口保护",
               "split summary lists direct, proxy and egress counts")
         check(WizardLogic.compactBadge(splitSettings) == "已导入 1 条分流 · 1 个代理",
@@ -919,20 +915,20 @@ struct ConnectionsUITest {
             w1Many.close()
         }
 
-        // Step 2: Connection mode (split vs Cisco + proxy-only skip finish)
+        // Step 2: Finish (certificate, imported split rules, quick preferences)
         do {
-            let (w2Split, _, bSplit) = mount(WizardPreview(step: 2, helperReady: true, selectedMode: "own"), shot: "wizard-step2-split")
-            guard let finishBtn = bSplit["完成并连接"] else { fail("step 2 missing Finish & Connect") }
+            let (w2, _, buttons) = mount(WizardPreview(step: 2, helperReady: true), shot: "wizard-step2-finish")
+            guard let finishBtn = buttons["完成并连接"] else { fail("step 2 missing Finish & Connect") }
             check(finishBtn.enabled && windowBounds.insetBy(dx: -1, dy: -1).contains(finishBtn.frame),
                   "step 2 Finish & Connect is enabled and fits inside 640x540")
-            check(bSplit["稍后连接"]?.enabled == true, "step 2 offers Connect Later")
-            w2Split.close()
+            check(buttons["稍后连接"]?.enabled == true, "step 2 offers Connect Later")
+            w2.close()
 
-            let (w2Cisco, _, bCisco) = mount(WizardPreview(
-                step: 2, helperReady: true, recommendedByImport: false, selectedMode: "cisco",
-                splitProblem: "证书转接需要 macOS 15 或更新。", localLanEnabled: false), shot: "wizard-step2-cisco")
-            check(bCisco["打开 Cisco"]?.enabled == true, "Cisco mode shows inline LAN action when LAN access is off")
-            w2Cisco.close()
+            let (w2Problem, _, bProblem) = mount(WizardPreview(
+                step: 2, helperReady: true, certificateProblem: "钥匙串里没有找到可用的登录证书。"), shot: "wizard-step2-no-certificate")
+            check(bProblem["完成并连接"]?.frame.maxY ?? .infinity <= windowBounds.maxY + 1,
+                  "a missing certificate still leaves the finish button inside the window")
+            w2Problem.close()
 
             let (w2Skip, _, bSkip) = mount(WizardPreview(
                 step: 2, helperReady: true, hasSavedCredentials: false, skippedAccount: true), shot: nil)
@@ -977,7 +973,7 @@ struct ConnectionsUITest {
         ProfileStore.saveAppSettings(settings)
         UserDefaults(suiteName: AppGroups.suiteName)?.synchronize()
         defer { UserDefaults.standard.removePersistentDomain(forName: AppGroups.suiteName) }
-        HelperClient.shared.applyRemoteSnapshot(#"{"state":4,"ownConnection":true}"#)
+        HelperClient.shared.applyRemoteSnapshot(#"{"state":4}"#)
         health.configure([route])
         link.startAppSide()
         link.show(tab: nil)

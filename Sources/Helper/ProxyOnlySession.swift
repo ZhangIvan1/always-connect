@@ -54,8 +54,8 @@ final class ProxyOnlySession {
         handle.flatMap { ac_proxy_only_network_check_job($0) }
     }
 
-    func connectionsJob(gateways: [String]) -> OpaquePointer? {
-        handle.flatMap { ac_proxy_only_connections_job($0, gateways.joined(separator: ",")) }
+    func connectionsJob() -> OpaquePointer? {
+        handle.flatMap { ac_proxy_only_connections_job($0) }
     }
 
     func recheckEgressFailures(_ group: UInt32) -> Bool {
@@ -77,8 +77,8 @@ final class ProxyOnlySession {
 
     deinit { stop(handover: false) }
 
-    static func shouldRun(wanted: Bool, engineActive: Bool, ciscoActive: Bool) -> Bool {
-        ac_proxy_only_should_run(wanted, engineActive, ciscoActive)
+    static func shouldRun(wanted: Bool, engineActive: Bool) -> Bool {
+        ac_proxy_only_should_run(wanted, engineActive)
     }
 
     static func startupRetryMs(for reason: String) -> UInt32 {
@@ -101,7 +101,7 @@ private func ac_proxy_only_start_with_egress(_ rules: UnsafePointer<CChar>, _ ne
 @_silgen_name("ac_proxy_only_update_rules")
 private func ac_proxy_only_update_rules(_ handle: OpaquePointer, _ rules: UnsafePointer<CChar>)
 @_silgen_name("ac_proxy_only_connections_job")
-private func ac_proxy_only_connections_job(_ handle: OpaquePointer, _ gateways: UnsafePointer<CChar>) -> OpaquePointer?
+private func ac_proxy_only_connections_job(_ handle: OpaquePointer) -> OpaquePointer?
 @_silgen_name("ac_proxy_only_startup_retry_ms")
 private func ac_proxy_only_startup_retry_ms(_ reason: UnsafePointer<CChar>) -> UInt32
 @_silgen_name("ac_proxy_only_update_egress")
@@ -124,9 +124,9 @@ private func ac_proxy_only_stop_handover_c32(_ handle: OpaquePointer, _ handover
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 private func ac_proxy_only_stop_handover(_ handle: OpaquePointer, _ handover: Bool) { ac_proxy_only_stop_handover_c32(handle, handover ? 1 : 0) }
 @_silgen_name("ac_proxy_only_should_run")
-private func ac_proxy_only_should_run_c32(_ wanted: UInt32, _ engineActive: UInt32, _ ciscoActive: UInt32) -> Bool
+private func ac_proxy_only_should_run_c32(_ wanted: UInt32, _ engineActive: UInt32) -> Bool
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
-private func ac_proxy_only_should_run(_ wanted: Bool, _ engineActive: Bool, _ ciscoActive: Bool) -> Bool { ac_proxy_only_should_run_c32(wanted ? 1 : 0, engineActive ? 1 : 0, ciscoActive ? 1 : 0) }
+private func ac_proxy_only_should_run(_ wanted: Bool, _ engineActive: Bool) -> Bool { ac_proxy_only_should_run_c32(wanted ? 1 : 0, engineActive ? 1 : 0) }
 @_silgen_name("ac_proxy_only_remove_leftover")
 private func ac_proxy_only_remove_leftover()
 

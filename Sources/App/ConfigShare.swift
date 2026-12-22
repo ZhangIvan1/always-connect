@@ -425,7 +425,7 @@ enum ConfigShare {
             if HelperInstaller.installedHelperMatchesBundle {
                 settings.tunnelDNS = tunnel
             } else {
-                tunnelNote = "自建连接的 DNS 没有导入（先在「通用」里更新后台服务，再导入一次）"
+                tunnelNote = "Cisco 的 DNS 没有导入（先在「通用」里更新后台服务，再导入一次）"
             }
         }
         ProfileStore.saveAppSettings(settings, updatingEgress: egressOffWithDrop)
@@ -450,7 +450,7 @@ enum ConfigShare {
         }
         if applied.added_servers > 0 { parts.append("\(applied.added_servers) 台 Cisco 服务器") }
         if !applied.general.isEmpty { parts.append("\(applied.general.count) 项通用开关") }
-        if applied.tunnel_dns != nil && tunnelNote == nil { parts.append("自建连接的 DNS") }
+        if applied.tunnel_dns != nil && tunnelNote == nil { parts.append("Cisco 的 DNS") }
         let undo = Undo(profile: oldProfile, settings: oldSettings, egress: oldEgress, newProxies: newRoutes)
 
         func finish(egressImported: Bool = false, egressNote: String? = nil) {
@@ -508,20 +508,11 @@ enum ConfigShare {
         DirectList.pushNetworks()
         if dropChanged { HelperClient.shared.dropProtectionChanged() }
         if approvalChanged { ApprovalPrompt.shared.settingsChanged() }
-        let client = HelperClient.shared
-        if !client.usesCisco || client.state == .disconnected {
-            client.pushDirectDomains(completion: rulesTaken)
-        } else {
-            rulesTaken?(true)
-        }
+        HelperClient.shared.pushDirectDomains(completion: rulesTaken)
     }
 
     /// Why the imported proxies or protections will not work yet, if so.
     private static func hiddenHint(_ settings: AppSettings) -> String? {
-        if HelperClient.shared.usesCisco && HelperClient.shared.state != .disconnected {
-            return "连着 Cisco 时分流代理和出口保护不起作用，在「分流」里打开按网站分流后才起作用"
-        }
-        if !settings.isDropProtectionOn { return "出口保护要先打开断线保护" }
-        return nil
+        settings.isDropProtectionOn ? nil : "出口保护要先打开断线保护"
     }
 }

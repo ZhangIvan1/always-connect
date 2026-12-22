@@ -21,7 +21,7 @@
 
 - CI 编译：只证明能编、能链接。
 - 脚本级断言：伪造 env / 桩命令跑脚本分支，证明逻辑，不证明 Mac 上的实际效果。
-- CI harness：mock 网关、假 openconnect、假 Cisco CLI，证明引擎逻辑整环。
+- CI harness：mock 网关、假 openconnect，证明引擎逻辑整环。
 - 本机实测：真实 Mac + 真实网关（需用户在场：密码、手机批准、管理员密码）。已测项与待测项见 `docs/mac-proof-checklist.md`。
 
 ## 常驻开销与公开仓库检查

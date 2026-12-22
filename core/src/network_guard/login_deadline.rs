@@ -1,7 +1,7 @@
 //! A short, one-use authorization to finish cold gateway preparation while
 //! direct. The worker and the caller both commit through the guard lock.
 
-use super::{log, text, Guard, Inputs, State, ANCHOR, CISCO_HOLDER};
+use super::{log, text, Guard, Inputs, State, ANCHOR};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -87,17 +87,13 @@ impl Guard {
         holder: &str,
         physical: &str,
         port: u16,
-        cisco: bool,
         cutoff: u64,
     ) -> u64 {
         let mut state = self.state.lock().unwrap();
         let Some(now) = uptime_ns() else { return 0 };
         let remaining = cutoff.saturating_sub(now);
-        let valid_holder = if cisco {
-            holder == CISCO_HOLDER
-        } else {
-            state.own_generation != 0 && holder == format!("own:{}", state.own_generation)
-        };
+        let valid_holder =
+            state.own_generation != 0 && holder == format!("own:{}", state.own_generation);
         if remaining == 0
             || remaining > MAX_PREPARATION_NS
             || !valid_holder
@@ -111,17 +107,14 @@ impl Guard {
         {
             return 0;
         }
-        let mut empty = Inputs::login(physical, Vec::new(), port, cisco);
-        if !cisco {
-            empty.allow_networks = super::login_networks(physical, &state.login_networks);
-        }
+        let mut empty = Inputs::login(physical, Vec::new(), port);
+        empty.allow_networks = super::login_networks(physical, &state.login_networks);
         empty.login_generation = state.own_generation;
         if text(false, &empty).is_none()
             || crate::pf_verify::BlockingPolicy::new(
                 physical,
                 &[],
                 port,
-                cisco,
                 &empty.allow_networks,
             )
             .is_err()
@@ -384,15 +377,6 @@ impl Guard {
         {
             self.clear_login_deadline(&mut state);
         }
-    }
-
-    pub(super) fn deadline_owns_rules(&self, state: &State) -> bool {
-        state.login_deadline.as_ref().is_some_and(|task| {
-            !matches!(
-                task.progress,
-                Progress::Done(LoginDeadlineStatus::Finished, None)
-            )
-        })
     }
 
     pub(super) fn clear_login_deadline(&self, state: &mut State) {

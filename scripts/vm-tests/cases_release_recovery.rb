@@ -41,7 +41,6 @@ end
 def release_prepare_hold
   own_set_gateway('192.0.2.29')
   cli('config', 'set', 'general.auto_connect_on_launch', 'off')
-  cli('mode', 'set', 'own')
   command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
   protection_hold
 end

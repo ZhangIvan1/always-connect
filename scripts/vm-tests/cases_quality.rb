@@ -60,7 +60,6 @@ def case_od_02(scratch)
   observed = {}
   receipt = vm_fault_run(scratch, seconds: 120, offline: 35) do |finish|
     TCPServer.open('127.0.0.1', 0) do |server|
-      cli('config', 'set', 'local.connection_mode', 'own')
       own_set_gateway("127.0.0.1:#{server.addr[1]}")
       cli('config', 'set', 'general.auto_connect_on_launch', 'on')
       cli('connect')
@@ -124,7 +123,6 @@ def case_diag_08(scratch)
   vm_case_proxy_fixture(scratch) do
     vm_proxy_on
     cli('drop-protection', 'off')
-    cli('config', 'set', 'local.connection_mode', 'own')
     quality_rewrite_rules(File.join(scratch, 'verify-proxy-rules.json'))
     own_unreachable_gateway do |target|
       own_set_gateway(target)
@@ -255,7 +253,6 @@ def case_drop_13(scratch)
   observed = vm_fault_run(scratch, seconds: 140, offline: 110) do |finish|
     cli('config', 'set', 'general.auto_connect_on_launch', 'off')
     cli('config', 'set', 'cisco.server', JSON.generate([{ name: 'VPN-A', address: '192.0.2.29' }]))
-    cli('mode', 'set', 'own')
     cli('drop-protection', 'on')
     command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
     cli('connect')

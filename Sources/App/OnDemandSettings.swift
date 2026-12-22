@@ -19,7 +19,7 @@ struct OnDemandSettings: View {
                 IconLabel(title: "按规则自动连接", subtitle: "按 Wi-Fi、网络等条件自动连上或断开",
                           symbol: "wifi", color: SettingsTone.account)
             }
-            .onChange(of: enabled) { _ in save() }
+            .onChange(of: enabled) { save() }
             ForEach(Array(rules.enumerated()), id: \.element.id) { index, rule in
                 OnDemandRuleRow(rule: rule, first: index == 0, last: index + 1 == rules.count,
                     move: { offset in

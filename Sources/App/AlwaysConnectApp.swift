@@ -20,8 +20,7 @@ struct AlwaysConnectApp: App {
 
     var body: some Scene {
         // The real Settings window is AppKit-managed (SettingsWindow)
-        // and opened from the menu bar panel: SwiftUI's programmatic
-        // Settings openers need macOS 14 while this app targets 13.
+        // and opened from the menu bar panel.
         // An empty Settings scene is only the required placeholder:
         // unlike a WindowGroup, it opens no window at launch (a
         // WindowGroup put a blank 900x450 window on screen, measured
@@ -266,24 +265,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitting = true
         Observability.record(.disconnected, .quit)
         // Answer the click at once (DESIGN.md §23.8): the icon and any
-        // window go now; the VPN wind-down below can take a while when
-        // Cisco is in the middle of a login waiting for the phone.
+        // window go now; the VPN wind-down below can take a while in the
+        // middle of a login waiting for the phone.
         statusItem?.isVisible = false
         NSApp.windows.forEach { $0.orderOut(nil) }
-        // Cisco's windows are closed only when the App was running the
-        // Cisco session itself (§25.4): never in the own-connection
-        // mode, never for a session the user started in Cisco.
-        let closeCiscoWindows = HelperClient.shared.cisco?.isManaging ?? false
         var replied = false
         let reply = {
             guard !replied else { return }
             replied = true
             Observability.flush()
             // Nothing of ours outlives the App (DESIGN.md §23.11): a
-            // Cisco CLI call the 15 s cap cut short, an openssl or ping
-            // still running, and Cisco's own windows.
+            // command the 15 s cap cut short, an openssl or ping still
+            // running.
             DispatchQueue.global(qos: .userInitiated).async {
-                Self.cleanUpBeforeExit(closeCiscoWindows: closeCiscoWindows)
+                Self.cleanUpBeforeExit()
                 // From the run loop, not the main queue (§37): the
                 // reply must land even if terminate was called from
                 // inside a main-queue block.
@@ -301,23 +296,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    /// Cisco Secure Client's window app and its login browser: asked to
-    /// quit (never forced) — the user wants nothing VPN-related left
-    /// open after quitting. Cisco's system parts (vpnagentd, the
-    /// network extension) are Cisco's and stay.
-    static let ciscoWindowBundleIDs = [CiscoEngine.guiBundleID, "com.cisco.anyconnect.acwebhelper"]
-
-    private static func cleanUpBeforeExit(closeCiscoWindows: Bool) {
-        let ciscoApps = closeCiscoWindows ? ciscoWindowBundleIDs.flatMap {
-            NSRunningApplication.runningApplications(withBundleIdentifier: $0)
-        } : []
-        ciscoApps.forEach { $0.terminate() }
+    private static func cleanUpBeforeExit() {
         let killed = ProcessSweep.terminateDescendants(grace: 2)
         if !killed.isEmpty {
             NSLog("AlwaysConnect: quit force-ended %d child process(es)", killed.count)
-        }
-        for _ in 0..<20 where !ciscoApps.allSatisfy({ $0.isTerminated }) {
-            Thread.sleep(forTimeInterval: 0.1)
         }
     }
 

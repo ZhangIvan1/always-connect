@@ -69,16 +69,9 @@ pub struct PfInput {
     /// dropping it, so provider-pumped direct traffic can egress.
     /// False (the default) keeps the fail-closed blocking set.
     pub allow_direct_egress: bool,
-    /// Let DNS (UDP/TCP port 53) out the physical interface
-    /// (DESIGN.md §二十一). The Cisco engine needs it in the blocking
-    /// set: re-establishing a lost session resolves the gateway's
-    /// hostname, and a resolver off the allowlisted LAN (an office
-    /// network's) would otherwise be unreachable, so the client could
-    /// never reconnect. Leaks lookups only, never traffic.
-    pub allow_dns: bool,
     /// The local network's DNS servers (plan v2, DESIGN.md §25.8): port
     /// 53 passes to these only — the DNS forwarder asks them for the
-    /// listed domains. Narrower than `allow_dns`.
+    /// listed domains.
     pub dns_servers: Vec<String>,
     /// Gateway-supplied DNS for system resolution when no forwarder is running.
     pub tunnel_dns_servers: Vec<String>,
@@ -169,27 +162,26 @@ fn valid_cidr(s: &str) -> bool {
 
 /// Before authentication there is no trusted tunnel. Keep DNS on loopback and
 /// admit only the selected gateway transport and directly attached private LANs.
-pub fn login_rules(physical: &str, gateways: &[String], port: u16, udp: bool, lans: &[String]) -> Option<String> {
-    login_rules_with_datagram(physical, gateways, port, udp, lans, None)
+pub fn login_rules(physical: &str, gateways: &[String], port: u16, lans: &[String]) -> Option<String> {
+    login_rules_with_datagram(physical, gateways, port, lans, None)
 }
 
-pub(crate) fn login_rules_with_datagram(physical: &str, gateways: &[String], port: u16, udp: bool,
+pub(crate) fn login_rules_with_datagram(physical: &str, gateways: &[String], port: u16,
                                        lans: &[String], flow: Option<&crate::relay::DatagramFlow>) -> Option<String> {
-    login_rules_with_proxy(physical, gateways, port, udp, lans, flow, None)
+    login_rules_with_proxy(physical, gateways, port, lans, flow, None)
 }
 
-pub(crate) fn login_rules_with_proxy(physical: &str, gateways: &[String], port: u16, udp: bool,
+pub(crate) fn login_rules_with_proxy(physical: &str, gateways: &[String], port: u16,
                                    lans: &[String], flow: Option<&crate::relay::DatagramFlow>, proxy: Option<&str>) -> Option<String> {
     if port == 0 || (!valid_iface(physical) && !(physical.is_empty() && gateways.is_empty() && lans.is_empty())) { return None; }
     let mut out = String::from("pass out quick on lo0 all no state\nblock drop out quick proto { udp tcp } to any port 53\n");
     add_proxy_interface(&mut out, proxy);
-    let transport = if udp { "{ tcp udp }" } else { "tcp" };
     for raw in gateways {
         let ip = raw.parse::<std::net::IpAddr>().ok()?;
-        out.push_str(&format!("pass out quick on {physical} proto {transport} to {ip} port {port} no state\n"));
+        out.push_str(&format!("pass out quick on {physical} proto tcp to {ip} port {port} no state\n"));
     }
     if let Some(f) = flow {
-        if udp || f.interface != physical || f.peer.port() != port || f.source.port() < 1024 || f.listener == 0 ||
+        if f.interface != physical || f.peer.port() != port || f.source.port() < 1024 || f.listener == 0 ||
             !crate::direct_routes::ordinary_unicast(*f.source.ip()) ||
             !gateways.iter().any(|g| g.parse().ok() == Some(*f.peer.ip())) { return None; }
         out.push_str(&format!("pass out quick on {physical} inet proto udp from {} port {} to {} port {port} no state\n",
@@ -319,9 +311,6 @@ pub(crate) fn generate_with_proxy(input: &PfInput, proxy: Option<&str>) -> Resul
     if input.direct_table && !input.block_direct {
         out.push_str(&format!("pass out quick to <{DIRECT_TABLE}> no state\n"));
     }
-    if input.allow_dns {
-        out.push_str("pass out quick proto { udp tcp } to any port 53 no state\n");
-    }
     if input.allow_direct_egress {
         out.push_str(&format!("pass out quick on {phys} all no state\n"));
     } else {
@@ -345,7 +334,7 @@ mod tests {
     fn login_and_connected_filters_allow_the_owned_proxy_tunnel_below_the_dns_barrier() {
         let expected = "pass out quick on utun74 inet all no state";
         let gateways = vec!["192.0.2.3".into()];
-        let login = login_rules_with_proxy("en0", &gateways, 443, false, &[], None, Some("utun74")).unwrap();
+        let login = login_rules_with_proxy("en0", &gateways, 443, &[], None, Some("utun74")).unwrap();
         let connected = generate_with_proxy(&PfInput {
             physical_if: "en0".into(), tunnel_if: "utun5".into(), gateway_ips: gateways,
             allow_direct_egress: true, strict_dns: true, ..secure_input()
@@ -361,16 +350,13 @@ mod tests {
     #[test]
     fn unauthenticated_login_has_only_the_carrier_and_lan_exceptions() {
         let lans = vec!["192.168.2.0/24".into()];
-        let no_gateway = login_rules("en0", &[], 443, false, &lans).unwrap();
+        let no_gateway = login_rules("en0", &[], 443, &lans).unwrap();
         assert!(!no_gateway.contains(" port 443") && !no_gateway.contains("utun"));
         assert!(no_gateway.find("to any port 53").unwrap() < no_gateway.find(&lans[0]).unwrap());
-        for udp in [true, false] {
-            let text = login_rules("en0", &["192.0.2.9".into()], 8443, udp, &lans).unwrap();
-            assert!(text.contains("to 192.0.2.9 port 8443 no state"));
-            assert_eq!(text.contains("proto { tcp udp } to 192.0.2.9"), udp);
-            assert!(text.ends_with("block drop out quick all\n"));
-            assert!(!text.contains("user root") && !text.contains("utun") && !text.contains("on en0 all"));
-        }
+        let text = login_rules("en0", &["192.0.2.9".into()], 8443, &lans).unwrap();
+        assert!(text.contains("proto tcp to 192.0.2.9 port 8443 no state"));
+        assert!(text.ends_with("block drop out quick all\n"));
+        assert!(!text.contains("user root") && !text.contains("utun") && !text.contains("on en0 all"));
     }
 
     #[test]
@@ -430,7 +416,7 @@ mod tests {
     fn unavailable_forwarder_retains_system_dns_only_to_known_tunnel_servers() {
         let input:crate::network_guard::Inputs=serde_json::from_value(serde_json::json!({
             "tunnelIf":"utun5","physicalIf":"en0","gatewayIps":["203.0.113.1"],
-            "allowNetworks":["192.168.0.0/16"],"allowDNS":false,
+            "allowNetworks":["192.168.0.0/16"],
             "localDNSServers":["192.168.1.1"],"tunnelDNSServers":["10.1.1.1"],
             "strictDNS":true,"directTable":false,"blockDirect":false
         })).unwrap();
@@ -462,17 +448,6 @@ mod tests {
         assert!(!rules.contains("pass out quick on en0 all"), "unlisted physical UDP must remain blocked on a drop");
     }
 
-    #[test]
-    fn dns_pass_only_when_asked_and_before_final_block() {
-        let mut input = secure_input();
-        assert!(!generate(&input).unwrap().contains("to any port 53\n"));
-        input.allow_dns = true;
-        let text = generate(&input).unwrap();
-        let dns = text.find("proto { udp tcp } to any port 53").expect("dns line");
-        let block = text.find("block drop out quick all").expect("block line");
-        assert!(dns < block);
-    }
-
     fn secure_input() -> PfInput {
         PfInput {
             physical_if: "en0".to_string(),
@@ -480,7 +455,6 @@ mod tests {
             gateway_ips: vec!["203.0.113.10".to_string()],
             allow_networks: vec!["192.168.0.0/16".to_string()],
             allow_direct_egress: false,
-            allow_dns: false,
             dns_servers: vec![],
             tunnel_dns_servers: vec![],
             direct_table: false,
@@ -512,7 +486,6 @@ block drop out quick all\n";
     fn connected_mode_passes_physical_outbound() {
         let input = PfInput {
             allow_direct_egress: true,
-            allow_dns: false,
             ..secure_input()
         };
         let expected = "# AlwaysConnect kill-switch anchor (generated; do not hand-edit)\n\

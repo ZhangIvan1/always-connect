@@ -77,7 +77,7 @@ class HostIsolationTests(unittest.TestCase):
             patch.object(batch.os, "statvfs", return_value=SimpleNamespace(f_bavail=80, f_frsize=1 << 30)),
             patch.object(batch, "run_worker", side_effect=worker),
         ):
-            code = batch.launch(self.host, ["smoke", "cisco-startup"], 2,
+            code = batch.launch(self.host, ["smoke", "startup"], 2,
                                 case_id="SVC-01" if diagnostic else None, regression_state=state)
         pattern = "diagnostic-*.json" if diagnostic else "acceptance-*.json"
         path = next(path for path in self.work.glob(pattern) if not path.name.endswith(".worker.json"))

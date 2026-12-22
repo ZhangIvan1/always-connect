@@ -382,7 +382,7 @@ struct AlwaysTextField: View {
             .font(monospaced ? .system(.body, design: .monospaced) : .body)
             .focused($focused)
             .modifier(AlwaysInputChrome(focused: focused))
-            .onChange(of: text) { updated in
+            .onChange(of: text) { _, updated in
                 let cleaned = TextTrim.liveSingleLine(old: lastValue, new: updated)
                 if cleaned != updated {
                     text = cleaned
@@ -391,7 +391,7 @@ struct AlwaysTextField: View {
                     lastValue = updated
                 }
             }
-            .onChange(of: focused) { isFocused in
+            .onChange(of: focused) { _, isFocused in
                 if !isFocused {
                     let cleaned = TextTrim.singleLine(text)
                     if cleaned != text { text = cleaned }

@@ -33,7 +33,6 @@ class ScopeTests(unittest.TestCase):
             "core/src/pf_verify.rs": {"protection", "fallback", "network-faults", "own-tunnel"},
             "core/src/network_guard.rs": {"protection", "fallback", "network-faults", "own-tunnel"},
             "core/src/network_fallback.rs": {"protection", "fallback", "network-faults"},
-            "Sources/Helper/KillSwitch.swift": {"protection", "fallback", "network-faults", "own-tunnel"},
             "Sources/App/CertificateRelay.swift": {"own-tunnel", "protection", "network-faults"},
             "scripts/vm-tests/mock_cstp_gateway.py": {"own-tunnel", "protection", "network-faults"},
             "core/src/route_owner.rs": {"reroute", "utun", "protection"},

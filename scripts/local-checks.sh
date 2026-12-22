@@ -26,8 +26,7 @@ pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 
 # Side by side: own mktemp directory, no fixed port, no timing assertion.
 PARALLEL="ffi-abi arch-guard feature-coverage test-cases vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
-login-gateway egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors cisco-engine
-cisco-traffic helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
+login-gateway egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
 privileged-bundle service-swap network-fallback connection-check quit settings-transport update-check install-script
 install-policy dns-forwarder dns-picker rust-notices app-notices"
@@ -114,7 +113,7 @@ check_pf() {
 # 3b pfctl itself parses both sets under the real anchor (-n: no load, no root)
 check_pfctl-parse() {
 PFOK=1
-for C in "" --connected --allow-dns "--dns 192.168.1.1,fd00::1 --direct-table"; do
+for C in "" --connected "--dns 192.168.1.1,fd00::1 --direct-table"; do
   "$HELPER" generate-pf --phys en0 --tun utun5 --gateway 203.0.113.10 --allow 192.168.0.0/16 $C > "$WORK/ac-pf.conf"
   pfctl -n -a com.apple/300.AlwaysConnect -f "$WORK/ac-pf.conf" 2>/dev/null || PFOK=0
 done
@@ -152,10 +151,6 @@ check_vpnc-route-plan() {
     "$REPO/core/scripts/vpnc-route-plan-test.sh" "$S" > "$WORK/ac-route-plan.log" 2>&1 &&
         pass vpnc-route-plan || { fail vpnc-route-plan; grep -v '^AC-SCRIPT' "$WORK/ac-route-plan.log"; }
 }
-# 4c Cisco engine against a fake Cisco CLI
-check_cisco-engine() { "$REPO/scripts/cisco-engine-test.sh" > "$WORK/ac-cisco-engine.log" 2>&1 && pass cisco-engine || { fail cisco-engine; grep -E "MISSING|UNEXPECTED|error" "$WORK/ac-cisco-engine.log"; }; }
-# 4d Cisco session traffic parser (no live Cisco required)
-check_cisco-traffic() { "$REPO/scripts/cisco-traffic-test.sh" && pass cisco-traffic || fail cisco-traffic; }
 # 4d2 quit cleanup: ending every descendant process (§23.11)
 check_process-sweep() { "$REPO/scripts/process-sweep-test.sh" > "$WORK/ac-process-sweep.log" 2>&1 && pass process-sweep || { fail process-sweep; grep FAIL "$WORK/ac-process-sweep.log" || true; }; }
 # 4d3a who may drive the root background service (§36.3)

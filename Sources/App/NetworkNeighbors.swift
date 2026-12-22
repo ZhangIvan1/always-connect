@@ -4,7 +4,7 @@ import SystemConfiguration
 
 /// Other VPNs and proxies on this Mac (DESIGN.md §27.2): Clash, sing-box
 /// and the like. Two VPNs that each take over all traffic (TUN mode)
-/// fight over the default route and DNS, as Cisco would with them too;
+/// fight over the default route and DNS;
 /// a proxy in system-proxy mode coexists. Nothing here blocks or changes
 /// anything: it only says what it sees, so the user knows why the
 /// network misbehaves and what to switch off.
@@ -20,12 +20,9 @@ enum NetworkNeighbors {
         var defaultInterface: String?
         /// Our own session is up (its tunnel may be the default route).
         var oursActive: Bool
-        /// Cisco Secure Client holds the tunnel (expected in Cisco mode).
-        var ciscoTunnel: Bool
         var apps: [String]
         var systemProxy: String?
         var port53Busy: Bool
-        var splitOn: Bool
     }
 
     /// Known VPN / proxy clients, by bundle identifier prefix or name.
@@ -42,7 +39,7 @@ enum NetworkNeighbors {
     static func notices(_ o: Observation) -> [NeighborNotice] {
         var out: [NeighborNotice] = []
         let names = o.apps.joined(separator: "、")
-        if let tun = o.defaultInterface, tun.hasPrefix("utun"), !o.oursActive, !o.ciscoTunnel {
+        if let tun = o.defaultInterface, tun.hasPrefix("utun"), !o.oursActive {
             let who = names.isEmpty ? "另一个 VPN" : names
             out.append(NeighborNotice(level: .warning,
                 text: "\(who) 正在接管全部流量（\(tun)），和 Cisco 会互相抢网络。连接前请先关掉它的 TUN/增强模式。"))
@@ -50,9 +47,9 @@ enum NetworkNeighbors {
             out.append(NeighborNotice(level: .info,
                 text: "检测到 \(names) 在运行：只开系统代理可以共存；TUN/增强模式会和 Cisco 抢网络，请关掉。"))
         }
-        if o.port53Busy, o.splitOn, !o.oursActive {
+        if o.port53Busy, !o.oursActive {
             out.append(NeighborNotice(level: .warning,
-                text: "本机 53 端口被其他程序占用（常见于 Clash 的 DNS）：连上后按网站分流会暂停，其余照常走 Cisco。"))
+                text: "本机 53 端口被其他程序占用（常见于 Clash 的 DNS）：连上后分流直连和分流代理会暂停，其余照常走 Cisco。"))
         }
         if let proxy = o.systemProxy, names.isEmpty {
             out.append(NeighborNotice(level: .info, text: "系统代理已开（\(proxy)），一般可以和 Cisco 共存。"))
@@ -61,10 +58,10 @@ enum NetworkNeighbors {
     }
 
     /// Reads the Mac's current state. Cheap enough for each panel open.
-    static func observe(oursActive: Bool, ciscoTunnel: Bool, splitOn: Bool, proxyOnlyManagesDNS: Bool) -> Observation {
-        Observation(defaultInterface: defaultInterface(), oursActive: oursActive, ciscoTunnel: ciscoTunnel,
+    static func observe(oursActive: Bool, proxyOnlyManagesDNS: Bool) -> Observation {
+        Observation(defaultInterface: defaultInterface(), oursActive: oursActive,
                     apps: runningClients(), systemProxy: systemProxy(),
-                    port53Busy: (oursActive || proxyOnlyManagesDNS) ? false : port53Busy(), splitOn: splitOn)
+                    port53Busy: (oursActive || proxyOnlyManagesDNS) ? false : port53Busy())
     }
 
     private static func runningClients() -> [String] {

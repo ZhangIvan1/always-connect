@@ -40,21 +40,6 @@ enum WizardLogic {
         return nil
     }
 
-    /// Whether current settings contain any split-mode features (direct rules,
-    /// split proxies, egress rules, or custom tunnel DNS).
-    static func hasSplitFeatures(_ settings: AppSettings) -> Bool {
-        !DirectSites.sites(settings).isEmpty
-            || !(settings.proxyRoutes ?? []).isEmpty
-            || !(settings.egressProtection?.groups ?? []).isEmpty
-            || settings.tunnelDNS != nil
-    }
-
-    /// Recommends "own" (按网站分流) when split features are present and this Mac
-    /// meets the requirements (macOS 15+, bundled openconnect, valid login cert).
-    static func recommendedMode(hasSplitFeatures: Bool, splitProblem: String?) -> String {
-        (hasSplitFeatures && splitProblem == nil) ? "own" : "cisco"
-    }
-
     /// Concise summary of imported/configured split features for the wizard steps.
     static func splitSummary(_ settings: AppSettings) -> String? {
         var parts: [String] = []
@@ -99,12 +84,8 @@ struct WizardPreview {
     var importLine: String? = nil
     var splitBadge: String? = "已导入 18 条分流 · 2 个代理"
     var splitSummary: String? = "18 条分流直连 · 2 个代理 · 1 条出口保护"
-    var recommendedByImport: Bool = true
-    var selectedMode: String = "own"
     var certificateSummary: String = "自动：示例登录证书（到期 2027-06-30）"
-    var splitProblem: String? = nil
-    var localLanEnabled: Bool? = true
-    var ciscoPresent: Bool = true
+    var certificateProblem: String? = nil
     var loginItemOn: Bool = true
     var dropProtection: Bool = true
     var skippedAccount: Bool = false
@@ -117,10 +98,10 @@ struct WizardPreview {
 /// Three-step first-run wizard (DESIGN.md §一百一十九, UI-DESIGN.md §六):
 /// 1. 准备（欢迎 + 安装后台服务 + 可选导入同事分享的 .toml 配置）
 /// 2. 账号（服务器与登录凭据，点「下一步」自动保存，无单独保存按钮）
-/// 3. 连接方式（按网站分流 / 经 Cisco + 快捷开关，完成并连接或稍后连接）
+/// 3. 完成（登录证书与分流小结 + 快捷开关，完成并连接或稍后连接）
 struct WizardView: View {
     static let windowSize = NSSize(width: 640, height: 540)
-    private static let stepTitles = ["准备", "账号", "连接方式"]
+    private static let stepTitles = ["准备", "账号", "完成"]
 
     var preview: WizardPreview? = nil
     var onDone: () -> Void
@@ -158,12 +139,9 @@ struct WizardView: View {
     @State private var skippedAccount: Bool
     @FocusState private var passwordFocused: Bool
 
-    // Connection mode & finish state (Step 2)
+    // Finish state (Step 2)
     @State private var settings: AppSettings
     @State private var certificates: [CertificateRelay.ClientIdentity] = []
-    @State private var selectedMode: String
-    @State private var userPickedMode = false
-    @State private var localLanEnabled: Bool?
     @State private var loginItemOn: Bool
     @State private var loginItemError: String?
     @State private var dropProtection: Bool
@@ -187,8 +165,6 @@ struct WizardView: View {
             _skippedAccount = State(initialValue: p.skippedAccount)
             _importMessage = State(initialValue: p.importLine)
             _settings = State(initialValue: AppSettings())
-            _selectedMode = State(initialValue: p.selectedMode)
-            _localLanEnabled = State(initialValue: p.localLanEnabled)
             _loginItemOn = State(initialValue: p.loginItemOn)
             _dropProtection = State(initialValue: p.dropProtection)
         } else {
@@ -208,8 +184,6 @@ struct WizardView: View {
             _hasSavedCredentials = State(initialValue: HelperClient.shared.hasCredentials)
             _skippedAccount = State(initialValue: false)
             _settings = State(initialValue: currentSettings)
-            _selectedMode = State(initialValue: currentSettings.usesOwnConnection ? "own" : "cisco")
-            _localLanEnabled = State(initialValue: CiscoProfiles.localLanAccessEnabled())
             _loginItemOn = State(initialValue: SMAppService.mainApp.status == .enabled)
             _dropProtection = State(initialValue: currentSettings.isDropProtectionOn)
         }
@@ -219,12 +193,8 @@ struct WizardView: View {
         preview?.helperReady ?? (installOK || helper.helperAvailable)
     }
 
-    private var ciscoPresent: Bool {
-        preview?.ciscoPresent ?? CiscoProfiles.isPresent
-    }
-
-    private var splitProblem: String? {
-        if let preview { return preview.splitProblem }
+    private var certificateProblem: String? {
+        if let preview { return preview.certificateProblem }
         return LoginCertificate.problem(settings.clientCertificate, certificates)
     }
 
@@ -243,11 +213,6 @@ struct WizardView: View {
         return WizardLogic.compactBadge(settings)
     }
 
-    private var recommendedByImport: Bool {
-        if let preview { return preview.recommendedByImport }
-        return WizardLogic.hasSplitFeatures(settings) && splitProblem == nil
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             stepHeaderBar
@@ -258,7 +223,7 @@ struct WizardView: View {
                 } else if step == 1 {
                     accountStep
                 } else {
-                    modeStep
+                    finishStep
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -299,7 +264,6 @@ struct WizardView: View {
                 installMessage = nil
             }
             HelperClient.shared.refreshStatus()
-            localLanEnabled = CiscoProfiles.localLanAccessEnabled()
         }
         .onReceive(pollTimer) { _ in
             guard preview == nil, step == 0, !helperReady else { return }
@@ -356,7 +320,7 @@ struct WizardView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("欢迎使用 AlwaysConnect")
                         .font(.title2.weight(.semibold))
-                    Text("自动重连、断线保护、按网站分流与出口保护的菜单栏助手")
+                    Text("自动登录、自动重连、断线保护、分流与出口保护的菜单栏助手")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -559,7 +523,7 @@ struct WizardView: View {
                             }
                             .buttonStyle(.borderless)
                             Spacer()
-                            if ciscoPresent {
+                            if (preview != nil || CiscoProfiles.isPresent) {
                                 Button {
                                     syncServersWithCisco(force: true)
                                 } label: {
@@ -585,18 +549,18 @@ struct WizardView: View {
                 VStack(spacing: 9) {
                     wizardFieldRow(label: "用户名") {
                         AlwaysTextField("必填", text: $username) { saveAccountAndAdvance() }
-                            .onChange(of: username) { _ in accountError = nil }
+                            .onChange(of: username) { accountError = nil }
                     }
                     wizardFieldRow(label: "密码") {
                         SecureField("", text: $password, prompt: Text(passwordPrompt))
                             .textFieldStyle(.plain)
                             .focused($passwordFocused)
                             .modifier(AlwaysInputChrome(focused: passwordFocused))
-                            .onChange(of: password) { _ in accountError = nil }
+                            .onChange(of: password) { accountError = nil }
                             .onSubmit { saveAccountAndAdvance() }
                     }
                     wizardFieldRow(label: "Group") {
-                        AlwaysTextField("选填，留空使用网关默认组（经 Cisco 时用其自带设置）", text: $group) {
+                        AlwaysTextField("选填，留空使用网关默认组", text: $group) {
                             saveAccountAndAdvance()
                         }
                     }
@@ -730,102 +694,60 @@ struct WizardView: View {
         hasSavedCredentials ? "已保存，留空则不改" : "必填，存在本机钥匙串"
     }
 
-    // MARK: - Step 2: Connection Mode & Finish
+    // MARK: - Step 2: Finish
 
-    private var modeStep: some View {
+    private var finishStep: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                IconTile(symbol: "arrow.triangle.branch", color: SettingsTone.direct, size: 28)
+                IconTile(symbol: "checkmark", color: SettingsTone.vpn, size: 28)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("选择连接方式")
+                    Text("最后看一眼")
                         .font(.system(size: 16, weight: .semibold))
-                    Text("以后随时可在「设置 → 分流」切换。")
+                    Text("AlwaysConnect 自己连 Cisco，不需要打开 Cisco Secure Client。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
             }
 
-            // Option 1: 按网站分流（自建连接）
-            Button {
-                selectedMode = "own"
-                userPickedMode = true
-            } label: {
-                WizardCard(selected: selectedMode == "own", padding: 13) {
+            WizardCard(padding: 13) {
+                HStack(alignment: .top, spacing: 12) {
+                    IconTile(symbol: "person.badge.key.fill", color: SettingsTone.account, size: 28)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("登录证书")
+                            .font(.body.weight(.semibold))
+                        HStack(spacing: 5) {
+                            Image(systemName: certificateProblem == nil ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            Text(certificateProblem ?? certificateSummary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(certificateProblem == nil ? Color.green : Color.orange)
+                        Text("第一次连接时系统会问能不能使用这张证书，点「始终允许」；然后在手机上确认登录。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+
+            if let summary = splitSummaryText {
+                WizardCard(padding: 13) {
                     HStack(alignment: .top, spacing: 12) {
                         IconTile(symbol: "arrow.triangle.branch", color: SettingsTone.direct, size: 28)
                         VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 7) {
-                                Text("按网站分流（自建连接）")
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                if recommendedByImport {
-                                    WizardPill(text: "按导入配置推荐", color: .green)
-                                }
-                            }
-                            Text(splitModeDescription)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            HStack(spacing: 5) {
-                                if let problem = splitProblem {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.orange)
-                                    Text(problem)
-                                        .font(.caption)
-                                        .foregroundStyle(.orange)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                } else {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.green)
-                                    Text("登录证书已就绪：\(certificateSummary)")
-                                        .font(.caption)
-                                        .foregroundStyle(.green)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .padding(.top, 2)
-                        }
-                        Spacer(minLength: 4)
-                        Image(systemName: selectedMode == "own" ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 18))
-                            .foregroundStyle(selectedMode == "own" ? Color.accentColor : Color.secondary.opacity(0.4))
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-
-            // Option 2: 经 Cisco 连接
-            Button {
-                selectedMode = "cisco"
-                userPickedMode = true
-            } label: {
-                WizardCard(selected: selectedMode == "cisco", padding: 13) {
-                    HStack(alignment: .top, spacing: 12) {
-                        IconTile(symbol: "network.badge.shield.half.filled", color: SettingsTone.vpn, size: 28)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("经 Cisco 连接")
+                            Text("分流")
                                 .font(.body.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Text("由本机 Cisco 连接并按公司规则分流，AlwaysConnect 负责自动登录、掉线重连与断线保护。适合 macOS 14 或暂不需要按网站分流。")
+                            Text("已配置 \(summary)，连上后立即生效。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            if selectedMode == "cisco", ciscoPresent {
-                                ciscoLanRow
-                                    .padding(.top, 3)
-                            }
                         }
-                        Spacer(minLength: 4)
-                        Image(systemName: selectedMode == "cisco" ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 18))
-                            .foregroundStyle(selectedMode == "cisco" ? Color.accentColor : Color.secondary.opacity(0.4))
+                        Spacer(minLength: 0)
                     }
                 }
             }
-            .buttonStyle(.plain)
 
             // Quick preferences card
             WizardCard(padding: 12) {
@@ -858,48 +780,7 @@ struct WizardView: View {
         }
         .onAppear {
             guard preview == nil else { return }
-            refreshModeStepState()
-        }
-    }
-
-    private var splitModeDescription: String {
-        if let summary = splitSummaryText {
-            return "AlwaysConnect 用钥匙串证书自动连 Cisco；已配置的 \(summary) 与本地局域网直连立即生效。"
-        }
-        return "AlwaysConnect 用钥匙串证书自动连 Cisco，支持按网站分流直连、分流代理、出口保护与本地局域网自动直连。"
-    }
-
-    @ViewBuilder
-    private var ciscoLanRow: some View {
-        if localLanEnabled == true {
-            HStack(spacing: 5) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.green)
-                Text("已允许访问家里局域网设备")
-                    .font(.caption)
-                    .foregroundStyle(.green)
-            }
-        } else {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                Text("未允许访问家里局域网（在 Cisco 里勾 Allow local (LAN) access）")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Button("打开 Cisco") {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Cisco/Cisco Secure Client.app"))
-                }
-                .controlSize(.small)
-                .modifier(WizardButtonProbe(title: "打开 Cisco", enabled: true, hook: preview?.onButton))
-                Button("复查") {
-                    localLanEnabled = CiscoProfiles.localLanAccessEnabled()
-                }
-                .controlSize(.small)
-            }
+            refreshFinishStepState()
         }
     }
 
@@ -970,13 +851,6 @@ struct WizardView: View {
     private func refreshAllState() {
         syncFromStore(preserveTypedAccount: false)
         certificates = CertificateRelay.loginCandidates()
-        localLanEnabled = CiscoProfiles.localLanAccessEnabled()
-        if !userPickedMode {
-            selectedMode = WizardLogic.recommendedMode(
-                hasSplitFeatures: WizardLogic.hasSplitFeatures(settings),
-                splitProblem: LoginCertificate.problem(settings.clientCertificate, certificates)
-            )
-        }
     }
 
     private func syncFromStore(preserveTypedAccount: Bool) {
@@ -1062,7 +936,7 @@ struct WizardView: View {
         syncFromStore(preserveTypedAccount: true)
         let addedTargets = Set(servers.map(\.target)).subtracting(previousTargets)
         importedTargets.formUnion(addedTargets)
-        refreshModeStepState()
+        refreshFinishStepState()
     }
 
     private func revertImport(_ undo: ConfigShare.Undo) {
@@ -1075,7 +949,7 @@ struct WizardView: View {
                 importMessage = nil
                 importedTargets.removeAll()
                 syncFromStore(preserveTypedAccount: true)
-                refreshModeStepState()
+                refreshFinishStepState()
             } else {
                 importError = "后台服务还没确认恢复，可再试一次撤销。"
             }
@@ -1183,18 +1057,11 @@ struct WizardView: View {
         step = 2
     }
 
-    private func refreshModeStepState() {
+    private func refreshFinishStepState() {
         settings = ProfileStore.loadAppSettings()
         dropProtection = settings.isDropProtectionOn
         loginItemOn = SMAppService.mainApp.status == .enabled
         certificates = CertificateRelay.loginCandidates()
-        localLanEnabled = CiscoProfiles.localLanAccessEnabled()
-        if !userPickedMode {
-            selectedMode = WizardLogic.recommendedMode(
-                hasSplitFeatures: WizardLogic.hasSplitFeatures(settings),
-                splitProblem: LoginCertificate.problem(settings.clientCertificate, certificates)
-            )
-        }
     }
 
     private func setLoginItem(_ on: Bool) {
@@ -1216,12 +1083,10 @@ struct WizardView: View {
     private func finishWizard(connect: Bool) {
         if preview != nil { onDone(); return }
         finishing = true
-        ActionDispatcher.ui("mode.set", ["mode": selectedMode]) { _ in
-            ActionDispatcher.uiConfig("local.wizard_completed", true) { _ in
-                if connect { ActionDispatcher.ui("connect") }
-                finishing = false
-                onDone()
-            }
+        ActionDispatcher.uiConfig("local.wizard_completed", true) { _ in
+            if connect { ActionDispatcher.ui("connect") }
+            finishing = false
+            onDone()
         }
     }
 }
@@ -1276,7 +1141,7 @@ private struct WizardButtonProbe: ViewModifier {
                 let frame = proxy.frame(in: .named("wizard"))
                 Color.clear
                     .onAppear { hook(title, enabled, frame) }
-                    .onChange(of: frame) { hook(title, enabled, $0) }
+                    .onChange(of: frame) { hook(title, enabled, $1) }
             })
         } else {
             content

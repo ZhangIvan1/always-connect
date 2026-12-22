@@ -11,8 +11,7 @@ struct DirectSite: Codable, Equatable, Identifiable {
     var id: String { name + "|" + domains.joined(separator: ",") }
 }
 
-/// The list's helpers (DESIGN.md §26.5, §26.12). Only the own connection
-/// (按网站分流 on) uses it; under Cisco the company's split list decides.
+/// The list's helpers (DESIGN.md §26.5, §26.12).
 enum DirectSites {
     /// The list as stored, or (first time) the user's own names from the
     /// old page. The old ready-made groups are not carried over (user,
@@ -141,7 +140,7 @@ extension DirectSites {
 }
 
 extension AppSettings {
-    /// The rules the own connection's DNS forwarder gets: names, site
+    /// The rules the DNS forwarder gets: names, site
     /// lists and geoip expanded (§26.13) by the Rust core into one
     /// newline-joined text (§66.30). Static networks carry their own tag
     /// for the pre-login firewall. The proxies'

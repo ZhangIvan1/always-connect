@@ -90,19 +90,13 @@ final class HelperClient {
     var showsConnected: Bool { state == .connected }
     var connectedSince: Date? = Date(timeIntervalSince1970: 0)
     var networkHeld = true
-    var usesCisco = true
     var proxyOnlyRunning = true
     var dropHistory = [DropRecord(droppedAt: Date(timeIntervalSince1970: 0),
         recoveredAt: Date(timeIntervalSince1970: 60), outcome: .failed, retries: 2,
         approvals: 1, engine: "ENGINE_CANARY", failureReason: "HISTORY_CANARY USER_CANARY 203.0.113.73")]
-    func ciscoTimelineForDiagnostics(_ done: @escaping (String) -> Void) { done("") }
     func fetchEgressJSON(_ done: @escaping (String?) -> Void) { done(nil) }
     func fetchSplitStatusForDiagnostics(_ done: @escaping (String?) -> Void) { done(nil) }
     func fetchObservability(_ action: String, completion: @escaping (String?) -> Void) { completion(nil) }
-}
-enum CiscoProfiles {
-    static func resolve(_ value: String) -> String { "" }
-    static func hostEntries() -> [String: String] { [:] }
 }
 @_silgen_name("ac_string_free") func ac_string_free(_ value: UnsafeMutablePointer<CChar>?)
 
@@ -158,29 +152,15 @@ enum CiscoProfiles {
             LeakCheckItem(id: "connection.lan", item: "访问本地路由器", passed: false, informational: true, detail: ""),
         ]
 
-        CiscoEngine.cliPath = CommandLine.arguments[1]
-        CiscoEngine.physicalAvailability = { true }
-        CiscoEngine.monitorInterval = 60
-        let engine = CiscoEngine()
-        engine.credentialsProvider = { .init(entry: profile.server, username: "USER_CANARY", password: "PASSWORD_CANARY") }
-        var got = false
-        engine.onProtectionRequest = { _, _, _, done in done(true) }
-        engine.onState = { state, detail in
-            client.state = state
-            client.detail = detail
-            if detail.contains("RAW_CANARY") { got = true }
+        client.state = .authenticating
+        client.detail = "RAW_CANARY gateway-canary.example.com USER_CANARY 203.0.113.73 GROUP_CANARY"
+        func render(run: [LeakCheckItem]?) -> String {
+            DiagnosticsExporter.fixtureText(client, settings, profile, egressJSON, splitJSON, run)
         }
-        engine.connect()
-        let deadline = Date().addingTimeInterval(10)
-        while !got && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
-        let timeline = engine.timelineText
-        func render(_ timeline: String, run: [LeakCheckItem]?) -> String {
-            DiagnosticsExporter.fixtureText(client, settings, profile, timeline, egressJSON, splitJSON, run)
-        }
-        let exported = render(timeline, run: checkup)
-        let malformed = render(timeline + "TIMELINE_CANARY\n", run: nil)
+        let exported = render(run: checkup)
+        let unchecked = render(run: nil)
         let tokens = ["gateway-canary.example.com", "GROUP_CANARY", "USER_CANARY", "PASSWORD_CANARY", "203.0.113.73",
-            "RAW_CANARY", "HISTORY_CANARY", "ENGINE_CANARY", "TIMELINE_CANARY", "direct-canary.example.com",
+            "RAW_CANARY", "HISTORY_CANARY", "ENGINE_CANARY", "direct-canary.example.com",
             "exception-canary.example.com", "proxy-canary.example.com", "PROXY_NAME_CANARY", "PROXY_USER_CANARY",
             "PROXY_ERROR_CANARY", "doh-canary.example.com", "backup-canary.example.com", "fallback-canary.example.com",
             "internal-canary.example.com", "192.0.2.171", "192.0.2.172", "DNS_NOTICE_CANARY", "DNS_ERROR_CANARY",
@@ -190,11 +170,11 @@ enum CiscoProfiles {
             "history-canary.example", "observability-user-canary", "198.51.100.99"]
         let expected = [
             "app": ["系统：macOS", "后台服务版本：0.6.12"],
-            "connection": ["经 Cisco", "认证中", "启动自动连接：开"],
+            "connection": ["Cisco", "认证中", "启动自动连接：开"],
             "split": ["直连条目：1", "例外：1", "分流直连已暂停：是", "局域网直连：关"],
             "proxy": ["SOCKS5 0，HTTP 1，Hysteria2 1，Trojan 0", "启用 1 个", "代理 1 · Hysteria2 · 开 · 可用", "只开代理：是"],
             "egress": ["规则 1 · 开 · 有拦截", "2 台服务器出口不对"],
-            "dns": ["走公司 DNS 的本地规则：1 条", "自建连接：自定义DoH，备用：是，回落：指定 DNS；当前：备用",
+            "dns": ["走公司 DNS 的本地规则：1 条", "Cisco：自定义DoH，备用：是，回落：指定 DNS；当前：备用",
                     "最近错误：证书错误", "代理 1：自定义普通 DNS", "代理 2：使用线路默认 DNS",
                     "近期全失败：是，最近错误：未知", "出口保护规则 1：自定义普通 DNS"],
             "routing.changes": ["分流规则改变，DNS 刷新已执行，关闭 2 条，未关闭 1 条，通知 UDP 0 条"],
@@ -204,7 +184,7 @@ enum CiscoProfiles {
             "checkup": ["connection.default_route：通过", "dns.custom：留意", "unknown：失败",
                         "connection.neighbors：留意", "connection.lan：信息"],
             "control.diagnostics": ["控制通道：可用", "最近记录的命令行修改来源：cli"],
-            "drops": ["Cisco 引擎时间线：", "request-connect", "连接重试 2 轮，等待登录确认 1 次"],
+            "drops": ["连接重试 2 轮，等待登录确认 1 次"],
             "route.ledger": ["开机标识匹配：是", "隧道默认路由：有", "直连路由条数：3", "代理路由条数：2", "待清理记录：1"],
             "network.incidents": ["router-arp-failure", "vpn-gateway", "blackhole", "resolved"],
             "events": ["gateway-unreachable", "service-started", "attempt=00000017"],
@@ -213,25 +193,20 @@ enum CiscoProfiles {
             let content = exported.components(separatedBy: "\n[\(section)] ").last?.components(separatedBy: "\n[").first ?? ""
             check("report section \(section)", exported.contains("\n[\(section)] ") && values.allSatisfy { content.contains($0) })
         }
-        check("fake CLI error delivered", got)
         check("unknown text excluded from the whole report", tokens.allSatisfy {
-            !exported.contains($0) && !malformed.contains($0)
+            !exported.contains($0) && !unchecked.contains($0)
         })
-        check("malformed timeline omitted", malformed.contains("时间线不可用或格式未知（已省略）") && !malformed.contains("request-connect"))
-        client.usesCisco = false
-        let own = render("Cisco 引擎不可用\n", run: nil)
-        check("own connection without a Cisco timeline", !own.contains("Cisco 引擎时间线"))
-        client.usesCisco = true
-        check("panel export without a checkup", malformed.contains("导出时未体检"))
-        check("obsolete report sections removed", !exported.contains("默认模式：") && !exported.contains("规则（"))
+        check("panel export without a checkup", unchecked.contains("导出时未体检"))
+        check("obsolete report sections removed", !exported.contains("默认模式：") && !exported.contains("规则（")
+            && !exported.contains("引擎时间线"))
 
         let start = Date(timeIntervalSince1970: 0)
         let end = Date(timeIntervalSince1970: 7200)
         client.dropHistory = [DropRecord(droppedAt: start, recoveredAt: end, outcome: .recovered,
-            retries: 0, approvals: 0, engine: "cisco", sleepSince: start,
+            retries: 0, approvals: 0, sleepSince: start,
             sleepDrops: 3, lastDroppedAt: end, downSeconds: 7)]
         func historyLine() -> String {
-            render(timeline, run: nil).split(separator: "\n")
+            render(run: nil).split(separator: "\n")
                 .filter { $0.hasPrefix("- ") && $0.contains("已恢复") }.joined(separator: "\n")
         }
         let shortDrop = historyLine()
@@ -252,13 +227,8 @@ enum CiscoProfiles {
         let invalid = historyLine()
         check("invalid history metadata omitted", !invalid.contains("实际掉线")
             && !invalid.contains("睡眠期间断开") && invalid.contains("睡眠期间：是"))
-        var done = false
-        engine.disconnect { done = true }
-        let stopped = Date().addingTimeInterval(10)
-        while !done && Date() < stopped { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
-        check("local fake CLI stopped", done)
-        if CommandLine.arguments.count > 2 {
-            try! exported.write(toFile: CommandLine.arguments[2], atomically: true, encoding: .utf8)
+        if CommandLine.arguments.count > 1 {
+            try! exported.write(toFile: CommandLine.arguments[1], atomically: true, encoding: .utf8)
         }
         exit(failures == 0 ? 0 : 1)
     }
@@ -275,9 +245,9 @@ def main():
         exporter.write_text(source + '''
 extension DiagnosticsExporter {
     static func fixtureText(_ manager: HelperClient, _ settings: AppSettings, _ profile: Profile,
-                            _ timeline: String, _ egress: String, _ split: String, _ checkup: [LeakCheckItem]?) -> String {
+                            _ egress: String, _ split: String, _ checkup: [LeakCheckItem]?) -> String {
         var captured = snapshot(manager: manager, settings: settings, profile: profile,
-            at: Date(timeIntervalSince1970: 480), timeline: timeline, egressJSON: egress, splitJSON: split,
+            at: Date(timeIntervalSince1970: 480), egressJSON: egress, splitJSON: split,
             certificate: ["selected": true, "daysRemaining": 15, "name": settings.clientCertificate!],
             checkup: checkup, control: ["state": "listening", "source": "cli", "extra": "CONTROL_CANARY"])
         let now = Int(Date().timeIntervalSince1970) - 60
@@ -306,25 +276,16 @@ extension DiagnosticsExporter {
 ''')
         swift = work / "Fixture.swift"
         swift.write_text(fixture)
-        cli = work / "vpn"
-        cli.write_text("""#!/bin/sh
-case "$1" in
-state) echo '>> state: Disconnected';;
--s) echo '>> error: RAW_CANARY gateway-canary.example.com USER_CANARY 203.0.113.73 GROUP_CANARY';;
-disconnect) echo '>> state: Disconnected';;
-esac
-""")
-        cli.chmod(0o700)
         executable = work / "test"
         sources = [
             "Shared/Models.swift", "Shared/PhysicalConnectivity.swift", "Shared/EgressProtection.swift", "Shared/Observability.swift",
-            "App/CiscoEngine.swift", "App/DropHistory.swift", "App/DiagnosticsRedaction.swift",
+            "App/DropHistory.swift", "App/DiagnosticsRedaction.swift",
         ]
         subprocess.run([
             "swiftc", "-O", "-parse-as-library", *(str(root / "Sources" / src) for src in sources),
             str(exporter), str(swift), str(root / "core/target/release/libalwaysconnect_core.a"), "-o", str(executable),
         ], check=True)
-        command = [str(executable), str(cli)]
+        command = [str(executable)]
         if args.sample:
             command.append(str(args.sample))
         return subprocess.run(command, timeout=45).returncode

@@ -4,9 +4,9 @@
 #   scripts/check-app-bundle.sh <AlwaysConnect.app> <arm64|x86_64>
 #
 # - every Mach-O file in the bundle is that one architecture, nothing else;
-# - lowest macOS: App, background service, gate and proxy-engine load on
-#   macOS 13 (Cisco mode); openconnect and its libraries on macOS 15
-#   (own connection, README system requirements);
+# - lowest macOS: everything in the bundle loads on macOS 15 (README system
+#   requirements), and Info.plist asks for exactly that, so that install.sh
+#   refuses an older system before it replaces anything (DESIGN.md §124);
 # - openconnect, its libraries and the gate load nothing from the build
 #   machine (Homebrew prefixes, @rpath);
 # - when this Mac can run that architecture: openconnect still uses
@@ -22,7 +22,7 @@ OC="$RES/openconnect"
 fails=0
 bad() { echo "FAIL $*" >&2; fails=$((fails + 1)); }
 
-# Version as an integer for comparison: 13.0 -> 1300, 15.0 -> 1500.
+# Version as an integer for comparison: 15.0 -> 1500.
 num() { awk -F. '{ printf "%d", $1 * 100 + $2 }' <<<"$1"; }
 # LC_BUILD_VERSION's minos, or the older LC_VERSION_MIN_MACOSX's version
 # (Rust's x86_64 binaries carry that one).
@@ -35,6 +35,10 @@ minos() {
         v && $1 == "version" { print $2; exit }'
 }
 
+limit=15.0
+floor=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$APP/Contents/Info.plist" 2>/dev/null || true)
+[ "$floor" = "$limit" ] || bad "Info.plist asks for macOS ${floor:-nothing}, expected $limit"
+
 count=0
 while IFS= read -r -d '' f; do
     file -b "$f" | grep -q 'Mach-O' || continue
@@ -42,8 +46,6 @@ while IFS= read -r -d '' f; do
     rel=${f#"$APP"/}
     archs=$(lipo -archs "$f" 2>/dev/null || echo '?')
     [ "$archs" = "$ARCH" ] || bad "$rel is $archs, expected $ARCH only"
-    limit=13.0
-    case "$rel" in Contents/Resources/openconnect/lib/*|Contents/Resources/openconnect/bin/openconnect) limit=15.0;; esac
     m=$(minos "$f")
     if [ -z "$m" ]; then
         bad "$rel has no minimum macOS"
@@ -79,4 +81,4 @@ else
 fi
 
 [ $fails -eq 0 ] || { echo "$fails problem(s) in $APP" >&2; exit 1; }
-echo "bundle checked: $count Mach-O files, all $ARCH; openconnect macOS 15+, the rest macOS 13+"
+echo "bundle checked: $count Mach-O files, all $ARCH, macOS 15+"

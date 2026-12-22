@@ -17,7 +17,7 @@ LEGACY_LINE_LIMITS = {}
 HELPER_TIMER_LIMIT = 2
 LEGACY_FFI = set()
 MANUAL_TESTS = {
-    "scripts/drop-test.sh", "scripts/own-drop-test.sh", "scripts/split-test.sh",
+    "scripts/own-drop-test.sh", "scripts/split-test.sh",
     "scripts/accept-check.sh", "scripts/soak-check.sh",
 }
 FFI_EXPORT = re.compile(

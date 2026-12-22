@@ -125,7 +125,7 @@ struct HelperMain {
     /// Usage:
     ///   AlwaysConnectHelper generate-pf --phys <if> --tun <if>
     ///       --gateway <ip[,ip...]> [--allow <cidr[,cidr...]>]
-    ///       [--connected] [--allow-dns] [--dns <ip[,ip...]>] [--direct-table]
+    ///       [--connected] [--dns <ip[,ip...]>] [--direct-table]
     /// --connected emits the connected set (physical outbound passes,
     /// DESIGN.md §17.5); without it the blocking set is emitted.
     /// Exit codes: 0 success, 1 generation rejected, 2 usage error.
@@ -136,7 +136,6 @@ struct HelperMain {
         var gateway: String?
         var allow: String?
         var connected = false
-        var allowDNS = false
         var directTable = false
         var dnsServers: String?
         while let flag = args.first {
@@ -147,10 +146,6 @@ struct HelperMain {
             }
             if flag == "--connected" {
                 connected = true
-                continue
-            }
-            if flag == "--allow-dns" {
-                allowDNS = true
                 continue
             }
             guard let value = args.first else {
@@ -181,7 +176,6 @@ struct HelperMain {
             gatewayIps: gateways,
             allowNetworks: allows,
             allowDirectEgress: connected,
-            allowDNS: allowDNS,
             localDNSServers: (dnsServers ?? "").split(separator: ",").map(String.init),
             directTable: directTable
         ) else {

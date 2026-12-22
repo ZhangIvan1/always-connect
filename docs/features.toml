@@ -45,33 +45,18 @@ tests = ["core/src/network_events.rs", "core/src/network_log.rs", "core/src/netw
 mac_proof = "L74"
 
 [[feature]]
-id = "cisco"
-title = "Cisco 连接"
-design = ["21", "64.4", "106", "120", "123"]
-settings = "账号 / 连接"
-panel = "Cisco 开关、服务器、进度与错误"
-panel_status = ["state", "stateLine", "lastError", "loginProtectionNotice"]
-checkup = ["connection.tunnel", "connection.gateway", "dns.cisco", "probe.ipv6"]
-diagnostics_bundle = ["connection", "drops"]
-share = "cisco / general.auto_connect_on_launch"
-uninstall = "停止本项目的 Cisco 会话并清除本项目的账号偏好和钥匙串"
-cli = ["connect", "connections", "disconnect", "server.select", "server.switch"]
-tests = ["scripts/cisco-engine-test.sh", "scripts/cisco-traffic-test.sh", "scripts/on-demand-test.sh", "scripts/session-test.sh", "core/src/protected_login.rs", "scripts/vm-tests/cisco_start_cases.py"]
-mac_proof = "H1"
-
-[[feature]]
 id = "own-connection"
-title = "自建连接与证书转接"
-design = ["23", "26", "45", "91", "102.3", "102.4", "104", "105.1", "114", "115", "116", "120", "123"]
-settings = "账号页选择证书、连接页选择模式"
-panel = "连接开关、转接阶段、连接错误与组件重装提示"
+title = "Cisco 连接（自建连接与证书转接）"
+design = ["21", "23", "26", "45", "64.4", "91", "102.3", "102.4", "104", "105.1", "106", "114", "115", "116", "120", "123", "124"]
+settings = "账号页的服务器、用户名、密码与登录证书，通用页的自动连接"
+panel = "Cisco 开关、服务器、转接阶段、进度与错误、组件重装提示、从旧连接方式升级后的一次说明"
 panel_status = ["state", "stateLine", "gatewayTrustFailed", "loginProtectionNotice", "lastError"]
-checkup = ["connection.tunnel", "connection.bound_route", "certificate.expiry"]
-diagnostics_bundle = ["connection", "certificate"]
-share = "none: 连接方式留在本机，登录证书选项绑定本机钥匙串"
-uninstall = "停止引擎与转接，清除 App 证书选择和会话状态，保留系统登录证书"
-cli = ["mode.set"]
-tests = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs", "scripts/session-test.sh", "scripts/on-demand-test.sh", "core/src/on_demand/runtime.rs", "core/src/oc_engine/tests.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs", "scripts/helper-client-test.sh", "scripts/connections-ui-test.sh"]
+checkup = ["connection.tunnel", "connection.gateway", "connection.bound_route", "probe.ipv6", "certificate.expiry"]
+diagnostics_bundle = ["connection", "drops", "certificate"]
+share = "cisco / general.auto_connect_on_launch（登录证书绑定本机钥匙串，不分享）"
+uninstall = "停止引擎与转接，清除本项目的账号偏好、钥匙串、证书选择和会话状态，保留系统登录证书"
+cli = ["connect", "connections", "disconnect", "server.select", "server.switch"]
+tests = ["core/src/protected_login.rs", "core/src/cisco_client.rs", "scripts/config-share-test.sh", "scripts/install-test.sh", "scripts/vm-tests/startup_cases.py", "scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs", "scripts/session-test.sh", "scripts/on-demand-test.sh", "core/src/on_demand/runtime.rs", "core/src/oc_engine/tests.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs", "scripts/helper-client-test.sh", "scripts/connections-ui-test.sh"]
 mac_proof = "I1"
 
 [[feature]]
@@ -356,7 +341,7 @@ diagnostics_bundle = "none: 服务器名单是配置数据，诊断只描述连�
 share = "cisco.server"
 uninstall = "清除本项目的导入记录，保留 Cisco 本身的设置"
 cli = ["server.sync"]
-tests = ["scripts/config-share-test.sh", "scripts/cisco-engine-test.sh"]
+tests = ["scripts/config-share-test.sh", "scripts/connections-ui-test.sh"]
 mac_proof = "I22"
 
 [[feature]]
@@ -431,7 +416,7 @@ diagnostics_bundle = "none: 详细的流量记录留在流量页，诊断包只�
 share = "none: 当前连接和流量由本机产生，菜单栏显示属于本机偏好"
 uninstall = "关闭统计，清除偏好与 App 数据"
 cli = "traffic"
-tests = ["scripts/cisco-traffic-test.sh", "scripts/connections-test.sh", "scripts/connections-ui-test.sh"]
+tests = ["scripts/connections-test.sh", "scripts/connections-ui-test.sh"]
 mac_proof = "L78"
 
 [[feature]]
@@ -471,7 +456,7 @@ hotkeyKeyCode = "none: 本机登记的快捷键键码"
 hotkeyModifiers = "none: 本机登记的快捷键修饰键"
 hotkeyCharacters = "none: 本机登记的快捷键显示文字"
 dropProtection = "general.drop_protection"
-connectionMode = "none: 连接方式由接收者选择（§75.2）"
+connectionMode = "none: 只用于把旧连接方式的设置搬过来，现在恒为自建连接（§124）"
 clientCertificate = "none: 证书选择绑定本机钥匙串（§75.2）"
 directGroups = "none: 只用于迁移旧设置，分享迁移后的直连规则"
 directCustom = "none: 只用于迁移旧设置，分享迁移后的直连规则"

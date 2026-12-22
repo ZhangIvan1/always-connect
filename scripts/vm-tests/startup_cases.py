@@ -1,10 +1,14 @@
-"""Open the signed guest App with deliberately late startup prerequisites."""
+"""Open the signed guest App with deliberately late startup prerequisites.
+
+A login is one start of the background service's engine: its first
+`spawning openconnect (attempt 1` line. The gateway is a documentation
+address, so no login ever finishes.
+"""
 
 import base64
 import json
 import plistlib
 import re
-import shlex
 import subprocess
 import time
 from contextlib import suppress
@@ -12,8 +16,9 @@ from contextlib import suppress
 import lifecycle_cases as lifecycle
 
 
-VPN = "/opt/cisco/secureclient/bin/vpn"
-LABEL = "com.alwaysconnect.vm-tests.cisco-start"
+LABEL = "com.alwaysconnect.vm-tests.startup"
+HELPER_LOG = "/Library/Logs/AlwaysConnect/helper.log"
+ENGINE_START = "spawning openconnect (attempt 1,"
 GATEWAY = "198.51.100.9"
 ACCOUNT = "vm-fixture"
 
@@ -26,11 +31,13 @@ mode=$1
 uid=$2
 app=$3
 cli=$4
-attempts=$5
+base=$5
 helper=$6
 anchor=$7
 finish=$8
 iface=$9
+log=${10}
+mark=${11}
 paused=0
 link_cut=0
 
@@ -44,7 +51,7 @@ cleanup() {
     if [ "$link_cut" = 1 ]; then /usr/sbin/ipconfig set "$iface" DHCP || status=1; fi
     if [ "$status" -ne 0 ]; then
         as_user "$cli" --json status || true
-        /usr/bin/grep -F 'protected login' '/Library/Logs/AlwaysConnect/helper.log' | /usr/bin/tail -12 || true
+        /usr/bin/grep -E 'protected login|spawning openconnect' "$log" | /usr/bin/tail -12 || true
     fi
     as_user "$cli" disconnect >/dev/null || status=1
     printf '%s\n' "$status" > "$finish"
@@ -85,9 +92,10 @@ connecting() {
         /usr/bin/plutil -extract connection.state raw -o - - 2>/dev/null |
         /usr/bin/grep -qx connecting
 }
-started() { test -s "$attempts"; }
+logins() { echo $(( $(/usr/bin/grep -cF "$mark" "$log" || true) - base )); }
+started() { test "$(logins)" -gt 0; }
 require_no_login() {
-    if started; then echo "Cisco started before prerequisites"; return 1; fi
+    if started; then echo "The login started before prerequisites"; return 1; fi
 }
 require_no_hold() {
     if held; then echo "The suspended service changed the anchor"; return 1; fi
@@ -141,7 +149,7 @@ fi
 wait_for 38 started
 held
 /bin/sleep 5
-test "$(/usr/bin/wc -l < "$attempts" | /usr/bin/tr -d ' ')" = 1
+test "$(logins)" = 1
 held
 echo one_protected_login
 """
@@ -155,7 +163,6 @@ def _write_root(guest, path, payload):
 
 def _prepare(guest):
     lifecycle._open_app(guest)
-    guest.root("/bin/test", "!", "-e", VPN)
     route = guest.call("/sbin/route", "-n", "get", "-inet", "default", capture_output=True, timeout=8).stdout
     interface = re.search(r"^\s*interface: (en[0-9]+)$", route, re.M)
     lifecycle._require(interface, "Expected a guest physical IPv4 default route")
@@ -164,7 +171,6 @@ def _prepare(guest):
     for key, value in (
         ("general.auto_connect_on_launch", "off"),
         ("local.on_demand_enabled", "off"),
-        ("local.connection_mode", "cisco"),
         ("general.drop_protection", "on"),
         ("cisco.server", json.dumps([{"name": "VPN-A", "address": GATEWAY}])),
         ("cisco.selected", "VPN-A"),
@@ -185,40 +191,26 @@ def _prepare(guest):
     guest.root("/bin/test", "!", "-e", path)
     _write_root(guest, path, json.dumps(cache).encode())
 
-    fixture = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-cisco.XXXXXXXX",
-                         capture_output=True, timeout=8).stdout.strip()
-    lifecycle._require(re.fullmatch(r"/tmp/alwaysconnect-cisco\.[A-Za-z0-9]{8}", fixture),
-                       "Expected a private guest Cisco fixture directory")
-    attempts = f"{fixture}/attempts"
-    program = f"""#!/bin/bash
-case "${{1:-}}" in
-    -s) echo login >> {shlex.quote(attempts)}
-        printf 'VPN>   >> state: Connecting\\n  >> contacting host for login information...\\n'
-        exec /bin/sleep 60 ;;
-    *) printf 'VPN>   >> state: Disconnected\\n' ;;
-esac
-"""
-    guest.root("/bin/mkdir", "-p", VPN.rsplit("/", 1)[0])
-    _write_root(guest, VPN, program.encode())
-    guest.root("/bin/chmod", "0755", VPN)
     guest.call(guest.cli, "app", "quit", timeout=12)
     lifecycle._host().await_condition(20, "The old App did not quit before fault injection",
                                       lambda: lifecycle._app_pid(guest) is None)
-    return interface[1], attempts
+    logged = guest.root("/bin/sh", "-c", '/usr/bin/grep -cF "$1" "$2" || true', "sh", ENGINE_START, HELPER_LOG)
+    return interface[1], str(int(logged.stdout.strip() or 0))
 
 
 def _run(guest, mode, output):
     host = lifecycle._host()
-    interface, attempts = _prepare(guest)
-    private = guest.root("/usr/bin/mktemp", "-d", "/var/root/alwaysconnect-cisco.XXXXXXXX").stdout.strip()
-    lifecycle._require(re.fullmatch(r"/var/root/alwaysconnect-cisco\.[A-Za-z0-9]{8}", private),
+    interface, logged = _prepare(guest)
+    private = guest.root("/usr/bin/mktemp", "-d", "/var/root/alwaysconnect-startup.XXXXXXXX").stdout.strip()
+    lifecycle._require(re.fullmatch(r"/var/root/alwaysconnect-startup\.[A-Za-z0-9]{8}", private),
                        "Expected a private guest startup job directory")
     log, finish = f"{private}/worker.log", f"{private}/exit-code"
     plist = f"{private}/worker.plist"
     job = {
         "Label": LABEL, "RunAtLoad": True, "StandardOutPath": log, "StandardErrorPath": log,
         "ProgramArguments": ["/bin/bash", "-c", STARTUP_JOB, LABEL, mode, guest.graphical_uid(), lifecycle.APP,
-                             guest.cli, attempts, lifecycle.HELPER, host.PROTECTION_ANCHOR, finish, interface],
+                             guest.cli, logged, lifecycle.HELPER, host.PROTECTION_ANCHOR, finish, interface,
+                             HELPER_LOG, ENGINE_START],
     }
     _write_root(guest, plist, plistlib.dumps(job))
     guest.root("/bin/launchctl", "bootstrap", "system", plist)

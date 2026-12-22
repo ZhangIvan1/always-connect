@@ -164,7 +164,7 @@ impl Shared {
                 }
                 Event::AllowNetworks(n) => {
                     let networks: Vec<_> = n.iter().map(|x| x.trim().to_string())
-                        .filter(|x| crate::kill_switch::is_cidr(x)).collect();
+                        .filter(|x| network_guard::is_cidr(x)).collect();
                     let changed = c.config.allow_networks != networks;
                     c.reset_direct_retries();
                     c.config.allow_networks = networks;
@@ -196,7 +196,7 @@ impl Shared {
                         if c.split_policy.is_saturated() && c.last_error.as_deref()!=Some(SPLIT_CAPACITY_ERROR) {
                             c.last_error=Some(SPLIT_CAPACITY_ERROR.into());self.report(&c,SPLIT_CAPACITY_ERROR);
                         } else if !c.split_policy.is_saturated() && c.last_error.as_deref()==Some(SPLIT_CAPACITY_ERROR) {
-                            c.last_error=None;self.report(&c,"按网站分流已恢复");
+                            c.last_error=None;self.report(&c,"分流已恢复");
                         }
                         let ok=self.dns_observation_ready(&c,&answer.addresses);
                         if let Some(entry) = answer.entry {
@@ -410,9 +410,6 @@ impl Shared {
     /// through. With drop protection off the set goes.
     pub(super) fn take_over_held_set(self: &Arc<Self>, c: &mut Core) {
         let Some((held_by, mut inputs)) = self.guard.held() else { return };
-        if held_by == CISCO_HOLDER {
-            return;
-        }
         if !c.config.drop_protection {
             self.guard.release(None, network_guard::reason::USER);
             network_guard::log(&format!("engine start: 断线保护 off, released the set left by {held_by}"));

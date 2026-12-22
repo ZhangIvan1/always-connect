@@ -25,8 +25,8 @@ struct DNSCandidateTable: View {
     @State private var adding = false
 
     private var available: Bool {
-        route == "tunnel" ? (manager.showsConnected && manager.ownConnection)
-            : route != "unsaved" && (manager.proxyOnlyRunning || (manager.showsConnected && manager.ownConnection))
+        route == "tunnel" ? manager.showsConnected
+            : route != "unsaved" && (manager.proxyOnlyRunning || manager.showsConnected)
     }
     private var waiting: String {
         if route == "unsaved" { return "保存代理后可测" }

@@ -89,8 +89,8 @@ struct ApprovalPromptTest {
             "openconnect exited",
             "这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi",
             "网关没有这个登录组（Group），请在账号设置里清空或修改 Group",
-            "VPN 网关需要客户端证书，请在设置里选择证书或改用经 Cisco 连接",
-            "网关要求额外验证输入（如动态口令或特定登录组），自建连接暂不支持，可改用经 Cisco 连接",
+            "VPN 网关需要客户端证书，请在设置的「账号」页选择证书",
+            "网关要求额外验证输入（如动态口令或特定登录组），AlwaysConnect 暂不支持",
             "登录未通过（可能是账号密码错误，或网关要求额外验证）",
         ] {
             check(T.ownLoginSignal(detail) == .other, "failure detail closes wait: \(detail)")

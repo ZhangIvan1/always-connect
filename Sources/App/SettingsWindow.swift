@@ -4,10 +4,8 @@ import SwiftUI
 /// Owns the Settings window (UI-DESIGN.md §二主窗口).
 ///
 /// Deliberately AppKit-managed, not a SwiftUI Settings scene: the
-/// scene's programmatic openers (SettingsLink, openSettings) need
-/// macOS 14, while this app targets macOS 13. The menu-bar panel is
-/// the entry point (LSUIElement apps have no app menu), so the panel
-/// entries call show() directly. The window and its SwiftUI pages are
+/// menu-bar panel is the entry point (LSUIElement apps have no app
+/// menu), so the panel entries call show() directly. The window and its SwiftUI pages are
 /// released when it closes (§28.6: kept forever they held the App's
 /// memory up all day); the next open builds them again.
 ///
@@ -115,8 +113,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, ObservableObject {
         window.toolbar = toolbar
         window.toolbarStyle = .unified
         let hosting = NSHostingController(rootView: content)
-        // NSWindow owns contentMinSize and saved frame; prevent macOS 13–14 hosting
-        // sizing constraints from overriding them when tabs update (DESIGN §一百一十八).
+        // NSWindow owns contentMinSize and saved frame; keep the hosting
+        // controller's sizing constraints from overriding them when tabs
+        // update (DESIGN §一百一十八).
         hosting.sizingOptions = []
         window.contentViewController = hosting
         window.contentMinSize = minimumSize

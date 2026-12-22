@@ -210,6 +210,9 @@ def case_upd_03(guest, output):
     guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
                          "-a", "vm-upgrade-fixture", "-w", "synthetic-vm-upgrade-password",
                          "-T", APP_EXEC, "-T", "/usr/bin/security")
+    # Up to 0.7.23 a second connection method existed and was the default: its
+    # settings move to the own connection, whose direct list never applied (§124).
+    retired = tuple(map(int, previous_tag[1:].split("."))) < (0, 7, 24)
     fingerprint = _fixture_password_fingerprint(guest)
     _require(re.fullmatch(r"[0-9a-f]{64}", fingerprint), "The guest test keychain item could not be read")
     previous_pid = _job_pid(guest, HELPER)
@@ -224,9 +227,11 @@ def case_upd_03(guest, output):
 
     _require(read_setting("general.approval_card") is False and read_setting("split.direct.rules") == ["203.0.113.0/24"],
              "The upgrade did not preserve the selected settings")
+    _require(read_setting("local.direct_paused") is retired,
+             "The upgrade did not hand over the direct list as documented")
     _require(fingerprint == _fixture_password_fingerprint(guest), "The upgrade changed the test keychain item")
     _require(_status(guest)["helper"]["matches_bundle"], "The refused downgrade changed the matching service")
-    observed.update(previous=previous_tag[1:], settings_preserved=True, keychain_preserved=True, downgrade_refused=True)
+    observed.update(previous=previous_tag[1:], settings_preserved=True, connection_moved=retired, keychain_preserved=True, downgrade_refused=True)
     host.batch.write_report(output / "service-observation.json", observed)
     return {**observed, "public_https_status": _https(guest)}
 

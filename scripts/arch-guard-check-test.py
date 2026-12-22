@@ -84,7 +84,7 @@ class ArchitectureGuardTest(unittest.TestCase):
         self.put(".github/workflows/ci.yml", WORKFLOW)
         self.put("scripts/local-checks.sh", LOCAL)
         self.put("scripts/build-local.sh", 'work=$(mktemp -d /tmp/alwaysconnect-build.XXXXXX)\n')
-        scripts = ["linux-test.py", "extra-test.rb", "mac-test.sh", "second-test.sh", "drop-test.sh", "vm-tests/host.py"]
+        scripts = ["linux-test.py", "extra-test.rb", "mac-test.sh", "second-test.sh", "own-drop-test.sh", "vm-tests/host.py"]
         for script in scripts:
             self.put(f"scripts/{script}", "")
         self.register(*scripts)

@@ -29,7 +29,7 @@ extension HelperClient {
         setupOnDemandDisconnection()
         onDemand.disconnect = { [weak self] in
             self?.awaitingRestartRecovery = false
-            self?.protection.invalidate(.onDemandStop)
+            self?.sessions.invalidate(.onDemandStop)
             self?.onDemandDisconnect.begin()
         }
         onDemand.holdLaunch()
@@ -68,8 +68,7 @@ extension HelperClient {
                 onLocalStopped: localStopped,
                 isCurrent: { [weak self] in self?.onDemandDisconnect.isCurrent(token) == true })
         }
-        onDemandDisconnect.usesCisco = { [weak self] in self?.usesCisco == true }
-        onDemandDisconnect.verifyIdle = { [weak self] timeout, done in self?.verifyOnDemandIdle(timeout: timeout, done) }
+        onDemandDisconnect.verifyIdle = { [weak self] done in self?.verifyOnDemandIdle(done) }
         onDemandDisconnect.needsAttention = { [weak self] in self?.helperUnresponsive = true }
         onDemandDisconnect.restartRecovery = { [weak self] active in
             self?.scheduleRestartRecovery(wasActive: active)
@@ -82,24 +81,10 @@ extension HelperClient {
 
     /// Report raw observations. Rust checks the generation, deadline and idle conditions.
     /// Both RPCs use one proxy, fencing the preceding disconnect on the service queue.
-    private func verifyOnDemandIdle(timeout: TimeInterval, _ done: @escaping (Int, Bool, String?) -> Void) {
+    private func verifyOnDemandIdle(_ done: @escaping (Int, Bool) -> Void) {
         ensureConnection { proxy in
             proxy.getStatus { code, _ in
-                proxy.getNetworkHeld { held in
-                    DispatchQueue.main.async {
-                        // Keep all reducer calls and App state reads on the main queue.
-                        // Only the bounded CLI I/O itself runs on the utility queue.
-                        if self.usesCisco {
-                            DispatchQueue.global(qos: .utility).async {
-                                let result = CiscoEngine.run(["state"], timeout: timeout)
-                                let state = result.status == 0 ? CiscoEngine.parseState(result.output) : "Unknown"
-                                DispatchQueue.main.async { done(code, held, state) }
-                            }
-                        } else {
-                            done(code, held, nil)
-                        }
-                    }
-                }
+                proxy.getNetworkHeld { held in DispatchQueue.main.async { done(code, held) } }
             }
         }
     }

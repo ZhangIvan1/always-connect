@@ -107,16 +107,14 @@ final class Daemon {
         answers = []
         c.resolveGatewayIPv4("198.51.100.8") { answers.append($0) }
         precondition(answers == [["198.51.100.8"]], "numeric gateway needs no DNS or new service method")
-        if #available(macOS 15.0, *) {
-            let relay = Relay()
-            let known = try relay.prepare(known: ["198.51.100.9"], resolved: [])
-            precondition(known.gatewayIp == "198.51.100.9" && Relay.dnsCalls == 0)
-            let fresh = try relay.prepare(resolved: ["198.51.100.8"])
-            precondition(fresh.gatewayIp == "198.51.100.8" && Relay.dnsCalls == 0)
-            do { _ = try relay.prepare(resolved: []); fatalError("empty bootstrap cannot use system DNS") }
-            catch Relay.RelayError.unresolved { }
-            precondition(Relay.dnsCalls == 0)
-        }
+        let relay = Relay()
+        let known = try relay.prepare(known: ["198.51.100.9"], resolved: [])
+        precondition(known.gatewayIp == "198.51.100.9" && Relay.dnsCalls == 0)
+        let fresh = try relay.prepare(resolved: ["198.51.100.8"])
+        precondition(fresh.gatewayIp == "198.51.100.8" && Relay.dnsCalls == 0)
+        do { _ = try relay.prepare(resolved: []); fatalError("empty bootstrap cannot use system DNS") }
+        catch Relay.RelayError.unresolved { }
+        precondition(Relay.dnsCalls == 0)
         print("PASS gateway XPC match gate, 3-second timeout, duplicate/late reply and fresh-unheld-only system bootstrap, protected/unknown no fallback (substituted wiring)")
     }
 }

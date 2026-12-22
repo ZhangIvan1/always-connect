@@ -21,8 +21,7 @@ struct DropRecord: Codable, Equatable, Identifiable {
     /// When the episode ended (the name predates failed episodes).
     var recoveredAt: Date
     var outcome: Outcome?
-    /// Connection attempts started during the episode (Cisco engine / Helper
-    /// openconnect engine episodeRetries). 0 = the session came back
+    /// Connection attempts started during the episode. 0 = the session came back
     /// by itself; nil = old record.
     var retries: Int?
     /// Times the App entered its approval-wait state during the episode.
@@ -106,11 +105,8 @@ extension DropRecord {
     }
 
     var engineLabel: String? {
-        switch engine {
-        case "cisco": return "经 Cisco"
-        case "own": return "自建连接"
-        default: return nil
-        }
+        // Records of the connection method removed in §124; there is one way now.
+        engine == "cisco" ? "旧连接方式" : nil
     }
 
     /// One sentence: how long it was down, how many connection attempts, how it
@@ -295,7 +291,7 @@ struct DropEpisodeTracker {
         }
     }
 
-    /// The live retry count arrived (asynchronously for the own connection).
+    /// The live retry count arrived (asynchronously).
     mutating func noteRetries(_ retries: Int) {
         guard var current = episode else { return }
         current.retries = max(current.retries, retries)

@@ -121,6 +121,6 @@ struct CacheTest {
 }
 SWIFT
 
-swiftc -O -target "$(uname -m)-apple-macos13.0" -parse-as-library \
+swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
     "$WORK/HelperMatchCache.swift" "$WORK/CacheTest.swift" -o "$WORK/test"
 "$WORK/test" "$WORK"

@@ -12,8 +12,8 @@ const CUTOFF: Duration = Duration::from_secs(1);
 fn a_ticket_from_another_daemon_cannot_finish_the_current_lookup() {
     let old = Fixture::new();
     let current = Fixture::new();
-    let previous = old.arm(CISCO_HOLDER, CUTOFF);
-    let active = current.arm(CISCO_HOLDER, CUTOFF);
+    let previous = old.arm_new(CUTOFF);
+    let active = current.arm_new(CUTOFF);
     assert_ne!(previous, 0);
     assert_ne!(active, 0);
     assert!(current.finish(previous).is_err());
@@ -101,9 +101,13 @@ esac
             holder,
             "en0",
             443,
-            holder == CISCO_HOLDER,
             uptime_ns().unwrap() + u64::try_from(window.as_nanos()).unwrap(),
         )
+    }
+
+    /// The ticket of a new engine, as each login makes one.
+    fn arm_new(&self, window: Duration) -> u64 {
+        self.arm(&self.guard.new_own_holder(), window)
     }
 
     fn finish(&self, token: u64) -> Result<(), String> {
@@ -181,7 +185,7 @@ fn finish_blocks_and_clears_old_state_before_admitting_the_candidate() {
 #[test]
 fn deadline_blocks_without_the_app_and_late_candidates_cannot_widen_it() {
     let fixture = Fixture::new();
-    let token = fixture.arm(CISCO_HOLDER, CUTOFF);
+    let token = fixture.arm_new(CUTOFF);
     assert_ne!(token, 0);
     fixture.guard.owner_lost(false);
     fixture.until(|| {
@@ -196,7 +200,7 @@ fn deadline_blocks_without_the_app_and_late_candidates_cannot_widen_it() {
 #[test]
 fn failed_preparation_completes_with_verified_empty_rules() {
     let fixture = Fixture::new();
-    let token = fixture.arm(CISCO_HOLDER, Duration::from_secs(3));
+    let token = fixture.arm_new(Duration::from_secs(3));
     assert_ne!(token, 0);
     assert_eq!(
         fixture.guard.finish_login_deadline(token, Vec::new()),
@@ -251,7 +255,7 @@ fn rule_install_timeout_is_bounded_and_a_later_recovery_can_rearm() {
     // Enabling PF can use the first attempt's entire load budget.
     fixture.write("stall-first-enable", "");
     fixture.write("stall-load", "");
-    let token = fixture.arm(CISCO_HOLDER, CUTOFF);
+    let token = fixture.arm_new(CUTOFF);
     assert_ne!(token, 0);
     fixture.until(|| !fixture.guard.has_pending_login_deadline());
     assert_eq!(
@@ -269,17 +273,17 @@ fn rule_install_timeout_is_bounded_and_a_later_recovery_can_rearm() {
     assert_eq!(load_attempts, 3);
     assert!(child_timed_out, "pfctl never reached the subprocess timeout");
     assert_eq!(fixture.read("rules"), "");
-    assert_eq!(fixture.arm(CISCO_HOLDER, Duration::from_secs(3)), 0);
+    assert_eq!(fixture.arm_new(Duration::from_secs(3)), 0);
     fixture.guard.release(None, reason::USER);
     fs::remove_file(fixture.dir.join("stall-load")).unwrap();
-    assert_ne!(fixture.arm(CISCO_HOLDER, Duration::from_secs(3)), 0);
+    assert_ne!(fixture.arm_new(Duration::from_secs(3)), 0);
 }
 
 #[test]
 fn failed_load_can_retry_but_never_reopens_preparation() {
     let fixture = Fixture::new();
     fixture.write("reject-next-load", "");
-    let token = fixture.arm(CISCO_HOLDER, CUTOFF);
+    let token = fixture.arm_new(CUTOFF);
     assert_ne!(token, 0);
     fixture.until(|| {
         fixture.guard.login_deadline_status(token) == LoginDeadlineStatus::TimedOutBlocked
@@ -292,7 +296,7 @@ fn failed_load_can_retry_but_never_reopens_preparation() {
 fn candidate_readback_failure_restores_the_verified_empty_block() {
     let fixture = Fixture::new();
     fixture.write("reject-carrier-readback", "");
-    let token = fixture.arm(CISCO_HOLDER, Duration::from_secs(3));
+    let token = fixture.arm_new(Duration::from_secs(3));
     assert_ne!(token, 0);
     assert!(fixture.finish(token).unwrap_err().contains("规则未确认"));
     fixture.assert_empty_block();
@@ -308,33 +312,37 @@ fn candidate_readback_failure_restores_the_verified_empty_block() {
 #[test]
 fn only_a_current_direct_generation_can_arm() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.arm(CISCO_HOLDER, Duration::from_secs(4)), 0);
-    assert_eq!(fixture.arm(CISCO_HOLDER, Duration::ZERO), 0);
     assert_eq!(fixture.arm("own:0", CUTOFF), 0);
+    let holder = fixture.guard.new_own_holder();
+    assert_eq!(fixture.arm(&holder, Duration::from_secs(4)), 0);
+    assert_eq!(fixture.arm(&holder, Duration::ZERO), 0);
+    for stale in ["own:0", "own:9", "cisco", ""] {
+        assert_eq!(fixture.arm(stale, CUTOFF), 0, "{stale}");
+    }
     fixture.write("rules", "block drop out quick all\n");
-    assert_eq!(fixture.arm(CISCO_HOLDER, CUTOFF), 0);
+    assert_eq!(fixture.arm(&holder, CUTOFF), 0);
     fixture.write("rules", "");
     fixture.write("children", "com.apple/300.AlwaysConnect/old\n");
-    assert_eq!(fixture.arm(CISCO_HOLDER, CUTOFF), 0);
+    assert_eq!(fixture.arm(&holder, CUTOFF), 0);
     fixture.write("children", "");
     fixture.write("unreadable", "");
-    assert_eq!(fixture.arm(CISCO_HOLDER, CUTOFF), 0);
+    assert_eq!(fixture.arm(&holder, CUTOFF), 0);
     fs::remove_file(fixture.dir.join("unreadable")).unwrap();
     fixture.write("guard.json", "corrupt record");
-    assert_eq!(fixture.arm(CISCO_HOLDER, CUTOFF), 0);
+    assert_eq!(fixture.arm(&holder, CUTOFF), 0);
     fs::remove_file(fixture.dir.join("guard.json")).unwrap();
-    let holder = fixture.guard.new_own_holder();
     fixture.guard.own_engine_started(&holder);
-    assert_eq!(fixture.arm(CISCO_HOLDER, CUTOFF), 0);
+    assert_eq!(fixture.arm(&holder, CUTOFF), 0);
     fixture.guard.own_engine_finished(&holder);
     assert_ne!(fixture.arm(&holder, Duration::from_secs(3)), 0);
-    assert_eq!(fixture.arm(CISCO_HOLDER, CUTOFF), 0);
+    assert_eq!(fixture.arm(&holder, CUTOFF), 0);
 }
 
 #[test]
 fn restore_cancel_and_supersede_retire_only_the_matching_deadline() {
     let fixture = Fixture::new();
-    let first = fixture.arm(CISCO_HOLDER, CUTOFF);
+    let old = fixture.guard.new_own_holder();
+    let first = fixture.arm(&old, CUTOFF);
     assert_ne!(first, 0);
     fixture.guard.supersede_own_holders();
     let holder = fixture.guard.new_own_holder();
@@ -342,13 +350,13 @@ fn restore_cancel_and_supersede_retire_only_the_matching_deadline() {
     assert_ne!(next, 0);
     assert_ne!(next, first);
     fixture.guard.cancel_login_deadline(first);
-    fixture.guard.release(Some(CISCO_HOLDER), reason::USER);
+    fixture.guard.release(Some(&old), reason::USER);
     assert_eq!(
         fixture.guard.login_deadline_status(next),
         LoginDeadlineStatus::Pending
     );
     fixture.guard.cancel_login_deadline(next);
-    let last = fixture.arm(CISCO_HOLDER, CUTOFF);
+    let last = fixture.arm(&holder, CUTOFF);
     assert_ne!(last, 0);
     fixture.guard.release(None, reason::USER);
     let until = Instant::now() + CUTOFF;

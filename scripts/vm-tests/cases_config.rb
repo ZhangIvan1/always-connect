@@ -26,7 +26,7 @@ def cfg_case_seed(scratch)
   settings = snapshot.fetch('settings')
   proxy_ids = Array.new(2) { SecureRandom.uuid.upcase }
   settings.merge!(
-    'connectionMode' => 'cisco', 'dropProtection' => true, 'autoLAN' => true,
+    'dropProtection' => true, 'autoLAN' => true,
     'approvalCard' => true, 'siteListsAutoUpdate' => false,
     'notificationAggregation' => true, 'globalHotkeyEnabled' => false,
     'onDemandEnabled' => false, 'onDemandRules' => [],
@@ -73,7 +73,6 @@ def cfg_case_edits(proxy_ids)
     'general.auto_connect_on_launch' => true,
     'general.approval_card' => false,
     'general.site_lists_auto_update' => true,
-    'local.connection_mode' => 'own',
     'local.direct_paused' => false,
     'local.proxies_paused' => false,
     'local.split_direct' => true,

@@ -13,7 +13,7 @@ private func traffic_string_free(_ s: UnsafeMutablePointer<CChar>?)
 /// forwarder saw it), and whether it goes through the VPN or out the
 /// local network, with the reason. Same program + address + way are one
 /// row with a count, so a browser's dozen sockets read as one line.
-/// With 按网站分流 on, a row going through the VPN can be put on the
+/// A row going through the VPN can be put on the
 /// "不走 VPN" list in one click (§四十四). Speeds per row and for the two
 /// ways come from the Rust core while the page is open (§四十五).
 struct ConnectionsPage: View {
@@ -213,9 +213,7 @@ struct ConnectionsPage: View {
                 }
             }
             Text("只列正在通信的连接，每 5 秒刷新，速度是这 5 秒的平均；点「速度」标题按速度排。"
-                 + (manager.ownConnection ? "行尾的「加直连」「操作」把网站加进名单或出口保护。"
-                    : manager.usesCisco ? "经 Cisco 时走向由公司的名单决定；打开按网站分流后可一键加直连。"
-                    : "打开按网站分流后可一键加直连。"))
+                 + "行尾的「加直连」「操作」把网站加进名单或出口保护。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -230,8 +228,8 @@ struct ConnectionsPage: View {
             refreshEgressState()
             refresh()
         }
-        .onChange(of: settingsWindow.vpnConnectionsRequested) { _ in consumeVPNFilter() }
-        .onChange(of: preview) { if let sample = $0 { update(sample) } }
+        .onChange(of: settingsWindow.vpnConnectionsRequested) { consumeVPNFilter() }
+        .onChange(of: preview) { if let sample = $1 { update(sample) } }
         .onReceive(timer) { _ in if preview == nil && egressVisible { refresh(); refreshEgressState() } }
         .onDisappear {
             egressVisible = false
@@ -288,18 +286,17 @@ struct ConnectionsPage: View {
 
     /// The end of the reason cell: "加直连" on a VPN row, "已加入" when the list
     /// already covers it (it moves once the program reconnects), "移除"
-    /// on a row the list sends direct. Nothing when the split is off:
-    /// then Cisco and the company's list decide (§四十四).
+    /// on a row the list sends direct (§四十四).
     private func action(_ row: Row) -> some View {
         let bypass = DirectSites.covering(sites, host: row.host, address: row.remote)
-        let directChoices = manager.ownConnection && row.via == "vpn" && bypass == nil
+        let directChoices = row.via == "vpn" && bypass == nil
             ? DirectSites.choices(host: row.host, address: row.remote) : []
         // Exit protection is by site (§66.25): a VPN row with a name can be added.
         let site = row.host.flatMap { DirectSites.clean(DirectSites.site(of: $0)) }
         let owner = protecting(row)
-        let protectable = row.via == "vpn" && !manager.usesCisco && manager.protectsDrops && (site != nil || owner != nil)
+        let protectable = row.via == "vpn" && manager.protectsDrops && (site != nil || owner != nil)
         return Group {
-            if row.via == "direct", let bypass, manager.ownConnection {
+            if row.via == "direct", let bypass {
                 Menu("移除") { Button("从不走 Cisco 的名单删除 \(bypass)") { remove(bypass) } }
             } else if !directChoices.isEmpty || protectable {
                 Menu(protectable ? "操作" : "加直连") {
@@ -329,7 +326,7 @@ struct ConnectionsPage: View {
                         }
                     }
                 }
-            } else if bypass != nil && row.via == "vpn" && manager.ownConnection {
+            } else if bypass != nil && row.via == "vpn" {
                 Text("已加入").help("已在不走 Cisco 的名单里")
             }
         }

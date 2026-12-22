@@ -10,11 +10,10 @@ extension HelperClient {
         guard profile.server != target else { return }
         profile.server = target
         ProfileStore.saveProfile(profile)
-        protection.invalidate(.serverChanged)
+        sessions.invalidate(.serverChanged)
         let retryWasPending = protectedLoginRetryPending
         cancelProtectedLoginRetry()
         resetGatewayPreparation()
-        ciscoLoginEntryOverride = nil
         if !loginIntentActive { prepareGatewayWhileDirect() }
         if (pendingProtectedStart != nil || retryWasPending) && loginIntentActive && state == .disconnected {
             pendingProtectedStart = nil
@@ -32,7 +31,7 @@ extension HelperClient {
             guard let self, !self.endingApp, !self.resettingNetwork,
                   self.onDemand.permitsConnection(),
                   ProfileStore.loadProfile().server == target else { return }
-            if self.usesCisco || (self.state == .disconnected && !self.networkHeld) {
+            if self.state == .disconnected && !self.networkHeld {
                 reconnect()
             } else {
                 self.whenOwnEngineStopped(timeout: 6) { [weak self] in
@@ -40,46 +39,6 @@ extension HelperClient {
                     reconnect()
                 }
             }
-        }
-    }
-
-    /// Cisco engine → Helper pf (DESIGN.md §二十一). A missing or old
-    /// Helper means no kill switch: say so on the panel, never hide it.
-    func setKillSwitch(_ mode: Int, tunnelIf: String, gatewayIps: [String],
-                       completion: @escaping (Bool) -> Void = { _ in }) {
-        guard let ticket = protection.request(mode) else { completion(false); return }
-        rejectedLoginHeld = false
-        var finished = false
-        func finish(_ ok: Bool) {
-            guard !finished else { return }
-            finished = true
-            completion(ok)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-            guard !finished else { return }
-            if self.protection.isCurrent(ticket) { self.pfWarning = "后台服务未响应，拦截尚未确认" }
-            finish(false)
-        }
-        ensureConnection { proxy in
-            let matches = HelperInstaller.installedHelperMatchesBundle
-            let apply = {
-                guard !finished, self.protection.claim(ticket) else { finish(false); return }
-                let enabled = ProfileStore.loadAppSettings().isDropProtectionOn
-                let requested = enabled && self.onDemand.permitsConnection() && self.usesCisco ? mode : 0
-                proxy.setKillSwitch(requested, tunnelIf: tunnelIf, gatewayIps: gatewayIps) { ok, message in
-                    DispatchQueue.main.async {
-                        guard !finished, self.protection.isCurrent(ticket) else { finish(false); return }
-                        self.markHelperReachable()
-                        self.pfWarning = ok || !self.usesCisco ? nil : message
-                        self.rejectedLoginHeld = ok && matches && enabled && requested == 2 && self.usesCisco
-                        // A legacy session can retain its previous kill switch. A new
-                        // protected login requires a matching service and verified rule set.
-                        finish(ok && (!enabled || (matches && requested == mode)))
-                    }
-                }
-            }
-            if matches { apply() }
-            else { proxy.getStatus { _, _ in DispatchQueue.main.async(execute: apply) } }
         }
     }
 
@@ -118,7 +77,7 @@ extension HelperClient {
     /// A login with the network closed for it, still waiting for the engine.
     private var loginAwaitsEngine: Bool {
         state == .disconnected && loginIntentActive && networkHeld && pendingProtectedStart == nil
-            && !endingApp && !resettingNetwork && !gatewayTrustFailed && !usesCisco
+            && !endingApp && !resettingNetwork && !gatewayTrustFailed
     }
 
     private func loginStepFailed(_ reason: String, kind: Observability.Detail) {
@@ -132,15 +91,15 @@ extension HelperClient {
     private func connect(server: String, group: String, username: String, password: String, session: UInt64,
                          onAccepted: (() -> Void)? = nil, onRefused: (() -> Void)? = nil) {
         guard onDemand.permitsConnection() else { return }
-        guard protection.isSessionCurrent(session) else { return }
+        guard sessions.isCurrent(session) else { return }
         autoStopNotice = nil
         ensureConnection { proxy in
-            guard self.protection.isSessionCurrent(session), self.onDemand.permitsConnection() else { return }
+            guard self.sessions.isCurrent(session), self.onDemand.permitsConnection() else { return }
             proxy.connect(
                 server: server, group: group, username: username, password: password
             ) { [weak self] accepted in
                 DispatchQueue.main.async {
-                    guard self?.protection.isSessionCurrent(session) == true else { return }
+                    guard self?.sessions.isCurrent(session) == true else { return }
                     if !accepted {
                         self?.lastError = "Helper 未接受连接请求"
                         onRefused?()
@@ -191,8 +150,7 @@ extension HelperClient {
     }
 
     func updateHoldReminder() {
-        let paused = (state == .reconnecting && (usesCisco ? protectsDrops : networkHeld))
-            || (state == .disconnected && networkHeld)
+        let paused = (state == .reconnecting || state == .disconnected) && networkHeld
         if !paused {
             holdReminder?.invalidate()
             holdReminder = nil
@@ -224,7 +182,7 @@ extension HelperClient {
 
     func disconnectByUser() {
         cancelProtectedLoginRetry()
-        protection.invalidate(.manualStop)
+        sessions.invalidate(.manualStop)
         onDemand.userStop()
     }
 
@@ -240,59 +198,11 @@ extension HelperClient {
         preparingEngine = false
         loginIntentActive = false
         resetGatewayPreparation()
-        ciscoLoginEntryOverride = nil
         gatewayTrustFailed = false
         rejectedLoginHeld = false
         loginProtectionNotice = nil
-        let protectionSession = protection.invalidate(.disconnect)
+        sessions.invalidate(.disconnect)
         dropTracker.noteUserStop()
-        if let cisco {
-            // Network first: "断开 VPN，恢复直连网络" must restore the
-            // direct network at once, not after Cisco has wound down a
-            // login that may still be trying (DESIGN.md §21.10).
-            pfWarning = nil
-            oldStateNotice = nil
-            watchRestore(managed: onLocalStopped != nil, isCurrent: isCurrent) { answered in
-                ensureConnection { proxy in
-                    proxy.disconnect {
-                        answered()
-                        DispatchQueue.main.async { self.refreshHeld() }
-                    }
-                }
-            }
-            cisco.disconnect { [weak self] in
-                guard let self, isCurrent() else { return }
-                // A superseding start/mode change owns protection now. Still report
-                // local stop completion so the separate disconnect reducer can settle.
-                guard self.protection.isSessionCurrent(protectionSession) else {
-                    onLocalStopped?()
-                    completion?()
-                    return
-                }
-                // Unload again in case the engine re-armed in between. But
-                // if the user has meanwhile switched to the own connection
-                // (按网站分流 on), a full disconnect would stop the session
-                // that just started (2026-11-06, user report): only the
-                // Cisco kill switch goes then.
-                self.ensureConnection { proxy in
-                    if self.usesCisco {
-                        proxy.disconnect {
-                            DispatchQueue.main.async {
-                                guard isCurrent() else { return }
-                                self.refreshHeld()
-                                completion?()
-                            }
-                        }
-                    } else {
-                        proxy.setKillSwitch(0, tunnelIf: "", gatewayIps: []) { _, _ in
-                            DispatchQueue.main.async { completion?() }
-                        }
-                    }
-                    onLocalStopped?()
-                }
-            }
-            return
-        }
         let relay = takeRelay()
         if keepRelayForLogout {
             if onLocalStopped != nil { retire(relay) }
@@ -317,18 +227,17 @@ extension HelperClient {
         onLocalStopped?()
     }
 
-    /// Own connection only (§26.11): connected but nothing gets through
+    /// §26.11: connected but nothing gets through
     /// for 30 s within the first two minutes -> VPN off, direct network
     /// back, and the panel and a notification say so. The user is never
     /// left to rescue the network by hand.
     func startConnectionCheck() {
         guard ProfileStore.loadAppSettings().egressProtection?.isActive != true else { return }
         connectionCheck.start { [weak self] in
-            guard let self, self.state == .connected, !self.usesCisco,
-                  !self.gatewayTrustFailed,
+            guard let self, self.state == .connected, !self.gatewayTrustFailed,
                   ProfileStore.loadAppSettings().egressProtection?.isActive != true else { return }
-            self.autoStopNotice = "自建连接连上后 30 秒都上不了网，已自动断开并恢复直连。"
-                + "可以先在设置里改用「经 Cisco」连接。"
+            self.autoStopNotice = "Cisco 连上后 30 秒都上不了网，已自动断开并恢复直连。"
+                + "可以换一个服务器再连，或到设置的「诊断」页运行体检。"
             self.disconnect()
             Notifier.shared.notifyOwnConnectionUnusable()
         }
@@ -359,31 +268,9 @@ extension HelperClient {
         return current
     }
 
-    /// Switch between Cisco and the own connection. The session, if
-    /// any, is disconnected with the engine that runs it.
-    func setConnectionMode(own: Bool) {
-        guard own != ownConnection else { return }
-        if switchIsOn { disconnect() }
-        protection.invalidate(.modeChanged)
-        resetGatewayPreparation()
-        ciscoLoginEntryOverride = nil
-        var settings = ProfileStore.loadAppSettings()
-        settings.connectionMode = own ? "own" : "cisco"
-        ProfileStore.saveAppSettings(settings)
-        ownConnection = own
-        gatewayTrustFailed = false
-        rejectedLoginHeld = false
-        pfWarning = nil
-        oldStateNotice = nil
-        splitActivity = nil
-        prepareGatewayWhileDirect()
-        syncProxyOnly()
-    }
-
     /// The panel or the General page flipped drop protection: apply it
-    /// to the live session at once. Cisco: re-send the current kill
-    /// switch, which the setting now maps to the real mode or to off.
-    /// Own connection: tell the background service (§26.19).
+    /// to the live session at once by telling the background service
+    /// (§26.19).
     func dropProtectionChanged() {
         if AppRole.isSettings { SettingsLink.shared.send("dropProtectionChanged"); return }
         resetGatewayPreparation()
@@ -393,23 +280,13 @@ extension HelperClient {
             rejectedLoginHeld = false
             loginProtectionNotice = nil
             if state == .disconnected { loginIntentActive = false }
-        } else if loginIntentActive || state != .disconnected {
+        } else if state != .connected, loginIntentActive || state != .disconnected {
             // A previously unprotected login cannot keep running on an unverified path.
-            // Applying the common login barrier precedes either engine's next authentication.
-            if usesCisco || state != .connected {
-                _ = connectWithStoredCredentials()
-                return
-            }
+            // Applying the login barrier precedes the engine's next authentication.
+            _ = connectWithStoredCredentials()
+            return
         }
-        if usesCisco {
-            cisco?.rearm()
-            if !ProfileStore.loadAppSettings().isDropProtectionOn {
-                setKillSwitch(0, tunnelIf: "", gatewayIps: [])
-            }
-            prepareGatewayWhileDirect()
-        } else {
-            pushDropProtection { [weak self] in self?.refreshAfterDropSetting() }
-        }
+        pushDropProtection { [weak self] in self?.refreshAfterDropSetting() }
     }
 
     /// Quit = VPN off and the plain direct network (DESIGN.md §21.5):
@@ -425,7 +302,7 @@ extension HelperClient {
         watchLogin("stopped")
         // Quit = nothing of ours keeps running, the proxies included (§69.20).
         stopProxyOnly()
-        protection.invalidate(.manualStop)
+        sessions.invalidate(.manualStop)
         resetGatewayPreparation()
         if let record = dropTracker.finishForQuit() {
             appendDrop(record)
@@ -437,18 +314,6 @@ extension HelperClient {
         }
         pfWarning = nil
         oldStateNotice = nil
-        if let cisco, cisco.isManaging {
-            // A Cisco login still waiting for the phone can take its
-            // time to wind down; the network is already direct.
-            ensureConnection { proxy in proxy.disconnect {} }
-            cisco.disconnect { [weak self] in
-                guard let self else { finish(); return }
-                self.ensureConnection { proxy in
-                    proxy.disconnect { DispatchQueue.main.async { finish() } }
-                }
-            }
-            return
-        }
         let relay = takeRelay()
         ensureConnection { proxy in
             proxy.disconnect {
@@ -516,7 +381,7 @@ extension HelperClient {
             return true
         }
         if protectedLoginRetryPending { return true }
-        if let pending = pendingProtectedStart, loginIntentActive, protection.isSessionCurrent(pending) {
+        if let pending = pendingProtectedStart, loginIntentActive, sessions.isCurrent(pending) {
             return true
         }
         if !retry { cancelProtectedLoginRetry() }
@@ -526,13 +391,10 @@ extension HelperClient {
         let allowPreparation = allowLookup && (!loginIntentActive || retry) && state == .disconnected && !networkHeld && !gatewayTrustFailed
         splitWarning = nil
         loginIntentActive = true
-        let native = usesCisco
-        awaitingCiscoStart = native
-        let session = protection.startSession(usesCisco: native)
+        let session = sessions.start()
         let server = CiscoProfiles.resolve(profile.server)
         let target = GatewayAddress(server)
-        ciscoLoginEntryOverride = nil
-        startObservationAttempt(withHelper: !native || protectsDrops, gateway: target?.host)
+        startObservationAttempt(gateway: target?.host)
         guard protectsDrops else {
             resetGatewayPreparation()
             loginProtectionNotice = nil
@@ -546,7 +408,7 @@ extension HelperClient {
         }
         // The service uses the current static networks when it installs
         // the login firewall, before the relay and engine are ready.
-        if !native { pushDirectDomains() }
+        pushDirectDomains()
         pendingProtectedStart = session
         loginProtectionNotice = "正在确认登录前的网络保护"
         let status = target.map { loginPreparation.status(for: $0) }
@@ -563,7 +425,7 @@ extension HelperClient {
 
         func current() -> Bool {
             pendingProtectedStart == session && loginIntentActive && !endingApp && !resettingNetwork
-                && protection.isSessionCurrent(session) && usesCisco == native && protectsDrops
+                && sessions.isCurrent(session) && protectsDrops
                 && ProfileStore.loadProfile().server == profile.server
         }
         func protected(_ result: (Bool, [String], String)?, failure: LoginGatewayReadiness?) {
@@ -613,13 +475,10 @@ extension HelperClient {
             }
             networkHeld = true
             loginProtectionNotice = "网络已拦截，正在连接 Cisco"
-            if !native {
-                if !loginWatchRetrying { loginStepFailure = nil }
-                RelayLog.write("login: network held, preparing the relay")
-                watchLogin("held", ["retry": loginWatchRetrying])
-            }
+            if !loginWatchRetrying { loginStepFailure = nil }
+            RelayLog.write("login: network held, preparing the relay")
+            watchLogin("held", ["retry": loginWatchRetrying])
             loginWatchRetrying = false
-            self.ciscoLoginEntryOverride = native ? landingServer : nil
             let effectiveServer = landingServer ?? server
             _ = continueStoredConnection(profile, username: username, server: effectiveServer,
                                          addresses: peers, session: session)
@@ -628,7 +487,7 @@ extension HelperClient {
         typealias Opening = (ticket: UInt64, ok: Bool, peers: [String], notice: String)
         let requestServer = landingServer ?? server
         egressRPC({ proxy, done in
-            proxy.requestProtectedLogin(requestServer, cisco: native, candidate: candidate, rejected: rejected,
+            proxy.requestProtectedLogin(requestServer, candidate: candidate, rejected: rejected,
                                         allowPreparation: allowPreparation, deadline: deadline.uptimeNanoseconds) {
                 done((ticket: $0, ok: $1, peers: $2, notice: $3))
             }
@@ -689,7 +548,7 @@ extension HelperClient {
             self.protectedLoginRetryTimer = nil
             self.wakeProtectedLoginForNetwork = nil
             guard self.loginIntentActive, self.state == .disconnected, self.pendingProtectedStart == nil,
-                  self.protection.isSessionCurrent(session), !self.endingApp, !self.resettingNetwork,
+                  self.sessions.isCurrent(session), !self.endingApp, !self.resettingNetwork,
                   self.protectsDrops, !self.gatewayTrustFailed, self.onDemand.permitsConnection(),
                   ProfileStore.loadProfile().server == server, ProfileStore.loadUsername() == username else {
                 self.cancelProtectedLoginRetry()
@@ -712,15 +571,7 @@ extension HelperClient {
 
     private func continueStoredConnection(_ profile: Profile, username: String, server: String,
                                           addresses: [String]?, session: UInt64) -> Bool {
-        guard protection.isSessionCurrent(session), onDemand.permitsConnection() else { return false }
-        if let cisco {
-            // The engine reads the password itself, once, when it logs in.
-            // Allowlist first, so the kill switch's first load has it.
-            updateAllowNetworks(ProfileStore.loadAppSettings().effectiveAllowNetworks) { _ in }
-            awaitingCiscoStart = false
-            cisco.connect()
-            return true
-        }
+        guard sessions.isCurrent(session), onDemand.permitsConnection() else { return false }
         preparingEngine = true
         let target = profile.server
         watchLogin("keychain_started")
@@ -729,7 +580,7 @@ extension HelperClient {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let password = self?.storedPassword(server: target, username: username)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.protection.isSessionCurrent(session), self.onDemand.permitsConnection() else { return }
+                guard let self, self.sessions.isCurrent(session), self.onDemand.permitsConnection() else { return }
                 self.watchLogin("keychain_finished")
                 guard let password else {
                     self.preparingEngine = false
@@ -748,7 +599,7 @@ extension HelperClient {
         // Keychain stays keyed by the entry name the user typed; only
         // the Helper gets the resolved address (DESIGN.md §20.6).
         prepareRelay(server: server, authorisedAddresses: addresses) { [weak self] error in
-            guard let self, self.protection.isSessionCurrent(session) else { return }
+            guard let self, self.sessions.isCurrent(session) else { return }
             if let error {
                 self.lastError = error
                 self.detail = error
@@ -760,15 +611,13 @@ extension HelperClient {
             self.watchLogin("progress")
             // The split's list and 断线保护 go first; XPC keeps the
             // order (§26.5, §26.19).
-            if !self.usesCisco {
-                self.pushDirectDomains()
-                self.pushDropProtection()
-                // The LAN too: an engine that starts under a held set
-                // takes it over at once and must pass the LAN (§30.1).
-                self.updateAllowNetworks(ProfileStore.loadAppSettings().effectiveAllowNetworks) { _ in }
-            }
+            self.pushDirectDomains()
+            self.pushDropProtection()
+            // The LAN too: an engine that starts under a held set
+            // takes it over at once and must pass the LAN (§30.1).
+            self.updateAllowNetworks(ProfileStore.loadAppSettings().effectiveAllowNetworks) { _ in }
             let begin = {
-                guard self.protection.isSessionCurrent(session) else { return }
+                guard self.sessions.isCurrent(session) else { return }
                 RelayLog.write("login: asking the service to start the engine")
                 self.watchLogin("progress")
                 self.connect(server: server, group: profile.group,
@@ -783,10 +632,10 @@ extension HelperClient {
             }
             let settings = ProfileStore.loadAppSettings()
             let egress = settings.egressProtection ?? EgressProtection()
-            if egress.isActive && settings.isDropProtectionOn && !self.usesCisco {
+            if egress.isActive && settings.isDropProtectionOn {
                 let generation = self.relayGeneration
                 self.sendEgress(egress) { ok in
-                    guard self.relayGeneration == generation, !self.usesCisco else { return }
+                    guard self.relayGeneration == generation else { return }
                     if ok { begin() }
                     else {
                         self.lastError = "后台服务未接受出口保护设置。请更新后台服务后再连接。"
@@ -794,7 +643,7 @@ extension HelperClient {
                         self.loginStepFailed("后台服务没有及时接受出口保护设置", kind: .serviceUnavailable)
                     }
                 }
-            } else if !self.usesCisco, settings.isDropProtectionOn, settings.egressProtection != nil {
+            } else if settings.isDropProtectionOn, settings.egressProtection != nil {
                 self.sendEgress(egress) { _ in }
                 begin()
             } else {
@@ -833,7 +682,7 @@ extension HelperClient {
         }
     }
 
-    /// Own connection (DESIGN.md §二十三): start a certificate relay
+    /// DESIGN.md §二十三: start a certificate relay
     /// for `server` with the chosen keychain certificate and tell the
     /// Helper to go through it; with no certificate in use, tell it to
     /// go straight to the gateway. Completion on main: nil = ready to
@@ -852,11 +701,9 @@ extension HelperClient {
             }
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            // One VPN at a time: Cisco's filter would block this tunnel.
-            if CiscoEngine.isAvailable,
-               CiscoEngine.parseState(CiscoEngine.run(["state"], timeout: 8).output) == "Connected" {
-                _ = CiscoEngine.run(["disconnect"], timeout: 20)
-            }
+            // One VPN at a time: the filter of a Cisco Secure Client session
+            // started elsewhere would block this tunnel (§124).
+            if ac_cisco_release_session() != 0 { RelayLog.write("login: ended the Cisco Secure Client session") }
             let identity = choice == "none" ? nil : CertificateRelay.selectedIdentity(digest: choice)
             guard let identity else {
                 if choice != nil, choice != "none" {
@@ -956,19 +803,8 @@ extension HelperClient {
         Notifier.shared.notifyGatewayCertificateFailure()
     }
 
-    func updateCiscoTrust(rejected: Bool, state: State) {
-        if rejected {
-            showGatewayRejection()
-            loginProtectionNotice = nil
-        } else if state == .connected && gatewayTrustFailed && !awaitingCiscoStart {
-            // Cisco sends this clean state only after confirming the current native session.
-            gatewayTrustFailed = false
-            rejectedLoginHeld = false
-        }
-    }
-
     private func observeRelayTrust(_ trusted: Bool, pin: String, generation: Int) {
-        guard generation == relayGeneration, !usesCisco else { return }
+        guard generation == relayGeneration else { return }
         if trusted {
             guard gatewayTrustFailed else { return }
             revalidatedRelayPin = pin
@@ -991,7 +827,7 @@ extension HelperClient {
 
     func confirmRelayRecovery() {
         let incident = relayIncident
-        guard state == .connected, gatewayTrustFailed, !usesCisco,
+        guard state == .connected, gatewayTrustFailed,
               let pin = revalidatedRelayPin, pendingRecovery != incident else { return }
         let generation = relayGeneration
         pendingRecovery = incident
@@ -1014,7 +850,7 @@ extension HelperClient {
     /// another address of the same gateway, if it has one. The handover
     /// keeps the network closed and the session's cookie (§30.1).
     private func gatewayUnreachable(_ silent: String, host: String, generation: Int) {
-        guard generation == relayGeneration, !usesCisco, switchIsOn else { return }
+        guard generation == relayGeneration, switchIsOn else { return }
         let others = GatewayMemory.load(host).addresses.filter { $0 != silent }
         guard !others.isEmpty else { return }
         RelayLog.write("gateway address silent three times in a row: switching to another address of the gateway")
@@ -1053,7 +889,7 @@ extension HelperClient {
         guard stateCode != State.disconnected.rawValue,
               relay == nil, retiringRelay == nil,
               ProfileStore.loadAppSettings().clientCertificate != "none",
-              protection.claimOrphanedOwnSession()
+              sessions.claimOrphaned()
         else { return }
         _ = connectWithStoredCredentials()
     }
@@ -1109,7 +945,6 @@ extension HelperClient {
         if loginPreparationProfileName != name || loginPreparationTarget != target {
             resetGatewayPreparation()
         }
-        let native = usesCisco
         loginPreparationRequest &+= 1
         let request = loginPreparationRequest
         loginPreparationForConnection = request
@@ -1117,7 +952,7 @@ extension HelperClient {
         loginPreparationProfileName = name
         let finish = { [weak self] in
             guard let self, self.loginPreparationForConnection == request,
-                  self.loginIntentActive, self.usesCisco == native,
+                  self.loginIntentActive,
                   ProfileStore.loadProfile().server == name else { return }
             self.loginPreparationForConnection = nil
             let result: LoginGatewayReadiness
@@ -1132,7 +967,7 @@ extension HelperClient {
             completion(result)
         }
         loginPreparation.confirmDirect()
-        let status = loginPreparation.prepareWhileDirect(target, ipv4Only: !native, deadline: deadline,
+        let status = loginPreparation.prepareWhileDirect(target, deadline: deadline,
                                                         joinOnly: joinOnly, completion: finish)
         if status == .preparing { loginGatewayReadiness = .preparing }
         else { finish() }
@@ -1151,14 +986,13 @@ extension HelperClient {
             resetGatewayPreparation()
         }
         guard !loginGatewayReadiness.isBusy else { return }
-        let native = usesCisco
         loginPreparationRequest &+= 1
         let request = loginPreparationRequest
         loginPreparationTarget = target
         loginPreparationProfileName = name
         loginGatewayReadiness = .checking
-        fetchTrustedLoginGateway(server, cisco: native) { [weak self] cached in
-            guard let self, self.isGatewayPreparationCurrent(request, name: name, native: native) else {
+        fetchTrustedLoginGateway(server) { [weak self] cached in
+            guard let self, self.isGatewayPreparationCurrent(request, name: name) else {
                 RelayLog.write("gateway lookup: superseded before the cache check")
                 return
             }
@@ -1169,19 +1003,19 @@ extension HelperClient {
             } else if !retry && [.unavailable, .certificateRejected, .dnsFailed, .timedOut].contains(candidate) {
                 self.loginGatewayReadiness = LoginGatewayReadiness(preparation: candidate)
             } else {
-                self.prepareUncachedGateway(target, request: request, name: name, native: native)
+                self.prepareUncachedGateway(target, request: request, name: name)
             }
         }
     }
 
-    private func isGatewayPreparationCurrent(_ request: UInt64, name: String, native: Bool) -> Bool {
-        request == loginPreparationRequest && mayPrepareLoginGateway && usesCisco == native
+    private func isGatewayPreparationCurrent(_ request: UInt64, name: String) -> Bool {
+        request == loginPreparationRequest && mayPrepareLoginGateway
             && ProfileStore.loadProfile().server == name
     }
 
-    private func prepareUncachedGateway(_ target: GatewayAddress, request: UInt64, name: String, native: Bool) {
+    private func prepareUncachedGateway(_ target: GatewayAddress, request: UInt64, name: String) {
         fetchNetworkHeld { [weak self] held in
-            guard let self, self.isGatewayPreparationCurrent(request, name: name, native: native) else {
+            guard let self, self.isGatewayPreparationCurrent(request, name: name) else {
                 RelayLog.write("gateway lookup: superseded before the hold check")
                 return
             }
@@ -1194,15 +1028,15 @@ extension HelperClient {
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let direct = ac_login_direct_route()
                 DispatchQueue.main.async {
-                    guard let self, self.isGatewayPreparationCurrent(request, name: name, native: native) else { return }
+                    guard let self, self.isGatewayPreparationCurrent(request, name: name) else { return }
                     guard direct else {
                         RelayLog.write("gateway lookup: default route is not a physical interface")
                         self.loginGatewayReadiness = .networkUnknown
                         return
                     }
                     self.loginPreparation.confirmDirect()
-                    let status = self.loginPreparation.prepareWhileDirect(target, ipv4Only: !native) { [weak self] in
-                        guard let self, self.isGatewayPreparationCurrent(request, name: name, native: native) else { return }
+                    let status = self.loginPreparation.prepareWhileDirect(target) { [weak self] in
+                        guard let self, self.isGatewayPreparationCurrent(request, name: name) else { return }
                         self.loginGatewayReadiness = LoginGatewayReadiness(preparation: self.loginPreparation.status(for: target))
                     }
                     self.loginGatewayReadiness = LoginGatewayReadiness(preparation: status)
@@ -1212,14 +1046,9 @@ extension HelperClient {
     }
 
     /// The approval bubble's 「现在重新发起」: the next login attempt now
-    /// instead of after the backoff. Either engine ignores it unless a
+    /// instead of after the backoff. The engine ignores it unless a
     /// retry is waiting, so it never starts a second login.
     func retryLoginNow(completion: @escaping (Bool) -> Void = { _ in }) {
-        if let cisco {
-            cisco.retryNow()
-            completion(true)
-            return
-        }
         guard HelperInstaller.installedHelperMatchesBundle else {
             completion(false)
             return
@@ -1237,8 +1066,8 @@ extension HelperClient {
     }
 
     /// Read-only panel query. An unavailable or outdated service gives an unknown result.
-    func fetchTrustedLoginGateway(_ server: String, cisco: Bool, completion: @escaping (Bool?) -> Void) {
-        egressRPC({ $0.getLoginGatewayReadiness(server, cisco: cisco, withReply: $1) }) { state in
+    func fetchTrustedLoginGateway(_ server: String, completion: @escaping (Bool?) -> Void) {
+        egressRPC({ $0.getLoginGatewayReadiness(server, withReply: $1) }) { state in
             switch state {
             case 1: completion(true)
             case 0: completion(false)
@@ -1286,12 +1115,6 @@ extension HelperClient {
                         // (rules, proxies, exit protection) comes from here
                         // again, whatever happens next (§94.3).
                         self.pushDirectDomains()
-                        if let cisco = self.cisco {
-                            // The tunnel is Cisco's and survived; only the
-                            // restarted Helper's kill switch needs re-arming.
-                            cisco.rearm()
-                            return
-                        }
                         if wasActive, awaited, stateCode == State.disconnected.rawValue {
                             // The service restarted under a live session (an
                             // update, a crash): a drop being recovered, not
@@ -1338,6 +1161,7 @@ enum GatewayMemory {
 private func ac_gateway_system_bootstrap(_ held: Int32) -> Bool
 @_silgen_name("ac_gateway_literal")
 private func ac_gateway_literal(_ host: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-
+@_silgen_name("ac_cisco_release_session")
+private func ac_cisco_release_session() -> UInt32
 
 @_silgen_name("ac_login_direct_route") private func ac_login_direct_route() -> Bool

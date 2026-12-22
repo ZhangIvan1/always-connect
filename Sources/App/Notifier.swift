@@ -109,10 +109,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
              body: "2 分钟内没有回来，网络已自动恢复直连，Cisco 未连接。")
     }
 
-    /// The own connection's self-check gave up (§26.11).
+    /// The self-check of a new connection gave up (§26.11).
     func notifyOwnConnectionUnusable() {
-        post(title: "AlwaysConnect：已自动断开自建连接",
-             body: "连上后 30 秒都上不了网，已断开 Cisco、恢复直连。可在设置里改用「经 Cisco」连接。")
+        post(title: "AlwaysConnect：已自动断开 Cisco",
+             body: "连上后 30 秒都上不了网，已恢复直连。可以换一个服务器再连。")
+    }
+
+    /// First launch after the way through Cisco Secure Client was removed (§124).
+    func notifyConnectionMoved() {
+        post(title: "AlwaysConnect 换了连接方式",
+             body: "不再支持经 Cisco Secure Client 连接，现在由 AlwaysConnect 直接连。第一次连接请允许使用钥匙串证书，并在手机上确认登录。")
     }
 
     func notifyGatewayCertificateFailure() {

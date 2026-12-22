@@ -1,76 +1,23 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Network
-
-/// Home LAN access while connected (DESIGN.md §21.7, §21.9): with the
-/// Cisco engine it is Cisco's own "Allow local (LAN) access" option,
-/// read here and switched once in Cisco's window.
-struct LocalLanStatus: View {
-    @State private var enabled = CiscoProfiles.localLanAccessEnabled()
-
-    var body: some View {
-        if HelperClient.shared.usesCisco {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: enabled == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .font(.title2)
-                    .foregroundStyle(enabled == true ? Color.green : Color.orange)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(enabled == true ? "已允许访问家里的设备" : "未允许访问家里的设备")
-                        .font(.body.weight(.medium))
-                    Text(enabled == true
-                         ? "连着 Cisco 也能打开家里的路由器、NAS、打印机等设备。"
-                         : "在 Cisco 的设置里勾选 “Allow local (LAN) access when using VPN”，然后退出 Cisco。只需做一次。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if enabled != true {
-                        HStack {
-                            Button("打开 Cisco") {
-                                NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Cisco/Cisco Secure Client.app"))
-                            }
-                            Button("重新检查") { enabled = CiscoProfiles.localLanAccessEnabled() }
-                        }
-                        .padding(.top, 2)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.vertical, 2)
-            .onReceive(NotificationCenter.default.publisher(
-                for: NSApplication.didBecomeActiveNotification)) { _ in
-                enabled = CiscoProfiles.localLanAccessEnabled()
-            }
-        } else {
-            Label("本地局域网由上面的开关决定", systemImage: "checkmark.circle.fill")
-        }
-    }
-}
-
 // MARK: - Split
 
-/// 按网站分流 (DESIGN.md §26.12, UI-DESIGN.md): one switch that also
-/// picks the connection (on = AlwaysConnect connects itself with the
-/// keychain certificate, off = through Cisco), the certificate, and the
-/// user's own list of sites that skip the VPN.
-/// Saving the "不走 VPN" list and making it take effect, for the 分流
-/// page and the 连接 page alike (DESIGN.md §26.12, §四十四): stored,
-/// networks to the drop-protection allowlist in either mode, names to
-/// the split forwarder unless Cisco carries the traffic.
 /// Fixed data instead of the live state (offscreen screenshots).
 struct SplitPagePreview {
-    var ownConnection = true
     var sites: [DirectSite] = []
     var routes: [ProxyRoute] = []
     var directExceptions: [String] = []
 }
 
+/// 分流 (DESIGN.md §26.12, UI-DESIGN.md): the user's own list of sites
+/// that skip the VPN, their proxies and the local network. The list and
+/// the proxies each have their own switch on the panel (§69.9).
 struct SplitPage: View {
     var preview: SplitPagePreview? = nil
     var visible = true
     /// 分流直连, 分流代理 or 局域网 (§69.9).
     @Binding var section: String
-    @ObservedObject private var manager = HelperClient.shared
     @ObservedObject private var window = SettingsWindow.shared
     @State private var settings = ProfileStore.loadAppSettings()
     @State private var sites = DirectSites.sites(ProfileStore.loadAppSettings())
@@ -78,29 +25,13 @@ struct SplitPage: View {
     @State private var newSite = ""
     @State private var exceptions = ""
     @State private var siteNote: String?
-    @State private var confirmSwitch: Bool?
     @State private var localNetworks: [String] = []
-    private var own: Bool { preview?.ownConnection ?? manager.ownConnection }
     private var proxyCount: Int { preview.map { $0.routes.count } ?? (settings.proxyRoutes ?? []).count }
 
     var body: some View {
         Form {
-            // The master switch in the page's status card (§69.14): what on
-            // and off mean, in the card itself.
             Section {
-                if let on = confirmSwitch {
-                    HStack {
-                        Text(on ? "要用证书重新连接一次，手机需要再批准。" : "要改回经 Cisco 重新连接一次。")
-                            .font(.callout)
-                        Spacer()
-                        Button("取消") { confirmSwitch = nil }
-                        Button("重新连接") {
-                            confirmSwitch = nil
-                            ActionDispatcher.ui("mode.set", ["mode": on ? "own" : "cisco"])
-                        }
-                    }
-                }
-                if own, preview == nil,
+                if preview == nil,
                    let problem = LoginCertificate.problem(settings.clientCertificate, certificates) {
                     EgressCallout(icon: "exclamationmark.triangle.fill", tint: .red, text: problem) {
                         Button("去「账号」") { UserDefaults.standard.set("credentials", forKey: "settingsTab") }
@@ -110,28 +41,15 @@ struct SplitPage: View {
                                          ("proxy", "分流代理 · \(proxyCount) 个"),
                                          ("lan", "局域网")], selection: $section)
             } header: {
-                PageHeader(symbol: "arrow.triangle.branch", color: SettingsTone.direct, title: "按网站分流",
-                         status: own
-                            ? "开 · \(sites.count) 条直连，\(proxyCount) 个代理，其余走 Cisco"
-                            : "关 · 经 Cisco 连接，按公司的规则分流",
-                         dot: own ? .green : nil) {
-                    AlwaysSwitchTrack(isOn: Binding(
-                        get: { own },
-                        set: { on in
-                            guard preview == nil else { return }
-                            if manager.switchIsOn { confirmSwitch = on }
-                            else { ActionDispatcher.ui("mode.set", ["mode": on ? "own" : "cisco"]) }
-                        }))
-                        .disabled(manager.splitSwitchPending)
-                        .accessibilityLabel("按网站分流")
-                }
+                PageHeader(symbol: "arrow.triangle.branch", color: SettingsTone.direct, title: "分流",
+                           status: "\(sites.count) 条直连，\(proxyCount) 个代理，其余走 Cisco")
             } footer: {
                 SplitOrderStrip()
             }
 
             switch section {
             case "proxy":
-                ProxySections(splitOn: own, previewRoutes: preview?.routes, visible: visible && window.contentVisible) { settings = $0 }
+                ProxySections(previewRoutes: preview?.routes, visible: visible && window.contentVisible) { settings = $0 }
             case "lan":
                 Section {
                 Toggle(isOn: Binding(
@@ -147,17 +65,12 @@ struct SplitPage: View {
                 } footer: {
                     Footnote("你现在连着的局域网（家里的 NAS、打印机）不走 Cisco；Cisco 掉线时也照常可用。")
                 }
-                if manager.usesCisco {
-                    Section("Cisco 的局域网访问") {
-                        LocalLanStatus()
-                    }
-                }
             default:
                 if !settings.directOn {
                     Section {
                         EgressCallout(icon: "pause.circle.fill", tint: .orange,
-                                      text: "分流直连已在菜单栏面板上关闭。",
-                                      caption: "关闭期间这些网站走 Cisco。") {
+                                      text: "分流直连已关闭。",
+                                      caption: "这些网站现在走 Cisco。") {
                             Button("打开") { setDirect(on: true) }
                         }
                     }
@@ -216,9 +129,7 @@ struct SplitPage: View {
             } header: {
                 Text("不走 Cisco 的网站")
             } footer: {
-                Footnote(siteNote ?? (own
-                    ? "改动立即生效，不用重新连接。写法示例：鼠标停在输入框旁的问号上；点问号打开全部清单名。"
-                    : "分流关闭（经 Cisco）时，只有网段和本地局域网起作用：断线保护期间照常可用。网址和清单在分流开启后生效。"))
+                Footnote(siteNote ?? "改动立即生效，不用重新连接。写法示例：鼠标停在输入框旁的问号上；点问号打开全部清单名。")
             }
 
 
