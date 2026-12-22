@@ -78,7 +78,7 @@ proc-macro2、unicode-ident）不进入产物，不在此列。
 ## 5. 系统组件（不随 App 分发）
 
 App 只调用 macOS 自带的框架（AppKit、SwiftUI、Security、Network 等）和系统库（libxml2、zlib 等），
-不带任何第三方 Swift 包。经 Cisco 连接时调用用户机器上**已经安装**的 Cisco Secure Client 命令行，
+不带任何第三方 Swift 包。连接前若用户机器上**已经安装**的 Cisco Secure Client 自己连着，App 调用它的命令行让它断开。
 App 不包含、不分发、不修改 Cisco 的任何文件。
 
 ## 6. 商标

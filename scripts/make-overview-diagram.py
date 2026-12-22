@@ -4,7 +4,7 @@
 Usage: python3 scripts/make-overview-diagram.py   (writes the SVG in place)
 
 The picture the user chose (2026-11-09): two boxes saying what the menu-bar
-App and the background service each do, then one row per way to connect.
+App and the background service each do, then how one connection flows.
 Box colours match their owner: blue = App, orange = background service,
 green = goes straight out, grey = not part of AlwaysConnect. Keep it this
 simple; the details live in DESIGN.md. Sample names only (AGENTS.md).
@@ -20,7 +20,7 @@ COLOR = {  # fill, stroke
     "direct": ("#e3f8ea", "#22c55e"),
     "other": ("#f1f5f9", "#94a3b8"),
 }
-W, H = 980, 660
+W, H = 980, 520
 out = []
 
 
@@ -71,14 +71,13 @@ def marker(kind, color, size):
 # The two programs.
 program(20, 20, "app", "菜单栏 App", "用你的账号运行，平时待在菜单栏", [
     "面板、设置、登录提醒、检查更新",
-    "方式一：替你登录 Cisco，掉线重新登录",
-    "方式二：证书转接，出示钥匙串里的单位证书",
+    "证书转接：向单位 VPN 出示钥匙串里的证书",
     "密码和证书的私钥都留在钥匙串里",
 ])
 program(550, 20, "service", "后台服务", "管理员权限，用的时候才启动", [
-    "方式二：运行 openconnect，掉线自动重连",
-    "按网站分流：本机查域名时分开，加直连路由",
-    "断线保护：用防火墙关上本地出口（两种方式都用）",
+    "运行 openconnect 连单位 VPN，掉线自动重连",
+    "分流：本机查域名时分开，直连或走你的代理",
+    "断线保护：掉线时用防火墙关上本地出口",
     "断开时把改过的网络设置全部还原",
 ])
 arrow([(430, 120), (550, 120)], "command")
@@ -86,35 +85,26 @@ text(490, 108, "发指令", 12, "#334155", anchor="middle")
 text(490, 142, "连接、断开", 11, "#475569", anchor="middle")
 text(490, 157, "分流名单", 11, "#475569", anchor="middle")
 
-# The two ways to connect.
+# How a connection flows.
 out.append('<line x1="20" y1="250" x2="960" y2="250" stroke="#e2e8f0" stroke-width="1.5"/>')
-text(20, 280, "两种连法（面板上的「按网站分流」开关二选一）", 15, bold=True)
+text(20, 280, "连上以后，你的流量怎么走", 15, bold=True)
 
-text(20, 312, "方式一 · 经 Cisco（开关关）", 13.5, "#1d4ed8", bold=True)
-box(20, 324, 130, 54, "other", "你的软件")
-box(200, 324, 490, 54, "other", "Cisco 建的 VPN 通道",
-    "用你电脑上已装的 Cisco Secure Client，App 替它登录")
-box(740, 324, 220, 54, "other", "单位 VPN 服务器", "vpn.example.com")
-arrow([(150, 351), (200, 351)], "vpn")
-arrow([(690, 351), (740, 351)], "vpn")
-
-text(20, 420, "方式二 · 按网站分流（开关开）", 13.5, "#1d4ed8", bold=True)
-box(20, 432, 130, 54, "other", "你的软件")
-box(200, 432, 240, 54, "service", "openconnect 建的 VPN 通道", "后台服务运行它", size=13.5)
-box(490, 432, 200, 54, "app", "证书转接", "在 App 里，出示单位证书")
-box(740, 432, 220, 54, "other", "单位 VPN 服务器", "vpn.example.com")
-arrow([(150, 459), (200, 459)], "vpn")
-arrow([(440, 459), (490, 459)], "vpn")
-arrow([(690, 459), (740, 459)], "vpn")
-arrow([(85, 486), (85, 530), (200, 530)], "direct")
-box(200, 506, 490, 48, "direct", "名单里的网站、家里局域网：不进通道，直接上网", size=13.5)
+box(20, 300, 130, 54, "other", "你的软件")
+box(200, 300, 240, 54, "service", "openconnect 建的 VPN 通道", "后台服务运行它", size=13.5)
+box(490, 300, 200, 54, "app", "证书转接", "在 App 里，出示单位证书")
+box(740, 300, 220, 54, "other", "单位 VPN 服务器", "vpn.example.com")
+arrow([(150, 327), (200, 327)], "vpn")
+arrow([(440, 327), (490, 327)], "vpn")
+arrow([(690, 327), (740, 327)], "vpn")
+arrow([(85, 354), (85, 398), (200, 398)], "direct")
+box(200, 374, 490, 48, "direct", "直连名单里的网站、家里局域网：不进通道，直接上网", size=13.5)
 
 # Drop protection and the colour key.
-out.append('<rect x="20" y="582" width="940" height="40" rx="8" fill="#fde8e8" '
+out.append('<rect x="20" y="450" width="940" height="40" rx="8" fill="#fde8e8" '
            'stroke="#ef4444" stroke-width="1.2"/>')
-text(490, 607, "两种方式下 VPN 断了：后台服务用防火墙先拦住该进 VPN 的流量，"
+text(490, 475, "VPN 断了：后台服务用防火墙先拦住该进 VPN 的流量，"
      "等连回来再放行，不会偷偷改走本地网络", 13.5, "#7f1d1d", anchor="middle")
-text(20, 648, "颜色：蓝 = 菜单栏 App 负责　橙 = 后台服务负责　绿 = 直接上网　"
+text(20, 512, "颜色：蓝 = 菜单栏 App 负责　橙 = 后台服务负责　绿 = 直接上网　"
      "灰 = 不属于 AlwaysConnect", 12, "#64748b")
 
 markers = (marker("command", "#475569", 9) + marker("vpn", "#1d4ed8", 7)
