@@ -259,7 +259,7 @@ struct EgressSiteSheet: View {
             }
             .padding(16)
         }
-        .frame(width: 600, height: 660)
+        .frame(width: 600, height: SheetHeight.fitting(660))
         .disabled(saving)
     }
 }
