@@ -43,10 +43,10 @@ flowchart LR
 
 - **资源与磁盘预算**：
   - 架构与网络：Apple Silicon 上运行 ARM macOS，使用 Tart 默认 NAT（`VZNATNetworkDeviceAttachment`），禁止桥接网卡。
-  - 采用通过来宾验收的最低配额。当前 macOS 26.6.2 基线记录的启动要求是 2 个虚拟 CPU、4 GiB 内存。虚拟磁盘上限为 60 GB。
+  - 采用通过来宾验收的最低配额。当前 macOS 27.3.1 基线（2026-12-22 重建，26.6.2 已停止签名）记录的启动要求是 2 个虚拟 CPU、4 GiB 内存。虚拟磁盘上限为 60 GB。
   - 用 Apple 官方 IPSW 建完基线镜像后立即删除 IPSW 安装包；日常只保留一份干净基线（如 `alwaysconnect-base`），测试前通过 `tart clone` 秒级克隆（APFS CoW），结束后用 `tart delete` 清理克隆体。
 - **干净基线一次性初始化**：
-  1. 在来宾建立专用管理员测试账号（不含任何个人或公司凭据），启用测试所需登录会话。
+  1. 在来宾建立专用管理员测试账号 `vmtest`（不含任何个人或公司凭据），启用测试所需登录会话。账号主目录下放标记文件 `~/.alwaysconnect-test-guest`，内容为 `alwaysconnect-test-guest` 加一个换行，权限必须是 0600；差一点，来宾脚本都会以退出码 2 拒绝运行，整批记为环境阻塞。
   2. 通过 Tart 共享目录分设只读输入目录（传入签名构建归档与测试脚本）与独立输出目录（回收脱敏日志与结果 JSON）。
   3. 传入同证书签名的 App 归档，在来宾校验 SHA-256 与代码签名后装入来宾 `/Applications/AlwaysConnect.app`。
   4. 在来宾控制台完成一次后台服务与 `launchd` 兜底任务安装（输入来宾管理员密码），确认：
