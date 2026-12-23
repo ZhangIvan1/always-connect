@@ -297,6 +297,43 @@ class GatewayTest(unittest.TestCase):
                                  [("username", True), ("password", matches)])
         self.assertNotIn("another", (self.control / "events.jsonl").read_text())
 
+    def second_login(self, kind, password=b"<auth><password>fixture</password></auth>"):
+        """Up to the reply to the password. Returns the cookie and that reply."""
+        (self.control / "second-factor").write_text(kind)
+        context = ""
+        for path, data in (("/", b"<config-auth/>"), ("/auth", b"<auth><username>fixture</username></auth>"),
+                           ("/auth", password)):
+            with self.connect_tls() as session:
+                _, headers, body = self.request(session, "POST", path, data, cookie=context)
+            context = headers["Set-Cookie"].split(";", 1)[0]
+        return context, ET.fromstring(body)
+
+    def second_reply(self, context, answer):
+        with self.connect_tls() as session:
+            _, _, body = self.request(session, "POST", "/auth",
+                                      f"<auth><password>{answer}</password></auth>".encode(), cookie=context)
+        return ET.fromstring(body)
+
+    def test_second_step_after_the_password(self):
+        context, asked = self.second_login("code")
+        self.assertEqual(asked.find("auth").get("id"), "challenge")
+        self.assertIn("App -> ", asked.find(".//message").get("param1"))
+        refused = self.second_reply(context, "135790")
+        self.assertEqual((refused.find("auth").get("id"), refused.find(".//input").get("name")), ("main", "password"))
+        context, _ = self.second_login("code")
+        self.assertEqual(self.second_reply(context, "246810").get("type"), "complete")
+        self.assertEqual([row["matches"] for row in self.events("second-answer")], [False, True])
+        self.assertNotIn("135790", (self.control / "events.jsonl").read_text())
+
+    def test_second_step_with_a_choice_or_beside_the_password(self):
+        context, _ = self.second_login("menu")
+        self.assertIn("text message", self.second_reply(context, "2").findtext(".//message"))
+        self.assertEqual(self.second_reply(context, "246810").get("type"), "complete")
+        context, _ = self.second_login("menu")
+        self.assertEqual(self.second_reply(context, "1").get("type"), "complete")
+        both = b"<auth><password>fixture</password><secondary_password>246810</secondary_password></auth>"
+        self.assertEqual(self.second_login("beside", both)[1].get("type"), "complete")
+
     def test_records_server_name_outcomes(self):
         for name in (GATEWAY_NAME, "127.0.0.1"):
             with self.connect_tls(server_name=name) as peer:

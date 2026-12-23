@@ -100,6 +100,15 @@ enum ActionDispatcher {
             client.retryLoginNow { ok in
                 finish(ok ? .success(["accepted": true]) : .failure("failed", "没有可以重试的登录。"))
             }
+        case "login.answer" where source == .ui:
+            // The gateway's extra question (§126). The code itself is never logged.
+            guard let code = args["code"] as? String else {
+                finish(.failure("usage", "请输入验证码。"))
+                return
+            }
+            client.submitLoginChallenge(code) { sent in
+                finish(sent ? .success(["accepted": true]) : .failure("failed", "验证码没有提交。"))
+            }
         case "server.switch", "server.select":
             guard let name = args["name"] as? String, let target = serverTarget(name, source: source) else {
                 finish(.failure("usage", "找不到唯一匹配的服务器。"))

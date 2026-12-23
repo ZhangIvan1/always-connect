@@ -623,6 +623,117 @@ def case_own_tun_15(scratch)
   end
 end
 
+# The gateway wants more than the password (DESIGN §126). The host side answers
+# in the App's own bubble and panel (connected_cases.py).
+CONNECTED_CODES = %w[246810 135790].freeze
+
+def connected_second_step(session, kind)
+  File.write(File.join(session.directory, 'second-factor'), kind)
+end
+
+# The App asks, a script that waits is told a person is needed, and nobody is
+# sent to the phone.
+def connected_question(session, number, asked:)
+  wait_until(40, "The gateway never asked its question #{number}") do
+    own_tun_events(session.directory, 'second-step').size >= asked
+  end
+  wait_until(12, "The App did not say that question #{number} waits for the user") do
+    status = cli_json('status')
+    check(status.dig('connection', 'state') != 'awaiting_approval', 'A question for a code was reported as a request on the phone')
+    status['waiting'] == 'code'
+  end
+  lifecycle_mark(session.id, "question-#{number}")
+  lifecycle_wait(session.id, "answered-#{number}", 60)
+end
+
+# Neither the codes nor the gateway's words belong in anything that is kept.
+def connected_no_trace(scratch, words)
+  %w[helper relay app].each do |source|
+    lines = cli_json('logs', '--source', source, '--since', '10m').fetch('result').fetch('lines')
+    check((CONNECTED_CODES + words).none? { |text| lines.any? { |line| line.include?(text) } },
+          "The #{source} log has a code or the gateway's question in it")
+  end
+  report = cli_case_export_diagnostics(File.join(scratch, 'second-step-diagnostics.txt'))
+  check((CONNECTED_CODES + words).none? { |text| report.include?(text) }, 'The diagnostic export has a code or the question in it')
+end
+
+# A code after the password: refused once, then right.
+def case_own_tun_20(scratch)
+  id = 'OWN-TUN-20'
+  refused_after = nil
+  answer = lambda do |session|
+    connected_question(session, 1, asked: 1)
+    started = lifecycle_now
+    wait_until(20, 'A refused code did not end the login') do
+      status = cli_json('status')
+      status.dig('connection', 'state') == 'disconnected' && status['last_error'].to_s.include?('二次验证没有通过')
+    end
+    refused_after = (lifecycle_now - started).round(2)
+    logins = own_tun_events(session.directory, 'login-username-form').size
+    lifecycle_mark(id, 'refused')
+    lifecycle_wait(id, 'refusal-seen', 60)
+    sleep 8
+    check(own_tun_events(session.directory, 'login-username-form').size == logins, 'The App logged in again by itself after a refused code')
+
+    cli('connect')
+    cli_case_failure('wait', '--until', 'connected', '--timeout', '8', exit_code: 5, codes: ['needs_human'])
+    connected_question(session, 2, asked: 2)
+  end
+  connected_case(scratch, id, before_connect: ->(session) { connected_second_step(session, 'code') },
+                 during_login: answer) do |session|
+    answers = own_tun_events(session.directory, 'second-answer').map { |event| event.fetch('matches') }
+    check(answers == [false, true], "The gateway got other answers than the two that were typed: #{answers}")
+    check(connected_counts(session.directory).fetch('login-complete') == 1, 'One right code took more than one login')
+    lifecycle_mark(id, 'connected')
+    lifecycle_wait(id, 'question-gone', 40)
+    connected_no_trace(scratch, %w[动态口令 工作台])
+    { refused_after: refused_after, answers: answers }
+  end
+end
+
+# A choice of ways first: a text message with a code, then a request on the
+# phone; and a code in the password's own form.
+def case_own_tun_21(scratch)
+  id = 'OWN-TUN-21'
+  texted = lambda do |session|
+    connected_question(session, 1, asked: 1)
+    connected_question(session, 2, asked: 2)
+  end
+  again = lambda do |session, kind|
+    cli('disconnect')
+    cli('wait', '--until', 'direct', '--timeout', '20')
+    connected_second_step(session, kind)
+    cli('connect')
+  end
+  connected_case(scratch, id, before_connect: ->(session) { connected_second_step(session, 'menu') },
+                 during_login: texted) do |session|
+    check(connected_counts(session.directory).fetch('login-complete') == 1, 'The code from the text message took more than one login')
+
+    hold = File.join(session.directory, 'hold-approval')
+    FileUtils.touch(hold)
+    again.call(session, 'menu')
+    connected_question(session, 3, asked: 3)
+    wait_until(15, 'The gateway never got the choice of the phone') { own_tun_events(session.directory, 'approval-pending').any? }
+    # Longer than it takes to call an unanswered password a request on the phone.
+    sleep 5
+    check(connected_state == 'authenticating', 'Waiting for the gateway after an answer was reported as something else')
+    lifecycle_mark(id, 'phone-chosen')
+    lifecycle_wait(id, 'phone-bubble', 40)
+    File.unlink(hold)
+    own_tun_connected(session.directory, connects: 2)
+
+    again.call(session, 'beside')
+    wait_until(40, 'The App did not ask for the code beside the password') { cli_json('status')['waiting'] == 'code' }
+    lifecycle_mark(id, 'question-4')
+    lifecycle_wait(id, 'answered-4', 60)
+    own_tun_connected(session.directory, connects: 3)
+    counts = connected_counts(session.directory)
+    check(counts.fetch('login-complete') == 3, 'Three connections took another number of logins')
+    connected_no_trace(scratch, ['Choose how to verify', 'text message'])
+    { logins: counts.fetch('login-complete'), second_answers: own_tun_events(session.directory, 'second-answer').size }
+  end
+end
+
 # The gateway keeps the password's answer back until the phone approves. The
 # App has to say so, and it must not say so for a login that needs no phone.
 # The host reads the bubble under the menu bar icon.

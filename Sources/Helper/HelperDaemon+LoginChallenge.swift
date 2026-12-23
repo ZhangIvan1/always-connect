@@ -1,6 +1,6 @@
 import Foundation
 
-/// The gateway's extra question after the password (DESIGN.md §126). The
+/// The gateway's extra question besides the password (DESIGN.md §126). The
 /// engine decides everything; the service only passes the question and the
 /// user's answer through.
 extension HelperSession {

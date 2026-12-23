@@ -173,7 +173,7 @@ struct PanelView: View {
                     since: manager.loginChallengeSince ?? Date(),
                     submitting: manager.loginChallengeSubmitting,
                     error: manager.loginChallengeError,
-                    onSubmit: { manager.submitLoginChallenge($0) }
+                    onSubmit: { ActionDispatcher.ui("login.answer", ["code": $0]) }
                 )
             }
             if !manager.gatewayTrustFailed, manager.state != .disconnected, let notice = manager.loginProtectionNotice {
@@ -1101,13 +1101,16 @@ struct ProxyMark: View {
 }
 
 /// Inline challenge card shown inside the menu-bar panel strictly on demand
-/// when the gateway asks for a one-time code after the password (§126).
+/// when the gateway asks for a one-time code besides the password (§126).
 private struct PanelChallengeCard: View {
     var question: String?
     var since: Date
     var submitting: Bool
     var error: String?
     var onSubmit: (String) -> Void
+
+    /// The panel less its padding and the card's.
+    private static let questionWidth: CGFloat = 340 - 2 * 16 - 2 * 11
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1117,7 +1120,7 @@ private struct PanelChallengeCard: View {
                     Text("需要输入验证码")
                         .font(.system(size: 13, weight: .semibold))
                     TimelineView(.periodic(from: since, by: 1)) { context in
-                        Text("密码已通过，网关要求二次验证 · " + ApprovalPromptTracker.Card.clock(context.date.timeIntervalSince(since)))
+                        Text(ApprovalPromptTracker.Card.codeSubtitle(waited: context.date.timeIntervalSince(since)))
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
@@ -1130,6 +1133,7 @@ private struct PanelChallengeCard: View {
                 submitting: submitting,
                 error: error,
                 ink: .primary,
+                width: Self.questionWidth,
                 autoFocus: true,
                 onSubmit: onSubmit
             )

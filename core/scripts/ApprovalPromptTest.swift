@@ -90,7 +90,12 @@ struct ApprovalPromptTest {
             "这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi",
             "网关没有这个登录组（Group），请在账号设置里清空或修改 Group",
             "VPN 网关需要客户端证书，请在设置的「账号」页选择证书",
-            "网关要求额外验证输入（如动态口令或特定登录组），AlwaysConnect 暂不支持",
+            "网关要求额外验证输入，AlwaysConnect 暂不支持",
+            "网关有多个登录组，请在设置的「账号」页填写 Group",
+            "网关要求在浏览器里完成单点登录（SAML），AlwaysConnect 暂不支持",
+            "网关要求先检查这台 Mac 的安全状态（HostScan），AlwaysConnect 暂不支持",
+            "网关要求两张客户端证书，AlwaysConnect 暂不支持",
+            "网关要求先修改密码。改好后在设置的「账号」页更新密码，再重新连接",
             "登录未通过（可能是账号密码错误，或网关要求额外验证）",
         ] {
             check(T.ownLoginSignal(detail) == .other, "failure detail closes wait: \(detail)")
@@ -182,7 +187,8 @@ struct ApprovalPromptTest {
         // 7 gateway extra challenge after password (§126): shown strictly on demand
         check(T.ownLoginSignal("网关要求输入验证码") == .challenge, "challenge detail maps to .challenge")
         check(T.ownLoginSignal("challenge answered") == .gatewayReply, "challenge answered maps to .gatewayReply")
-        check(T.ownLoginSignal("验证码没有通过，已停止登录。点「重新连接」后输入新的验证码") == .other, "rejected code closes wait")
+        check(T.ownLoginSignal("二次验证没有通过，已停止登录。点「重新连接」重试") == .other, "rejected code closes wait")
+        check(T.ownLoginSignal("密码或验证码没有通过，已停止登录。核对密码后点「重新连接」") == .other, "refused password or code closes wait")
         check(T.ownLoginSignal("没有及时输入验证码，已停止登录。点「重新连接」重试") == .other, "timed-out code closes wait")
         var ch = T()
         check(ch.handle(.ownLogin, now: at(0)) == .none, "normal login before challenge shows nothing")
@@ -191,7 +197,7 @@ struct ApprovalPromptTest {
         }
         check(codeCard.kind == .challenge && codeCard.stage == .code && codeCard.title == "需要输入验证码",
               "code card fields: \(codeCard.title)")
-        check(codeCard.subtitle(now: at(17)) == "密码已通过，网关要求二次验证 · 0:12",
+        check(codeCard.subtitle(now: at(17)) == "网关要求二次验证 · 0:12",
               "code card subtitle: \(codeCard.subtitle(now: at(17)))")
         check(ch.handle(.challenge, now: at(10)) == .none, "duplicate challenge keeps clock")
         check(ch.handle(.ownLogin, now: at(11)) == .none, "unrelated status keeps code card")
@@ -201,7 +207,8 @@ struct ApprovalPromptTest {
             check(restored == codeCard && ch.isVisible, "reopen restores the same pending code card")
         } else { check(false, "reopen returns pending code card") }
         if case .update(let sent) = ch.handle(.gatewayReply, now: at(20)) {
-            check(sent.kind == .challenge && sent.stage == .gatewayReply && sent.title == "验证码已提交",
+            check(sent.kind == .challenge && sent.stage == .gatewayReply && sent.title == "已提交，等网关确认"
+                  && sent.subtitle(now: at(32)) == "手机有请求就批准 · 0:27",
                   "submitted code updates title: \(sent.title)")
         } else { check(false, "challenge answered updates code card") }
         if case .update(let conf) = ch.handle(.configuring, now: at(22)) {
@@ -211,11 +218,19 @@ struct ApprovalPromptTest {
             check(done.stage == .connected && done.title == "已连接", "connected finishes challenge card")
         } else { check(false, "connected finishes challenge card") }
 
+        // The gateway asks again, or asks something else: a fresh card each time.
+        var again = T()
+        guard case .show(let first) = again.handle(.challenge, now: at(0)) else { check(false, "first question"); exit(1) }
+        _ = again.handle(.gatewayReply, now: at(5))
+        if case .show(let second) = again.handle(.challenge, now: at(6)) {
+            check(second.stage == .code && second.since != first.since, "a further question opens an empty card")
+        } else { check(false, "a further question opens the card again") }
+
         // A rejected or timed-out code hides cleanly without a success flash.
         var chFail = T()
         _ = chFail.handle(.challenge, now: at(30))
         _ = chFail.handle(.gatewayReply, now: at(35))
-        check(chFail.handle(T.ownLoginSignal("验证码没有通过，已停止登录。点「重新连接」后输入新的验证码"), now: at(37)) == .hide
+        check(chFail.handle(T.ownLoginSignal("二次验证没有通过，已停止登录。点「重新连接」重试"), now: at(37)) == .hide
               && !chFail.isVisible, "rejected code hides card")
         _ = chFail.handle(.challenge, now: at(40))
         check(chFail.handle(.ended, now: at(45)) == .hide && !chFail.isVisible, "disconnect hides pending code card")

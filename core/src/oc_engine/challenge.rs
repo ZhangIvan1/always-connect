@@ -1,16 +1,19 @@
-//! The gateway's extra login question (DESIGN.md §126): after taking the
-//! password, some gateways answer with a second form (`<auth id="challenge">`)
-//! that asks for one more value, such as a one-time code. openconnect then
-//! prompts on stdin. Only then does the App show an input box; a login that
-//! needs no second answer never sees one.
+//! The gateway's extra login questions (DESIGN.md §126): a one-time code, a
+//! text-message code, whatever it wants besides the user name and password.
+//! It may ask in the password's own form or in a second one after it, under
+//! any form id and field name. openconnect says so in one way only: it stops
+//! at a prompt on stdin. A prompt that a form explains goes to the user in the
+//! gateway's words; a login that never prompts never shows an input box.
 //!
-//! Anti-lockout stays as before (§30.9): stdin is kept open only while the
-//! password is on its way. The first gateway reply to it that is not such a
-//! form closes stdin, so a re-prompt (a rejected password) reads EOF and the
-//! child exits at once. A pending question waits for the user at most
-//! `CHALLENGE_WAIT_SECS`; the answer is written once and never stored.
+//! Anti-lockout stays as before (§30.9): the login password is given once. A
+//! form that asks for it again is a refusal and must read EOF, so that the
+//! child exits instead of waiting or sending anything twice. So must a prompt
+//! no form explains. Every state that could wait on stdin has a limit,
+//! whatever the reply looks like. A question waits for the user at most
+//! `CHALLENGE_WAIT_SECS`; an answer is written once and never stored.
 
 use super::*;
+use std::collections::VecDeque;
 use std::io::Write;
 use std::process::ChildStdin;
 
@@ -21,9 +24,17 @@ pub(crate) const CHALLENGE_DETAIL: &str = "网关要求输入验证码";
 pub(super) const CHALLENGE_ANSWERED: &str = "challenge answered";
 /// The form carried no readable message.
 pub(super) const CHALLENGE_FALLBACK: &str = "网关要求再输入一项验证，例如动态口令或短信验证码。";
-/// No password sent by then: nothing may still read stdin (a server
-/// certificate or group prompt must end at once, as before).
-const INPUT_GUARD_SECS: f64 = 30.0;
+/// Until the gateway says anything at all: connecting can be slow, and
+/// openconnect has nothing to ask yet.
+const CONNECT_SECS: f64 = 120.0;
+/// Between the gateway's first form and the password going out.
+const FORM_SECS: f64 = 30.0;
+/// From the first line of the gateway's reply to the end of its form, and
+/// from the user's answer to openconnect sending it.
+const REPLY_SECS: f64 = 10.0;
+/// openconnect prompts on stderr, the form is on stdout: how long a prompt
+/// may stand before it counts as one that no form explains.
+const PROMPT_SECS: f64 = 3.0;
 /// AlwaysConnect's own limit for a pending question; the gateway may expire
 /// it earlier, then the answer is refused like a wrong one.
 pub(super) const CHALLENGE_WAIT_SECS: f64 = 300.0;
@@ -34,20 +45,55 @@ const MAX_REPLY_BYTES: usize = 16 * 1024;
 #[derive(Default)]
 pub(super) struct State {
     stdin: Option<ChildStdin>,
-    /// Accumulated `< ` body lines of the current HTTP reply after the password.
+    /// Accumulated `< ` body lines of the current HTTP reply.
     reply: String,
+    /// The password inputs the login password goes into: the first one of a
+    /// form before it is out. The same input asked for again is a refusal.
+    login: Vec<Input>,
+    /// What openconnect will prompt for next, in its order.
+    ahead: VecDeque<String>,
+    /// Fields the answers go into, to know the request that carries them.
+    answer_fields: Vec<String>,
+    /// The form has a menu of login groups; openconnect asks for one only
+    /// when the account names none.
+    group_menu: bool,
+    /// The timer runs for a prompt no form has explained yet.
+    prompt_check: bool,
     /// The gateway's question, waiting for the user.
     pub(super) pending: Option<String>,
-    /// An answer went to the gateway in this attempt.
+    /// An answer went to openconnect in this attempt.
     answered: bool,
+    /// One went out together with the password: a refusal can mean either.
+    with_password: bool,
     /// Nobody answered in time; stdin was closed for it.
     timed_out: bool,
 }
 
-impl State {
-    pub(super) fn reset_reply(&mut self) {
-        self.reply.clear();
+/// An input of a form that openconnect fills in or prompts for.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Input {
+    secret: bool,
+    name: String,
+    label: String,
+}
+
+impl Input {
+    /// openconnect fills these in from `--user`.
+    fn is_username(&self) -> bool {
+        !self.secret && self.name.starts_with("user")
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Form {
+    /// Nothing to type, or only what openconnect already has.
+    Plain,
+    /// It wants the login password (again), where it must not go.
+    Password,
+    /// No answer of the user's gets past this one; the login stops with this.
+    Unsupported(&'static str),
+    /// The questions, in the order openconnect asks them.
+    Questions(Vec<String>),
 }
 
 #[cfg(test)]
@@ -57,92 +103,152 @@ impl State {
     }
 }
 
-/// Parse a completed `<config-auth>...</config-auth>` reply: returns the
-/// prompt text if it contains an interactive `<auth id="challenge">` form,
-/// or `None` for any other reply (normal completion, password re-prompt).
-pub(super) fn parse_challenge_reply(xml: &str) -> Option<String> {
-    let auth_start = xml.find("<auth")?;
-    let auth_tail = &xml[auth_start..];
-    let open_end = auth_tail.find('>')?;
-    let open_tag = &auth_tail[..open_end];
-    if !has_attribute(open_tag, "id", "challenge") {
-        return None;
+/// Where the gateway's form ends in what has arrived so far. Not every
+/// gateway wraps it in `<config-auth>`; openconnect takes a bare `<auth>`.
+fn reply_end(xml: &str) -> Option<usize> {
+    let close = if xml.contains("<config-auth") { "</config-auth>" } else { "</auth>" };
+    xml.find(close).map(|at| at + close.len())
+}
+
+/// The first `<name ...>` in `xml`: its open tag without the `>`, and what
+/// follows. `<messages>` is no `<message>`; a `>` inside quotes is text.
+fn element<'a>(xml: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
+    let open = format!("<{name}");
+    let mut from = 0;
+    while let Some(i) = xml[from..].find(&open) {
+        let start = from + i;
+        let rest = &xml[start..];
+        let after = rest.as_bytes().get(open.len()).copied()?;
+        if matches!(after, b'>' | b'/') || after.is_ascii_whitespace() {
+            let mut quote = None;
+            let end = rest.bytes().position(|byte| match quote {
+                Some(open) => { if byte == open { quote = None; } false }
+                None => { if matches!(byte, b'"' | b'\'') { quote = Some(byte); } byte == b'>' }
+            })?;
+            return Some((&rest[..end], &rest[end + 1..]));
+        }
+        from = start + open.len();
     }
-    let body = auth_tail[open_end + 1..].split("</auth>").next().unwrap_or("");
-    // Only open an input prompt when the gateway form actually asks for one.
-    if !body.contains("<input") {
-        return None;
+    None
+}
+
+/// The `<auth>` form of a reply: its open tag and its content.
+fn auth_form(xml: &str) -> Option<(&str, &str)> {
+    let (tag, rest) = element(xml, "auth")?;
+    Some((tag, rest.split("</auth>").next().unwrap_or("")))
+}
+
+fn inputs(form: &str) -> Vec<Input> {
+    let mut found = Vec::new();
+    let mut rest = form;
+    while let Some((tag, after)) = element(rest, "input") {
+        let kind = attribute(tag, "type").unwrap_or("text");
+        if matches!(kind, "text" | "password") {
+            let text = |name| attribute(tag, name).map(|value| decode_entities(value).trim().to_string()).unwrap_or_default();
+            found.push(Input { secret: kind == "password", name: text("name"), label: text("label") });
+        }
+        rest = after;
     }
-    let error = extract_tag_text(body, "error");
-    let message = extract_tag_text(body, "message");
-    let combined = match (error, message) {
-        (Some(err), Some(msg)) if err != msg => format!("{err}\n{msg}"),
-        (Some(err), _) => err,
-        (None, Some(msg)) => msg,
-        (None, None) => CHALLENGE_FALLBACK.to_string(),
+    found
+}
+
+/// What a login form means for the user. `login`: the password inputs seen so
+/// far; before the password is out (`sent`) this form's first one joins them,
+/// because openconnect puts the password there whatever its name.
+pub(super) fn read_form(xml: &str, sent: bool, login: &mut Vec<Input>) -> Form {
+    let Some((tag, form)) = auth_form(xml) else { return Form::Plain };
+    if ["sso-v2-login", "sso-login"].iter().any(|name| element(form, name).is_some()) {
+        return Form::Unsupported(LOGIN_SSO);
+    }
+    let challenge = attribute(tag, "id") == Some("challenge");
+    let mut inputs = inputs(form);
+    if inputs.iter().any(|input| input.secret && input.name == "new_password") {
+        return Form::Unsupported(LOGIN_NEW_PASSWORD);
+    }
+    if !sent || challenge {
+        inputs.retain(|input| !input.is_username());
+    }
+    if !sent {
+        if let Some(first) = inputs.iter().position(|input| input.secret) {
+            let password = inputs.remove(first);
+            if !login.contains(&password) {
+                login.push(password);
+            }
+        }
+        // Another field for the password: it went into the wrong one.
+        if inputs.iter().any(|input| input.secret && input.name == "password") {
+            return Form::Password;
+        }
+    } else if !challenge && inputs.iter().any(|input| input.is_username() || login.contains(input)
+            || (login.is_empty() && input.name == "password")) {
+        return Form::Password;
+    }
+    if inputs.is_empty() {
+        return Form::Plain;
+    }
+    let text = form_text(form);
+    // A lone field after the password needs no name: the text explains it.
+    let named = !sent || inputs.len() > 1;
+    Form::Questions(inputs.iter().map(|input| {
+        let label = input.label.trim_end_matches([':', '：']).trim();
+        match &text {
+            Some(text) if named && !label.is_empty() => bounded(&format!("{text}\n{label}")),
+            Some(text) => text.clone(),
+            None if label.is_empty() => CHALLENGE_FALLBACK.to_string(),
+            None => bounded(label),
+        }
+    }).collect())
+}
+
+/// What a form tells the user: its error and its message.
+fn form_text(form: &str) -> Option<String> {
+    let text = match (tag_text(form, "error"), tag_text(form, "message")) {
+        (Some(error), Some(message)) if error != message => format!("{error}\n{message}"),
+        (error, message) => error.or(message)?,
     };
-    let bounded: String = combined.chars().take(MAX_MESSAGE_CHARS).collect();
-    let trimmed = bounded.trim();
-    Some(if trimmed.is_empty() { CHALLENGE_FALLBACK.to_string() } else { trimmed.to_string() })
+    Some(bounded(&text))
 }
 
-fn has_attribute(tag: &str, name: &str, expected: &str) -> bool {
-    attribute(tag, name) == Some(expected)
+fn bounded(text: &str) -> String {
+    text.chars().take(MAX_MESSAGE_CHARS).collect::<String>().trim().to_string()
 }
 
-fn extract_tag_text(xml: &str, name: &str) -> Option<String> {
-    let open = format!("<{name}");
-    let close = format!("</{name}>");
-    let start = xml.find(&open)?;
-    let rest = &xml[start..];
-    // Reject prefix matches like `<messages` when searching for `<message`.
-    let after = rest.as_bytes().get(open.len()).copied()?;
-    if !(after == b'>' || after.is_ascii_whitespace()) {
+/// The user-facing text of a `<message>` or `<error>` element: the inner
+/// text, with Cisco's `%s` filled from `param1`, entities decoded.
+pub(super) fn tag_text(xml: &str, name: &str) -> Option<String> {
+    let (tag, rest) = element(xml, name)?;
+    if tag.ends_with('/') {
         return None;
     }
-    let end = rest.find(&close).map(|i| i + close.len()).unwrap_or(rest.len());
-    tag_message(&rest[..end], name)
-}
-
-/// The user-facing text of a challenge form's `<message>` (or `<error>`)
-/// element: the inner text, with Cisco's `%s` filled from `param1`, entities
-/// decoded.
-#[cfg(test)]
-pub(super) fn challenge_message(xml: &str) -> Option<String> {
-    tag_message(xml, "message")
-}
-
-fn tag_message(xml: &str, name: &str) -> Option<String> {
-    let xml = xml.trim();
-    let open = format!("<{name}");
-    if !xml.starts_with(&open) {
-        return None;
+    let inner = rest.split(&format!("</{name}>")).next().unwrap_or("").trim();
+    if let Some(text) = inner.strip_prefix("<![CDATA[").and_then(|text| text.strip_suffix("]]>")) {
+        return visible(text);
     }
-    let open_end = xml.find('>')?;
-    let tag = &xml[..open_end];
-    let close = format!("</{name}>");
-    let inner = xml[open_end + 1..].split(&close).next().unwrap_or("");
-    let text = if inner.contains("%s") {
-        inner.replacen("%s", attribute(tag, "param1").unwrap_or(""), 1)
+    if inner.contains("%s") {
+        plain(&inner.replacen("%s", attribute(tag, "param1").unwrap_or(""), 1))
     } else {
-        inner.to_string()
-    };
-    let text: String = decode_entities(&text)
-        .chars()
-        .filter(|ch| *ch == '\n' || !ch.is_control())
-        .take(MAX_MESSAGE_CHARS)
-        .collect();
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
+        plain(inner)
+    }
+}
+
+fn plain(text: &str) -> Option<String> {
+    visible(&decode_entities(text))
+}
+
+/// Control characters dropped, bounded; `None` when empty.
+fn visible(text: &str) -> Option<String> {
+    let text: String = text.chars().filter(|ch| *ch == '\n' || !ch.is_control()).collect();
+    let text = bounded(&text);
+    (!text.is_empty()).then_some(text)
 }
 
 fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     for quote in ['"', '\''] {
-        let key = format!(" {name}={quote}");
-        if let Some(i) = tag.find(&key) {
-            let start = i + key.len();
-            if let Some(end) = tag[start..].find(quote) {
-                return Some(&tag[start..start + end]);
+        let key = format!("{name}={quote}");
+        for (i, _) in tag.match_indices(&key) {
+            if tag[..i].ends_with(|ch: char| ch.is_ascii_whitespace()) {
+                let value = &tag[i + key.len()..];
+                return value.find(quote).map(|end| &value[..end]);
             }
         }
     }
@@ -190,6 +296,38 @@ fn decode_entities(text: &str) -> String {
     out
 }
 
+/// The fields of a login request, as (name, where its value is). openconnect
+/// names them after the form's inputs, except `answer`, which it sends as
+/// `password`.
+fn sent_fields(line: &str) -> Vec<(&str, std::ops::Range<usize>)> {
+    let mut fields = Vec::new();
+    let (Some(start), Some(end)) = (line.find("<auth>"), line.rfind("</auth>")) else { return fields };
+    let mut at = start + "<auth>".len();
+    while let Some(open) = line.get(at..end).and_then(|rest| rest.find('<')).map(|i| at + i) {
+        let Some(close) = line[open..end].find('>').map(|i| open + i) else { break };
+        let name = &line[open + 1..close];
+        let value = close + 1;
+        let Some(stop) = line[value..end].find(&format!("</{name}>")).map(|i| value + i) else { at = value; continue };
+        fields.push((name, value..stop));
+        at = stop + name.len() + "</>".len();
+    }
+    fields
+}
+
+/// A login request with every value but the user name masked: a code can
+/// travel in a field of any name.
+pub(super) fn mask_request(line: &str) -> String {
+    let mut out = line.to_string();
+    if line.starts_with("> ") {
+        for (name, value) in sent_fields(line).into_iter().rev() {
+            if name != "username" {
+                out.replace_range(value, "***");
+            }
+        }
+    }
+    out
+}
+
 /// A one-line answer the gateway form can take.
 fn usable_answer(code: &str) -> Option<&str> {
     let code = code.trim();
@@ -202,48 +340,121 @@ impl Shared {
     /// whether a second answer is wanted.
     pub(super) fn begin_login_input(self: &Arc<Self>, c: &mut Core, stdin: ChildStdin) {
         c.challenge = State { stdin: Some(stdin), ..State::default() };
-        self.timer(c, Timer::Challenge, INPUT_GUARD_SECS);
+        let limit = c.input_limit(CONNECT_SECS);
+        self.timer(c, Timer::Challenge, limit);
     }
 
     /// No more input for this child: a later prompt reads EOF.
     pub(super) fn close_login_input(&self, c: &mut Core) {
         c.challenge.stdin = None;
         c.challenge.reply.clear();
+        c.challenge.ahead.clear();
         c.challenge.pending = None;
         Self::cancel(c, Timer::Challenge);
     }
 
-    /// `< ` lines of `--dump-http-traffic` (the gateway's replies), after
-    /// the password went out. Works for both multi-line and single-line XML.
+    /// The password, or an answer, is on its way. The gateway may hold its
+    /// reply for the phone, so nothing limits the wait for it here.
+    pub(super) fn login_input_sent(&self, c: &mut Core) {
+        c.challenge.ahead.clear();
+        c.challenge.prompt_check = false;
+        Self::cancel(c, Timer::Challenge);
+    }
+
+    /// A reply begins (`Got HTTP response:`).
+    pub(super) fn gateway_reply_began(self: &Arc<Self>, c: &mut Core) {
+        if c.challenge.stdin.is_none() {
+            return;
+        }
+        c.challenge.reply.clear();
+        c.challenge.ahead.clear();
+        c.challenge.prompt_check = false;
+        if c.challenge.pending.take().is_some() {
+            // openconnect went on without the answer; nothing waits for it.
+            self.report(c, "approval answered");
+        }
+        let limit = c.input_limit(if c.credential_sent_in_attempt { REPLY_SECS } else { FORM_SECS });
+        self.timer(c, Timer::Challenge, limit);
+    }
+
+    /// `< ` lines of `--dump-http-traffic` (the gateway's replies). Works
+    /// for both multi-line and single-line XML.
     pub(super) fn observe_auth_reply(self: &Arc<Self>, c: &mut Core, line: &str) {
         let Some(xml) = line.strip_prefix("< ") else { return };
-        if c.challenge.stdin.is_none() || !c.credential_sent_in_attempt {
+        if c.challenge.stdin.is_none() {
             return;
         }
         if !c.challenge.reply.is_empty() {
             c.challenge.reply.push('\n');
         }
         c.challenge.reply.push_str(xml.trim());
-        if let Some(end) = c.challenge.reply.find("</config-auth>") {
-            let doc = c.challenge.reply[..end + "</config-auth>".len()].to_string();
-            c.challenge.reply.clear();
-            match parse_challenge_reply(&doc) {
-                Some(message) => self.challenge_asked(c, message),
-                None => self.close_login_input(c),
+        let sent = c.credential_sent_in_attempt;
+        if let Some(end) = reply_end(&c.challenge.reply) {
+            let doc = std::mem::take(&mut c.challenge.reply);
+            c.challenge.group_menu = !sent && element(&doc[..end], "select")
+                .is_some_and(|(tag, _)| attribute(tag, "name") == Some("group_list"));
+            match read_form(&doc[..end], sent, &mut c.challenge.login) {
+                Form::Questions(questions) => {
+                    c.challenge.answer_fields = auth_form(&doc[..end])
+                        .map(|(_, form)| inputs(form).into_iter().map(|input| input.name).collect()).unwrap_or_default();
+                    c.challenge.ahead = questions.into();
+                    self.observe_prompt(c);
+                }
+                Form::Password => self.close_login_input(c),
+                Form::Unsupported(why) => {
+                    c.auth_error = Some(why);
+                    self.close_login_input(c);
+                    // Before openconnect turns to a browser and waits for it.
+                    self.timer(c, Timer::ForceKill, 0.0);
+                }
+                // Signed in. Before that the next form may still have more.
+                Form::Plain if sent => self.close_login_input(c),
+                Form::Plain => {}
             }
         } else if c.challenge.reply.len() >= MAX_REPLY_BYTES {
-            // An oversized non-XML reply cannot be a Cisco challenge form.
-            self.close_login_input(c);
+            // Too long for a login form.
+            if sent { self.close_login_input(c) } else { c.challenge.reply.clear() }
         }
     }
 
-    fn challenge_asked(self: &Arc<Self>, c: &mut Core, message: String) {
+    /// Text left standing on stderr without a line end is openconnect asking
+    /// for input. One a form explains is the user's to answer; any other must
+    /// read EOF.
+    pub(super) fn observe_prompt(self: &Arc<Self>, c: &mut Core) {
+        if c.challenge.stdin.is_none() || c.challenge.pending.is_some() || c.err_buffer.is_empty() {
+            return;
+        }
+        if let Some(question) = c.challenge.ahead.pop_front() {
+            c.challenge.with_password |= !c.credential_sent_in_attempt;
+            self.challenge_asked(c, question);
+        } else if c.challenge.group_menu {
+            c.auth_error = Some(LOGIN_NEED_GROUP);
+            self.close_login_input(c);
+        } else if !c.challenge.prompt_check {
+            c.challenge.prompt_check = true;
+            let limit = c.input_limit(PROMPT_SECS);
+            self.timer(c, Timer::Challenge, limit);
+        }
+    }
+
+    /// Whether a line of the client's is the request with the password or
+    /// with an answer in it.
+    pub(super) fn carries_login_input(c: &Core, line: &str) -> bool {
+        line.starts_with("> ") && sent_fields(line).iter().any(|(name, _)| {
+            ["password", "secondary_password"].contains(name)
+                || c.challenge.login.iter().any(|input| input.name == *name)
+                || (*name != "username" && c.challenge.answered && c.challenge.answer_fields.iter().any(|field| field == name))
+        })
+    }
+
+    fn challenge_asked(self: &Arc<Self>, c: &mut Core, question: String) {
         if c.driver.state == SessionStatus::AwaitingApproval {
             Self::cancel(c, Timer::ApprovalTimeout);
             c.driver.on_approval_timeout();
         }
-        c.challenge.pending = Some(message);
-        network_guard::log("[engine] the gateway asked for one more answer after the password");
+        c.challenge.prompt_check = false;
+        c.challenge.pending = Some(question);
+        network_guard::log("[engine] the gateway asked for a verification code");
         self.report(c, CHALLENGE_DETAIL);
         let wait = c.challenge_wait_secs();
         self.timer(c, Timer::Challenge, wait);
@@ -251,7 +462,7 @@ impl Shared {
 
     /// The user's answer, written once to the waiting openconnect. False
     /// when nothing waits for one or the answer cannot be sent.
-    pub(super) fn answer_challenge(&self, c: &mut Core, code: &str) -> bool {
+    pub(super) fn answer_challenge(self: &Arc<Self>, c: &mut Core, code: &str) -> bool {
         if c.challenge.pending.is_none() || c.stop_requested || !c.child_alive() {
             return false;
         }
@@ -269,22 +480,30 @@ impl Shared {
             return false;
         }
         c.challenge.pending = None;
+        c.challenge.prompt_check = false;
         c.challenge.answered = true;
-        c.challenge.reply.clear();
-        Self::cancel(c, Timer::Challenge);
-        network_guard::log("[engine] the answer went to the gateway");
+        // The prompt it answers has no line end; the next one is new.
+        c.err_buffer.clear();
+        network_guard::log("[engine] the answer went to openconnect");
         self.report(c, CHALLENGE_ANSWERED);
+        // openconnect sends it, or prompts for the form's next input.
+        let limit = c.input_limit(REPLY_SECS);
+        self.timer(c, Timer::Challenge, limit);
         true
     }
 
-    pub(super) fn challenge_timer(&self, c: &mut Core) {
+    pub(super) fn challenge_timer(self: &Arc<Self>, c: &mut Core) {
+        if std::mem::take(&mut c.challenge.prompt_check) && c.err_buffer.is_empty() {
+            // Half a line that has its end now, not a prompt.
+            let limit = c.input_limit(FORM_SECS);
+            self.timer(c, Timer::Challenge, limit);
+            return;
+        }
         if c.challenge.pending.is_some() {
             c.challenge.timed_out = true;
             network_guard::log("[engine] nobody answered the gateway's question in time");
-            self.close_login_input(c);
-        } else if !c.credential_sent_in_attempt {
-            self.close_login_input(c);
         }
+        self.close_login_input(c);
     }
 
     /// The child is gone: retire the input and say whether the question
@@ -292,10 +511,13 @@ impl Shared {
     pub(super) fn challenge_exit(&self, c: &mut Core) -> Option<&'static str> {
         let state = std::mem::take(&mut c.challenge);
         Self::cancel(c, Timer::Challenge);
-        if state.timed_out {
+        if c.auth_error.is_some() {
+            None // Something else ended it, and says so.
+        } else if state.timed_out {
             Some(LOGIN_CHALLENGE_TIMEOUT)
-        } else if state.answered && !c.hook_fired && (c.saw_login_failed || c.saw_stdin_eof) {
-            Some(LOGIN_CHALLENGE_REJECTED)
+        } else if state.answered && c.credential_sent_in_attempt && !c.hook_fired
+            && (c.saw_login_failed || c.saw_stdin_eof) {
+            Some(if state.with_password { LOGIN_PASSWORD_OR_CODE_REJECTED } else { LOGIN_CHALLENGE_REJECTED })
         } else {
             None
         }
@@ -303,6 +525,20 @@ impl Shared {
 }
 
 impl Core {
+    /// The user answered in this attempt: a slow reply is the gateway
+    /// checking the code, not a request on the phone.
+    pub(super) fn code_answered(&self) -> bool {
+        self.challenge.answered
+    }
+
+    fn input_limit(&self, secs: f64) -> f64 {
+        #[cfg(test)]
+        if let Some(limit) = self.config.test_input_limit {
+            return limit;
+        }
+        secs
+    }
+
     fn challenge_wait_secs(&self) -> f64 {
         #[cfg(test)]
         if let Some(wait) = self.config.test_challenge_wait {

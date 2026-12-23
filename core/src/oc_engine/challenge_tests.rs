@@ -7,13 +7,80 @@ use std::sync::mpsc::Receiver;
 /// The stand-in prints what openconnect's `--dump-http-traffic` shows for a
 /// gateway that takes the password and then sends a challenge form, waits
 /// for the answer on stdin like openconnect's prompt, and connects only for
-/// 123456. `$root/mode` = `plain`: no challenge, a refused password instead.
+/// 123456. `$root/mode` picks another gateway:
+///   plain     no challenge, a refused password instead
+///   bare      the same without `<config-auth>`, and without "Login failed."
+///   endless   a reply to the password whose form never ends
+///   together  the code in the password's own form
+///   steps     two more forms after the password, one with two inputs, under
+///             ids and names of their own
+///   unknown   a prompt that no form explains
+///   slow      the gateway takes its time to check the code
 const SCRIPT: &str = r#"#!/bin/sh
 root=$(dirname "$0")
 mode=$(cat "$root/mode" 2>/dev/null)
 read -r password
+ask() {
+    printf '%s' "$1" >&2
+    if ! read -r answer; then
+        touch "$root/eof"
+        printf '\nfgets (stdin): Inappropriate ioctl for device\n' >&2
+        exit 1
+    fi
+    printf '\n' >&2
+}
+form='<input type="text" name="username" label="Username:"/><input type="password" name="password" label="Password:"/>'
+case "$mode" in
+unknown)
+    printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+    printf '< <config-auth client="vpn" type="auth-request"><auth id="main"><form>%s</form></auth></config-auth>\n' "$form"
+    ask 'Something else:' ;;
+together)
+    printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+    printf '< <config-auth client="vpn" type="auth-request"><auth id="main"><message>Enter your credentials.</message><form>%s<input type="password" name="secondary_password" label="Token code:"/></form></auth></config-auth>\n' "$form"
+    ask 'Token code:'
+    printf '%s\n' "$answer" > "$root/answer"
+    printf '> <config-auth client="vpn" type="auth-reply"><auth><password>%s</password><secondary_password>%s</secondary_password></auth></config-auth>\n' "$password" "$answer"
+    printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+    if [ "$answer" != 123456 ]; then
+        printf '< <config-auth client="vpn" type="auth-request"><auth id="main"><message>Try again.</message></auth></config-auth>\n'
+        ask 'Password:'
+        touch "$root/read-more"
+        exit 1
+    fi
+    printf '< <config-auth client="vpn" type="complete"></config-auth>\n'
+    printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+    while [ ! -f "$root/finish" ]; do sleep 0.01; done
+    exit 0 ;;
+esac
 printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
 printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+case "$mode" in
+bare)
+    printf '< <?xml version="1.0" encoding="UTF-8"?>\n< <auth id="main"><message>Invalid credentials.</message><form>%s</form></auth>\n' "$form"
+    ask 'Password:'
+    touch "$root/read-more"
+    exit 1 ;;
+steps)
+    printf '< <config-auth client="vpn" type="auth-request">\n< <auth id="step2">\n< <form><input type="text" name="serial" label="Serial:"/><input type="password" name="pin" label="Pin:"/></form>\n< </auth></config-auth>\n'
+    ask 'Serial:'; serial=$answer
+    ask 'Pin:'
+    printf '> <config-auth client="vpn" type="auth-reply"><auth><serial>%s</serial><pin>%s</pin></auth></config-auth>\n' "$serial" "$answer"
+    printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+    printf '< <auth id="sms"><message>Code sent.</message><form><input type="password" name="otp"/></form></auth>\n'
+    ask 'otp:'
+    printf '%s %s\n' "$serial" "$answer" > "$root/answer"
+    printf '> <config-auth client="vpn" type="auth-reply"><auth><otp>%s</otp></auth></config-auth>\n' "$answer"
+    printf 'Got HTTP response: HTTP/1.1 200 OK\n< <config-auth client="vpn" type="complete"></config-auth>\n'
+    printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+    while [ ! -f "$root/finish" ]; do sleep 0.01; done
+    exit 0 ;;
+endless)
+    printf '< <html><body>Please sign in\n'
+    ask 'Password:'
+    touch "$root/read-more"
+    exit 1 ;;
+esac
 if [ "$mode" = plain ]; then
     printf '< <?xml version="1.0" encoding="UTF-8"?>\n'
     printf '< <config-auth client="vpn" type="auth-request" aggregate-auth-version="2">\n'
@@ -53,6 +120,7 @@ if [ "$mode" = oneline ]; then
 else
     printf '> <config-auth client="vpn" type="auth-reply"><auth><answer>%s</answer></auth></config-auth>\n' "$answer"
 fi
+if [ "$mode" = slow ]; then sleep 0.6; fi
 printf 'Got HTTP response: HTTP/1.1 200 OK\n'
 if [ "$answer" = 123456 ]; then
     printf '< <config-auth client="vpn" type="complete" aggregate-auth-version="2"></config-auth>\n'
@@ -128,9 +196,10 @@ impl Fixture {
             drop_protection: true,
             password: "secret-password".into(),
             server: "https://vpn.example".into(),
-            approval_quiet_secs: 30.0,
+            approval_quiet_secs: if mode == "slow" { 0.1 } else { 30.0 },
             approval_expiry_minimum: 20.0,
             test_challenge_wait: wait,
+            test_input_limit: matches!(mode, "endless" | "unknown").then_some(0.3),
             ..Config::default()
         };
         let engine = Engine::new(
@@ -246,19 +315,155 @@ fn a_manual_stop_retires_a_pending_question() {
     assert!(!f.dir.join("answer").exists());
 }
 
+/// Every reply ends the wait for input: one that cannot be read must not
+/// leave openconnect asking for the password for ever, with the network
+/// blocked around it.
+#[test]
+fn a_refusal_in_any_shape_reads_eof_and_stops() {
+    for mode in ["bare", "endless"] {
+        let f = Fixture::new(mode, None);
+        f.engine.start();
+        assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::AuthFailure as i32), "{mode}");
+        assert!(f.dir.join("eof").exists() && !f.dir.join("read-more").exists(), "{mode}");
+        assert!(!f.saw(challenge::CHALLENGE_DETAIL), "{mode}: no input box");
+        let core = f.engine.shared.core.lock().unwrap();
+        assert_eq!(core.last_error.as_deref(), Some(LOGIN_REJECTED_OR_EXTRA), "{mode}");
+        assert_eq!(core.attempts, 1, "{mode}");
+    }
+}
+
+#[test]
+fn a_code_beside_the_password_is_asked_for_too() {
+    let f = Fixture::new("together", None);
+    f.engine.start();
+    assert!(wait_until(|| f.question().is_some()), "openconnect's prompt for the code reaches the service");
+    assert_eq!(f.question().unwrap(), "Enter your credentials.\nToken code");
+    assert!(f.engine.answer_challenge("123456"));
+    assert!(wait_until(|| f.engine.shared.core.lock().unwrap().hook_fired));
+    let core = f.engine.shared.core.lock().unwrap();
+    assert!(core.tail.iter().all(|l| !l.contains("123456") && !l.contains("secret-password")));
+    assert_eq!(core.attempts, 1);
+    assert!(!core.challenge.open());
+}
+
+#[test]
+fn a_refused_code_beside_the_password_says_it_may_be_either() {
+    let f = Fixture::new("together", None);
+    f.engine.start();
+    assert!(wait_until(|| f.question().is_some()));
+    assert!(f.engine.answer_challenge("000000"));
+    assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::AuthFailure as i32));
+    assert!(!f.dir.join("read-more").exists());
+    let core = f.engine.shared.core.lock().unwrap();
+    assert_eq!(core.last_error.as_deref(), Some(LOGIN_PASSWORD_OR_CODE_REJECTED));
+    assert_eq!(core.attempts, 1);
+}
+
+#[test]
+fn further_questions_are_asked_one_by_one_whatever_their_names() {
+    let f = Fixture::new("steps", None);
+    f.engine.start();
+    for (question, answer) in [("Serial", "777001"), ("Pin", "777002"), ("Code sent.", "777003")] {
+        assert!(wait_until(|| f.question().as_deref() == Some(question)), "{question}: {:?}", f.question());
+        assert!(f.engine.answer_challenge(answer));
+    }
+    assert!(wait_until(|| f.engine.shared.core.lock().unwrap().hook_fired));
+    assert_eq!(std::fs::read_to_string(f.dir.join("answer")).unwrap(), "777001 777003\n");
+    let core = f.engine.shared.core.lock().unwrap();
+    assert!(core.tail.iter().all(|l| !l.contains("77700")), "answers are masked in fields of any name: {:?}", core.tail);
+}
+
+#[test]
+fn a_prompt_no_form_explains_still_stops_at_once() {
+    let f = Fixture::new("unknown", None);
+    f.engine.start();
+    assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::AuthFailure as i32));
+    assert!(f.dir.join("eof").exists() && !f.saw(challenge::CHALLENGE_DETAIL));
+    assert_eq!(f.engine.shared.core.lock().unwrap().last_error.as_deref(), Some(LOGIN_EXTRA_INPUT));
+}
+
+#[test]
+fn a_slow_check_of_the_code_is_no_request_on_the_phone() {
+    let f = Fixture::new("slow", None);
+    f.engine.start();
+    assert!(wait_until(|| f.question().is_some()));
+    f.details.lock().unwrap().clear();
+    assert!(f.engine.answer_challenge("123456"));
+    assert!(wait_until(|| f.engine.shared.core.lock().unwrap().hook_fired));
+    assert!(!f.saw("awaiting approval"), "{:?}", f.details.lock().unwrap());
+}
+
 #[test]
 fn the_question_text_comes_from_the_form() {
-    let msg = |xml| challenge::challenge_message(xml);
+    let msg = |xml: &str| challenge::tag_text(xml, "message");
     assert_eq!(
         msg(r#"<message id="2" param1="Line one.&#x0A;Line two &#x3E; next &amp; last" param2="">%s</message>"#).as_deref(),
         Some("Line one.\nLine two > next & last")
     );
     assert_eq!(msg("<message>Enter the code from your token.</message>").as_deref(), Some("Enter the code from your token."));
     assert_eq!(msg(r#"<message id="2" param1="" param2="">%s</message>"#), None, "empty: the fallback text is used");
-    assert_eq!(msg("<title>Login</title>"), None);
+    assert_eq!(msg("<message id=\"2\"/><title>Login</title>"), None);
+    assert_eq!(msg("<messages>no</messages>"), None);
     assert_eq!(msg("<message>a &bogus; b &#9; c</message>").as_deref(), Some("a &bogus; b  c"), "unknown entities stay, controls go");
     let long = format!("<message>{}</message>", "x".repeat(2000));
     assert_eq!(msg(&long).map(|m| m.chars().count()), Some(600));
+}
+
+fn read(xml: &str, sent: bool, login: &mut Vec<challenge::Input>) -> challenge::Form {
+    challenge::read_form(&format!("<config-auth>{xml}</config-auth>"), sent, login)
+}
+
+fn questions(list: &[&str]) -> challenge::Form {
+    challenge::Form::Questions(list.iter().map(|text| text.to_string()).collect())
+}
+
+const USER: &str = r#"<input type="text" name="username" label="Username:"/>"#;
+const PASSWORD: &str = r#"<input type="password" name="password" label="Password:"/>"#;
+
+#[test]
+fn a_gateways_own_words_survive_with_an_arrow_in_them() {
+    // The shape a user of such a gateway sent (2026-12-24): a raw `>` inside
+    // the attribute must not end the tag.
+    let form = r#"<auth id="challenge">
+<message id="2" param1="请打开手机上的验证 App -> 工作台 -> 动态口令，输入六位验证码." param2="">%s</message>
+<form method="post" action="/auth"><input type="password" name="answer" label="Response:"></input></form></auth>"#;
+    assert_eq!(read(form, true, &mut vec![]), questions(&["请打开手机上的验证 App -> 工作台 -> 动态口令，输入六位验证码."]));
+}
+
+#[test]
+fn what_openconnect_will_ask_is_told_from_the_password_asked_again() {
+    use challenge::Form::{Password, Plain};
+    let form = |id: &str, inputs: &str| format!("<auth id=\"{id}\"><message>Sign in</message><form>{inputs}</form></auth>");
+    let code = "<input\n type=\"password\" name=\"secondary_password\" label=\"Code &#x3E;\"/>";
+    let login = |inputs: &str| { let mut login = vec![]; (read(&form("main", inputs), false, &mut login), login) };
+
+    // Before the password is out.
+    assert_eq!(login(&format!("{USER}{PASSWORD}")).0, Plain, "openconnect has both");
+    assert_eq!(login(USER).0, Plain);
+    assert_eq!(login(&format!("{USER}{PASSWORD}{code}")).0, questions(&["Sign in\nCode >"]));
+    assert_eq!(login(&format!("{USER}{PASSWORD}<input name='realm' label='Realm：'/>{code}")).0,
+        questions(&["Sign in\nRealm", "Sign in\nCode >"]));
+    assert_eq!(login(&format!("{USER}{code}{PASSWORD}")).0, Password, "openconnect would put the password in the first field");
+
+    // After it: the same input again is a refusal, under any id but "challenge".
+    let (_, mut seen) = login(&format!("{USER}{PASSWORD}"));
+    assert_eq!(read(&form("main", &format!("{USER}{PASSWORD}")), true, &mut seen), Password);
+    assert_eq!(read(&form("retry", PASSWORD), true, &mut seen), Password);
+    assert_eq!(read(&form("main", PASSWORD), true, &mut vec![]), Password, "the login form was never seen");
+    assert_eq!(read(&form("main", r#"<input type="password" name="password" label="Token:"/>"#), true, &mut seen), questions(&["Sign in"]));
+    assert_eq!(read(&form("challenge", PASSWORD), true, &mut seen), questions(&["Sign in"]));
+    assert_eq!(read(&form("otp", r#"<input type="text" name="otp"/>"#), true, &mut seen), questions(&["Sign in"]));
+    assert_eq!(read(r#"<auth id="x"><input type="text" name="otp"/></auth>"#, true, &mut seen), questions(&[challenge::CHALLENGE_FALLBACK]));
+    assert_eq!(read(r#"<auth id="challenge"><error>Try again.</error><message><![CDATA[Enter a -> b & c]]></message><input name="answer"/></auth>"#, true, &mut seen),
+        questions(&["Try again.\nEnter a -> b & c"]));
+    // Answers would not help.
+    let expired = r#"<input type="password" name="new_password"/><input type="password" name="verify_password"/>"#;
+    assert_eq!(read(&form("main", expired), true, &mut seen), challenge::Form::Unsupported(LOGIN_NEW_PASSWORD));
+    let browser = r#"<sso-v2-login>https://idp.example/</sso-v2-login><input type="sso" name="sso-token"/>"#;
+    assert_eq!(login(browser).0, challenge::Form::Unsupported(LOGIN_SSO));
+    // Nothing openconnect would stop for.
+    assert_eq!(read(r#"<auth id="challenge"><message>Notice only.</message><input type="hidden" name="state"/><input type="submit"/></auth>"#, true, &mut seen), Plain);
+    assert_eq!(read("", true, &mut seen), Plain);
 }
 
 #[test]
@@ -275,36 +480,18 @@ fn single_line_challenge_xml_also_opens_and_connects() {
 }
 
 #[test]
-fn parse_challenge_reply_requires_challenge_form_with_input() {
-    let valid = r#"<config-auth><auth id="challenge"><error>Try again.</error><message>Enter OTP.</message><form><input type="password" name="answer"/></form></auth></config-auth>"#;
-    assert_eq!(challenge::parse_challenge_reply(valid).as_deref(), Some("Try again.\nEnter OTP."));
-
-    let no_input = r#"<config-auth><auth id="challenge"><message>Notice only.</message></auth></config-auth>"#;
-    assert_eq!(challenge::parse_challenge_reply(no_input), None);
-
-    let main_form = r#"<config-auth><auth id="main"><message>Login failed.</message><form><input type="password" name="password"/></form></auth></config-auth>"#;
-    assert_eq!(challenge::parse_challenge_reply(main_form), None);
-}
-
-#[test]
 fn the_answer_is_masked_like_the_password() {
     assert_eq!(redact("> <auth><answer>123456</answer></auth>"), "> <auth><answer>***</answer></auth>");
     assert_eq!(
-        redact("<password>p</password><answer>1</answer><secondary_password>2</secondary_password>"),
-        "<password>***</password><answer>***</answer><secondary_password>***</secondary_password>"
+        redact("> <config-auth><auth><username>staff</username><password>p</password><otp>1</otp><x></x></auth></config-auth>"),
+        "> <config-auth><auth><username>staff</username><password>***</password><otp>***</otp><x>***</x></auth></config-auth>"
     );
-    assert_eq!(
-        crate::diagnostics::detail(&serde_json::json!(challenge::CHALLENGE_DETAIL)),
-        challenge::CHALLENGE_DETAIL
-    );
-    assert_eq!(
-        crate::diagnostics::detail(&serde_json::json!(LOGIN_CHALLENGE_REJECTED)),
-        LOGIN_CHALLENGE_REJECTED
-    );
-    assert_eq!(
-        crate::diagnostics::detail(&serde_json::json!(LOGIN_CHALLENGE_TIMEOUT)),
-        LOGIN_CHALLENGE_TIMEOUT
-    );
+    assert_eq!(redact("< <auth><message>Hi</message></auth>"), "< <auth><message>Hi</message></auth>", "the gateway's words stay");
+    assert_eq!(redact("> <auth><broken>1"), "> <auth><broken>1", "no panic on half a line");
+    for text in [challenge::CHALLENGE_DETAIL, LOGIN_CHALLENGE_REJECTED, LOGIN_PASSWORD_OR_CODE_REJECTED, LOGIN_CHALLENGE_TIMEOUT,
+        LOGIN_NEED_GROUP, LOGIN_SSO, LOGIN_POSTURE, LOGIN_SECOND_CERT, LOGIN_NEW_PASSWORD] {
+        assert_eq!(crate::diagnostics::detail(&serde_json::json!(text)), text);
+    }
 }
 
 impl Core {

@@ -49,7 +49,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         return "网络拦截尚未确认，其他应用仍可能走直连。请联系 IT 管理员。"
     }
     @Published var loginProtectionNotice: String?
-    /// The gateway asked for an extra answer after the password (§126):
+    /// The gateway asked for an extra answer besides the password (§126):
     /// shown on demand in the panel and the bubble, never stored.
     @Published var loginChallengePending = false
     @Published var loginChallengeQuestion: String?
@@ -152,7 +152,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         switch ApprovalPromptTracker.ownLoginSignal(detail) {
         case .challenge: return "网关要求输入验证码"
         case .gatewayReply: return detail == ApprovalPromptTracker.challengeAnswered
-            ? "验证码已提交，等待连接结果" : "网关已回应，等待连接结果"
+            ? "已提交，等网关确认" : "网关已回应，等待连接结果"
         case .configuring: return "隧道协商完成，正在配置 Cisco 网络"
         default: return nil
         }

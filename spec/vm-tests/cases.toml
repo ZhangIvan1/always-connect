@@ -569,6 +569,60 @@ notes = "自审时实测：openconnect 在进程内重试 5 分钟，期间路�
 # ───────────────────────── 宿主机安全 host-safety ─────────────────────────
 
 [[case]]
+id = "OWN-TUN-20"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+entry = "py:connected_cases:case_own_tun_20"
+timeout_sec = 420
+harness = "batch"
+title = "密码后要验证码：气泡里输错就停，面板里输对就连上"
+actions = ["connect"]
+steps = [
+  "模拟网关收到密码后要六位验证码，在菜单栏图标下的气泡里点输入框、输错的码、回车",
+  "看过面板上的说明后重新连接，打开面板直接输对的码、回车",
+]
+expect = [
+  "status 的 waiting 为 code，从不报成 awaiting_approval；wait 到时返回 needs_human；气泡和面板写着网关原话，提示里 -> 后面的字也在",
+  "输错后 20 秒内停下，面板写「二次验证没有通过」，8 秒内网关没有收到新的登录；输对后连上，那次只登录一次，气泡和面板上的输入框消失",
+  "后台服务、转接和 App 日志以及诊断包里没有验证码，也没有网关原话",
+]
+refs = ["DESIGN §126", "I52"]
+notes = "2026-12-24 PR #224：这类网关原来连不上，直接报「登录未通过」"
+
+[[case]]
+id = "OWN-TUN-21"
+feature = "own-connection"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+entry = "py:connected_cases:case_own_tun_21"
+timeout_sec = 420
+harness = "batch"
+title = "先选验证方式：选短信再输码、选推送等手机；验证码和密码同一张表单"
+actions = ["connect"]
+steps = [
+  "网关列出推送和短信两种方式，在气泡里填 2、点「提交」，再输短信里的码",
+  "断开重连，这次填 1，网关扣住应答，过一会儿放行",
+  "再断开重连，网关在密码的表单里多要一个验证码",
+]
+expect = [
+  "每一步都换成新的一问，输入框是空的，三次都连上且各登录一次",
+  "填 1 之后气泡写「已提交，等网关确认」和「手机有请求就批准」，status 仍是 authenticating",
+  "日志和诊断包里没有验证码，也没有网关原话",
+]
+refs = ["DESIGN §126", "I52"]
+
+[[case]]
 id = "OWN-TUN-03"
 feature = "drop-protection"
 type = "fault"
@@ -1992,7 +2046,7 @@ run = [
 ]
 expect = [
   "快速通过登录与隧道前失败退避（含「连接在隧道建立前中断」）均不弹出手机确认气泡，回应后退出立即收起卡片",
-  "真实 openconnect 遇到错登录组或额外验证输入时直接以 auth-failure 停下并给出准确提示，无 awaiting-approval 且不无限重试",
+  "真实 openconnect 遇到错登录组时直接以 auth-failure 停下并给出准确提示，无 awaiting-approval 且不无限重试（额外验证输入见 OWN-13）",
 ]
 refs = ["DESIGN §120", "I48"]
 notes = "2026-12-19 用户反馈无需手机确认的 VPN 仍弹出确认窗口且自动消不掉，同时连不上：失败退避被当成登录中，每轮重弹带手机图标的气泡，OpenConnect 错组和额外输入被吞成「连接在隧道建立前中断」无限重试。当时另一半问题出在已删除的原生 Cisco 链路（DESIGN §124）"
@@ -2084,27 +2138,29 @@ notes = "原生链路删除后，本机仍可能有 Cisco Secure Client 自己�
 id = "OWN-13"
 feature = "own-connection"
 type = "regression"
-priority = "P1"
+priority = "P0"
 method = "mock"
 group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:cd core && cargo test challenge && scripts/approval-prompt-test.sh && scripts/session-test.sh own-login-challenge"
+entry = "mock:scripts/approval-wait-test.sh"
 timeout_sec = 600
-title = "密码后网关发起二次验证码挑战按需输入，普通登录不显示且不破坏防锁号"
+title = "网关除了密码还要验证码：各种形式都问得到，输错就停，做不到的方式说清原因（整环模拟）"
 run = [
-  "cd core && cargo test challenge",
-  "scripts/approval-prompt-test.sh",
+  "scripts/approval-wait-test.sh",
   "scripts/session-test.sh own-login-challenge",
+  "scripts/approval-prompt-test.sh",
+  "cd core && cargo test challenge",
 ]
 expect = [
-  "单行与多行 XML 的 <auth id=\"challenge\"> 表单均解析引导文案并保持 stdin 等待输入，提交正确验证码后建立连接且日志与诊断不泄露明文",
-  "无需挑战的普通登录或错密码立即关闭 stdin，按防锁号停在认证失败且不出现验证码输入框",
-  "验证码错误或等待超时均以认证失败停止且不自动重试，菜单栏气泡与面板状态交接一致",
+  "真实 openconnect 遇到密码后的验证码表单（提示里带 -> 符号、没有外层标签、自定义编号和字段名、一步两项）、先选方式再输短信码、和密码同一张表单的验证码，都用网关原话提问，答对后继续建隧道",
+  "验证码错误停在认证失败，不自动重试；网关又问一遍登录密码时立即按拒绝停下，不当成验证码来问，也不会一直卡住",
+  "网关核对验证码慢时不显示成等手机批准；单点登录、设备安全检查、先改密码、没填登录组这四种立即停下并说明原因",
+  "命令输出、日志尾和诊断里没有验证码",
 ]
 refs = ["DESIGN §126", "I52"]
-notes = "外部贡献：覆盖需要密码后追加动态口令/短信验证码的企业网关"
+notes = "2026-12-24 外部贡献 PR #224：有的网关密码通过后再要一次动态口令，原来直接报「登录未通过」。评审时又发现回复没有外层标签会一直卡住、提示里的 > 会把原话截断、同一张表单要验证码不支持。用例放回 PR 原来的引擎上有 15 项失败"
 
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 

@@ -4,9 +4,11 @@ import service_cases
 from console import Console
 from lifecycle_cases import HELPER, _file_absent, _guest_result, _host, _job_pid, _launch, _open_panel, _require
 from protection_cases import root_observer
+from quality_ui_cases import _normalize
+from ui_flow_cases import FlowUI
 
 
-CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 20)) | {"DNS-07", "DNS-08", "DNS-09"}
+CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 22)) | {"DNS-07", "DNS-08", "DNS-09"}
 FAULT_WORKER = "/private/var/root/alwaysconnect-vm-tests/faults.rb"
 
 
@@ -177,3 +179,75 @@ def case_own_tun_18(guest, output):
     observed = _run(guest, output, "OWN-TUN-18", during=update)
     _require(service_cases._version(guest) == version, "The new version was not the one that connected")
     return observed
+
+
+class Questions:
+    """Answers the gateway's questions on the screen, as the user would."""
+
+    def __init__(self, guest, output, case_id):
+        self.ui = FlowUI(guest, output)
+        self.guest, self.output, self.case_id = guest, output, case_id
+
+    def reached(self, name, timeout=140):
+        marker = self.output / name
+        _host().wait_for_guest_case(self.guest, self.case_id, self.output / "exit-code", ready=marker, timeout=timeout)
+        _require(marker.is_file(), f"The guest stopped before {name}")
+
+    def says(self, *words, seconds=20):
+        self.ui.expect(f"The screen did not show {words}", lambda rows: all(
+            _normalize(word) in "".join(_normalize(row["text"]) for row in rows) for word in words), seconds=seconds)
+
+    def bubble_gone(self):
+        self.ui.expect("The question stayed on the screen", lambda rows: not any(
+            "需要输入验证码" in _normalize(row["text"]) for row in rows), seconds=20)
+
+    def answer(self, number, words, text, *, panel=False, button=False):
+        self.reached(f"question-{number}")
+        if panel:
+            self.ui.panel()
+        self.says("需要输入验证码", *words)
+        self.ui.shot(f"question-{number}")
+        if not panel:
+            # The panel puts the cursor in the field itself. The bubble must
+            # not take the keyboard from another program, so click it there.
+            self.ui.click("验证码或选项", contains=True)
+        self.ui.keys(text if button else f"{text}<enter>")
+        if button:
+            self.ui.click("提交", contains=False)
+        (self.output / f"answered-{number}").touch()
+
+
+def case_own_tun_20(guest, output):
+    screen = Questions(guest, output, "OWN-TUN-20")
+
+    def watch(guest, output):
+        screen.answer(1, ("动态口令", "六位验证码"), "135790")
+        screen.reached("refused", 60)
+        screen.bubble_gone()
+        screen.ui.panel()
+        screen.says("二次验证没有通过")
+        screen.ui.shot("refused")
+        (output / "refusal-seen").touch()
+        screen.answer(2, ("动态口令", "六位验证码"), "246810", panel=True)
+        screen.reached("connected", 60)
+        screen.bubble_gone()
+        screen.ui.shot("connected")
+        (output / "question-gone").touch()
+
+    return _run(guest, output, "OWN-TUN-20", during=watch)
+
+
+def case_own_tun_21(guest, output):
+    screen = Questions(guest, output, "OWN-TUN-21")
+
+    def watch(guest, output):
+        screen.answer(1, ("Push to phone", "Text message"), "2", button=True)
+        screen.answer(2, ("code from the text message",), "246810")
+        screen.answer(3, ("Push to phone", "Text message"), "1")
+        screen.reached("phone-chosen", 60)
+        screen.says("已提交，等网关确认", "手机有请求就批准")
+        screen.ui.shot("phone-chosen")
+        (output / "phone-bubble").touch()
+        screen.answer(4, ("Second Password",), "246810")
+
+    return _run(guest, output, "OWN-TUN-21", during=watch)

@@ -171,7 +171,7 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
     /// Own connection: send the scheduled login retry now (an expired phone
     /// approval, §30.9). False when no retry is waiting.
     func retryLoginNow(withReply reply: @escaping (Bool) -> Void)
-    /// Own connection (DESIGN.md §126): the gateway's extra question after
+    /// Own connection (DESIGN.md §126): the gateway's extra question besides
     /// the password (e.g. a one-time code), in the gateway's own words.
     /// (false, "") when nothing waits. Only sent to a matching service
     /// (3-second App-side timeout).

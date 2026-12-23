@@ -217,7 +217,7 @@ final class CLIOrchestrator {
     func recheckEgressFailures(_ group: UInt32) -> Bool { ac_oc_recheck_egress(handle, group) }
     func retryNow() -> Bool { ac_oc_retry_now(handle) }
 
-    /// The gateway's extra question after the password, waiting for the
+    /// The gateway's extra question besides the password, waiting for the
     /// user (DESIGN.md §126); nil when nothing waits.
     var loginChallenge: String? { NetworkGuard.take(ac_oc_login_challenge(handle)) }
     /// The user's answer, written once to the waiting login.

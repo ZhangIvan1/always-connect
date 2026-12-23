@@ -13,7 +13,7 @@ import Foundation
 ///   visible post-approval/expired card on unrelated status readbacks.
 /// - establishing: the login went through, the tunnel is being set up.
 /// - connected / ended / other: the wait is over one way or another.
-/// - challenge: the gateway took the password and asks one more question
+/// - challenge: the gateway asks one more question besides the password
 ///   (a one-time code, §126). Opens the input card whatever the setting:
 ///   the login cannot go on without the answer. Never shown otherwise.
 ///
@@ -23,7 +23,7 @@ import Foundation
 struct ApprovalPromptTracker {
     enum Signal: Equatable {
         case approval, ownLogin, newAttempt, gatewayReply, configuring, establishing, connected, ended, other
-        /// The gateway asked one more question after the password, e.g. a
+        /// The gateway asked one more question besides the password, e.g. a
         /// one-time code (§126). Only this opens the input card.
         case challenge
         /// Nobody approved in time; the engine asks again in this many
@@ -60,6 +60,17 @@ struct ApprovalPromptTracker {
     static let challengeDetail = "网关要求输入验证码"
     static let challengeAnswered = "challenge answered"
 
+    /// The login ended on that question: refused, or not answered in time.
+    static func challengeFailed(_ detail: String) -> Bool {
+        ["二次验证没有通过", "密码或验证码没有通过", "没有及时输入验证码"].contains { detail.hasPrefix($0) }
+    }
+
+    /// The login cannot go on as the account is set up, or not at all (§126.4).
+    static func loginUnsupported(_ detail: String) -> Bool {
+        detail != challengeDetail && ["网关要求", "网关有多个登录组", "网关没有这个登录组", "VPN 网关需要客户端证书"]
+            .contains { detail.hasPrefix($0) }
+    }
+
     /// The engine saw the HTTP reply to the credential request. A reply may also reject the login.
     static func ownLoginSignal(_ detail: String) -> Signal {
         if detail.hasPrefix("spawning openconnect (attempt ") { return .newAttempt }
@@ -77,12 +88,9 @@ struct ApprovalPromptTracker {
             return .other
         default:
             if detail.hasPrefix("这台 Mac 找不到路由器")
-                || detail.hasPrefix("网关没有这个登录组")
-                || detail.hasPrefix("VPN 网关需要客户端证书")
-                || detail.hasPrefix("网关要求额外验证输入")
+                || loginUnsupported(detail)
                 || detail.hasPrefix("登录未通过")
-                || detail.hasPrefix("验证码没有通过")
-                || detail.hasPrefix("没有及时输入验证码") {
+                || challengeFailed(detail) {
                 return .other
             }
             return .ownLogin
@@ -209,7 +217,7 @@ extension ApprovalPromptTracker.Card {
         switch (stage, kind) {
         case (.code, _): return "需要输入验证码"
         case (.expired, _): return "手机批准已超时"
-        case (.gatewayReply, .challenge): return "验证码已提交"
+        case (.gatewayReply, .challenge): return "已提交，等网关确认"
         case (.gatewayReply, _): return "网关已回应"
         case (.configuring, _): return "正在配置 Cisco 网络"
         case (.connected, _): return "已连接"
@@ -221,10 +229,15 @@ extension ApprovalPromptTracker.Card {
     }
 
     /// The line under the title, with the time waited so far.
+    /// Not "the password was right": the code can be asked for beside it (§126).
+    static func codeSubtitle(waited: TimeInterval) -> String {
+        "网关要求二次验证 · " + clock(waited)
+    }
+
     func subtitle(now: Date) -> String {
         switch stage {
         case .connected: return "可以继续工作了"
-        case .code: return "密码已通过，网关要求二次验证 · " + Self.clock(now.timeIntervalSince(since))
+        case .code: return Self.codeSubtitle(waited: now.timeIntervalSince(since))
         case .expired:
             // Short enough for the bubble's one line.
             let count = request > 1 ? "第 \(request) 次 · " : ""
@@ -233,6 +246,9 @@ extension ApprovalPromptTracker.Card {
             let left = retryAt.timeIntervalSince(now)
             return left > 0.5 ? count + Self.clock(left) + " 后" + auto : "正在重新发起…"
         case .configuring: return "隧道协商完成 · " + Self.clock(now.timeIntervalSince(since))
+        // A choice such as "1" can send a request to the phone (§126).
+        case .gatewayReply where kind == .challenge:
+            return "手机有请求就批准 · " + Self.clock(now.timeIntervalSince(since))
         case .gatewayReply: return "等待连接结果 · " + Self.clock(now.timeIntervalSince(since))
         case .establishing: return "马上就好"
         case .waiting:

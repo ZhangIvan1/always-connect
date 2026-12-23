@@ -22,12 +22,12 @@
 //! protection off, a drop gives the local network back while retrying.
 //!
 //! The child's output is never logged raw: `redact` masks webvpn=,
-//! webvpncontext= and the <password> and <answer> elements, resuming each
-//! search after the masked value.
+//! webvpncontext=, the <password> element and every value of a login
+//! request, resuming each search after the masked value.
 //!
-//! A gateway that asks one more question after the password (a one-time
-//! code, §126) gets the user's answer through `answer_challenge`; stdin
-//! stays open only for that (challenge.rs).
+//! A gateway that asks for a one-time code besides the password (§126)
+//! gets the user's answer through `answer_challenge`; stdin stays open
+//! only for that (challenge.rs).
 //!
 //! One event thread owns the state; openconnect's two output pipes have
 //! reader threads, its exit a waiter thread; timers are short sleeping
@@ -102,6 +102,9 @@ pub struct Config {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) test_challenge_wait: Option<f64>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_input_limit: Option<f64>,
     /// TestSeam's stand-in openconnect, when test_active.
     pub test_openconnect: Option<String>,
     pub boot_session: String,
@@ -171,11 +174,21 @@ const LOGIN_COMPONENT_UNTRUSTED: &str = "内置连接组件缺失或不可信，
 const LOGIN_NO_ROUTER: &str = "这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi";
 const LOGIN_BAD_GROUP: &str = "网关没有这个登录组（Group），请在账号设置里清空或修改 Group";
 const LOGIN_CLIENT_CERT_REQUIRED: &str = "VPN 网关需要客户端证书，请在设置的「账号」页选择证书";
-const LOGIN_EXTRA_INPUT: &str = "网关要求额外验证输入（如动态口令或特定登录组），AlwaysConnect 暂不支持";
+const LOGIN_NEED_GROUP: &str = "网关有多个登录组，请在设置的「账号」页填写 Group";
+const LOGIN_EXTRA_INPUT: &str = "网关要求额外验证输入，AlwaysConnect 暂不支持";
+/// Ways to sign in that need more than the user's answers (§126.4). Each
+/// attempt would end the same way, so the login stops and says why.
+const LOGIN_SSO: &str = "网关要求在浏览器里完成单点登录（SAML），AlwaysConnect 暂不支持";
+const LOGIN_POSTURE: &str = "网关要求先检查这台 Mac 的安全状态（HostScan），AlwaysConnect 暂不支持";
+const LOGIN_SECOND_CERT: &str = "网关要求两张客户端证书，AlwaysConnect 暂不支持";
+const LOGIN_NEW_PASSWORD: &str = "网关要求先修改密码。改好后在设置的「账号」页更新密码，再重新连接";
 const LOGIN_REJECTED_OR_EXTRA: &str = "登录未通过（可能是账号密码错误，或网关要求额外验证）";
 /// The answer to the gateway's extra question was refused (§126): stop, the
 /// next code needs the user anyway.
-const LOGIN_CHALLENGE_REJECTED: &str = "验证码没有通过，已停止登录。点「重新连接」后输入新的验证码";
+const LOGIN_CHALLENGE_REJECTED: &str = "二次验证没有通过，已停止登录。点「重新连接」重试";
+/// The code went out together with the password: the gateway does not say
+/// which of the two it refused.
+const LOGIN_PASSWORD_OR_CODE_REJECTED: &str = "密码或验证码没有通过，已停止登录。核对密码后点「重新连接」";
 const LOGIN_CHALLENGE_TIMEOUT: &str = "没有及时输入验证码，已停止登录。点「重新连接」重试";
 
 /// Whom to connect to after an attempt that never reached the tunnel, and
@@ -201,9 +214,15 @@ pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
         LOGIN_NO_ROUTER,
         LOGIN_BAD_GROUP,
         LOGIN_CLIENT_CERT_REQUIRED,
+        LOGIN_NEED_GROUP,
         LOGIN_EXTRA_INPUT,
+        LOGIN_SSO,
+        LOGIN_POSTURE,
+        LOGIN_SECOND_CERT,
+        LOGIN_NEW_PASSWORD,
         LOGIN_REJECTED_OR_EXTRA,
         LOGIN_CHALLENGE_REJECTED,
+        LOGIN_PASSWORD_OR_CODE_REJECTED,
         LOGIN_CHALLENGE_TIMEOUT,
     ]
         .into_iter().find(|label| *label == detail)
@@ -252,8 +271,9 @@ enum Event {
 
 // MARK: - Helpers (pure)
 
-/// Masks webvpn=, webvpncontext= values and <password>/<answer> content;
-/// each search resumes after the mask (the key stays in the string).
+/// Masks webvpn=, webvpncontext= values, <password> content and what a login
+/// request carries; each search resumes after the mask (the key stays in the
+/// string).
 pub fn redact(line: &str) -> String {
     let mut out = line.to_string();
     for key in ["webvpncontext=", "webvpn="] {
@@ -265,19 +285,14 @@ pub fn redact(line: &str) -> String {
             from = start + 3;
         }
     }
-    for (open, close) in [
-        ("<password>", "</password>"),
-        ("<answer>", "</answer>"),
-        ("<secondary_password>", "</secondary_password>"),
-    ] {
-        let mut from = 0;
-        while let Some(i) = out[from..].find(open) {
-            let open_end = from + i + open.len();
-            let Some(j) = out[open_end..].find(close) else { break };
-            out.replace_range(open_end..open_end + j, "***");
-            from = open_end + 3;
-        }
+    let mut from = 0;
+    while let Some(i) = out[from..].find("<password>") {
+        let open_end = from + i + "<password>".len();
+        let Some(j) = out[open_end..].find("</password>") else { break };
+        out.replace_range(open_end..open_end + j, "***");
+        from = open_end + 3;
     }
+    let out = challenge::mask_request(&out);
     crate::split_proxy::uri::redact_uris(&out)
 }
 

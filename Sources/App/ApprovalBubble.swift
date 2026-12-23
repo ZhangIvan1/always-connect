@@ -8,8 +8,11 @@ import SwiftUI
 enum ApprovalBubbleMetrics {
     static let width: CGFloat = 320
     static let bodyHeight: CGFloat = 50
-    /// The card that asks for the gateway's extra answer (§126).
-    static let codeBodyHeight: CGFloat = 172
+    /// The card that asks for the gateway's extra answer (§126), around the
+    /// question: header, field, note and the space between them.
+    static func codeBodyHeight(_ question: String?) -> CGFloat {
+        118 + ChallengeForm.questionHeight(question, width: width - 22)
+    }
     static let arrowHeight: CGFloat = 7
     /// Room for the shadow inside the borderless window.
     static let sidePad: CGFloat = 20
@@ -18,12 +21,9 @@ enum ApprovalBubbleMetrics {
     /// this far over the menu bar so it is not cut flat.
     static let topPad: CGFloat = 10
     static var windowWidth: CGFloat { width + sidePad * 2 }
-    static var windowHeight: CGFloat { windowHeight(for: nil) }
-    static func bodyHeight(for stage: ApprovalPromptTracker.Stage?) -> CGFloat {
-        stage == .code ? codeBodyHeight : bodyHeight
-    }
-    static func windowHeight(for stage: ApprovalPromptTracker.Stage?) -> CGFloat {
-        topPad + arrowHeight + bodyHeight(for: stage) + bottomPad
+    static var windowHeight: CGFloat { windowHeight(for: nil, question: nil) }
+    static func windowHeight(for stage: ApprovalPromptTracker.Stage?, question: String?) -> CGFloat {
+        topPad + arrowHeight + (stage == .code ? codeBodyHeight(question) : bodyHeight) + bottomPad
     }
 }
 
@@ -135,12 +135,13 @@ struct ApprovalBubble: View {
             // No tap-to-open here: clicks belong to the field and the button.
             VStack(alignment: .leading, spacing: 8) {
                 header(ink: ink)
-                ChallengeForm(question: question, submitting: submitting, error: codeError, ink: ink, onSubmit: onSubmit)
+                ChallengeForm(question: question, submitting: submitting, error: codeError, ink: ink,
+                              width: ApprovalBubbleMetrics.width - 22, onSubmit: onSubmit)
                     .id(card.since)
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
-            .frame(width: ApprovalBubbleMetrics.width, height: ApprovalBubbleMetrics.codeBodyHeight, alignment: .top)
+            .frame(width: ApprovalBubbleMetrics.width, height: ApprovalBubbleMetrics.codeBodyHeight(question), alignment: .top)
             .padding(.top, ApprovalBubbleMetrics.arrowHeight)
             .background(shape.fill(.regularMaterial))
             .background(ApprovalBubbleEdge(shape: shape, ink: ink, strength: scheme == .dark ? 1 : 0.55,
@@ -221,26 +222,40 @@ struct ChallengeForm: View {
     var submitting: Bool
     var error: String?
     var ink: Color
+    /// How wide the question is laid out.
+    var width: CGFloat
     var autoFocus = false
     var onSubmit: (String) -> Void
     @State private var code = ""
     @FocusState private var fieldFocused: Bool
+
+    private static let fontSize: CGFloat = 11.5
+    private static let loading = "正在读取网关的提示…"
+
+    /// As tall as the text, so that a list of choices is seen whole; past
+    /// seven lines it scrolls.
+    static func questionHeight(_ question: String?, width: CGFloat) -> CGFloat {
+        let bounds = ((question ?? loading) as NSString).boundingRect(
+            with: NSSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: NSFont.systemFont(ofSize: fontSize)])
+        return min(ceil(bounds.height * 1.08) + 2, 110)  // SwiftUI sets the lines a little wider apart.
+    }
 
     private var answer: String { code.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ScrollView(.vertical) {
-                Text(question ?? "正在读取网关的提示…")
-                    .font(.system(size: 11.5))
+                Text(question ?? Self.loading)
+                    .font(.system(size: Self.fontSize))
                     .foregroundStyle(ink.opacity(0.8))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
-            .frame(height: 46)
+            .frame(height: Self.questionHeight(question, width: width))
             HStack(spacing: 6) {
-                TextField("验证码", text: $code)
+                TextField("验证码或选项", text: $code)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 13, design: .monospaced))
                     .focused($fieldFocused)
@@ -257,7 +272,7 @@ struct ChallengeForm: View {
                 .disabled(submitting || answer.isEmpty)
                 .keyboardShortcut(.defaultAction)
             }
-            Text(error ?? "按上面的提示取得验证码，填好后按回车或点「提交」。验证码只用这一次，不会保存。")
+            Text(error ?? "按网关的提示填，回车提交。只用这一次，不会保存。")
                 .font(.system(size: 10.5))
                 .foregroundStyle(error == nil ? ink.opacity(0.55) : Color.red)
                 .lineLimit(2)

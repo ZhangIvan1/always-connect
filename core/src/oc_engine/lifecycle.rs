@@ -542,8 +542,10 @@ impl Shared {
         c.credential_sent_in_attempt = true;
         c.last_credential_wait = 0.0;
         c.approval_waited = false;
-        let quiet = c.config.approval_quiet_secs;
-        self.timer(c, Timer::ApprovalProbe, quiet);
+        if !c.code_answered() {
+            let quiet = c.config.approval_quiet_secs;
+            self.timer(c, Timer::ApprovalProbe, quiet);
+        }
     }
 
     pub(super) fn credential_answered(self: &Arc<Self>, c: &mut Core) {

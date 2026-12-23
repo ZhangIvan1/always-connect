@@ -63,8 +63,12 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func notifyTerminal(reasonCode: Int, detail: String? = nil) {
         switch reasonCode {
         case 2:
-            if let detail, detail.hasPrefix("验证码没有通过") || detail.hasPrefix("没有及时输入验证码") {
+            if let detail, ApprovalPromptTracker.challengeFailed(detail) {
                 post(title: "AlwaysConnect：需要重新输入验证码",
+                     body: detail + "。网络如仍暂停，点「恢复直连」恢复。",
+                     held: true)
+            } else if let detail, ApprovalPromptTracker.loginUnsupported(detail) {
+                post(title: "AlwaysConnect：登录没有完成，已停止重连",
                      body: detail + "。网络如仍暂停，点「恢复直连」恢复。",
                      held: true)
             } else {
@@ -135,7 +139,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// locked (nobody can see the menu-bar bubble or panel there, §126).
     func notifyChallengeRequired() {
         post(title: "AlwaysConnect：需要输入验证码",
-             body: "密码已通过，请解锁后在菜单栏输入网关要求的验证码。")
+             body: "请解锁后在菜单栏输入网关要求的验证码。")
     }
 
     /// A rule started blocking connections.

@@ -7,7 +7,7 @@ import SwiftUI
 /// icon, says what to do and how long it has waited, and goes back
 /// into the icon by itself once connected. A reminder, not a blocker
 /// (user, 2026-11-06): small, no sound, nothing to click away first.
-/// When a gateway asks for a one-time code after the password (§126), the
+/// When a gateway asks for a one-time code besides the password (§126), the
 /// same bubble expands on demand with the gateway's prompt and an input
 /// field (even if the phone-approval reminder setting is off), stepping aside
 /// whenever the menu-bar panel is open.
@@ -92,7 +92,11 @@ final class ApprovalPrompt {
             .store(in: &cancellables)
         client.$loginChallengeQuestion
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.model.question = $0 }
+            .sink { [weak self] in
+                guard let self else { return }
+                self.model.question = $0
+                if self.model.card?.stage == .code { self.syncPanelLayout(for: .code) }
+            }
             .store(in: &cancellables)
         client.$loginChallengeSubmitting
             .receive(on: DispatchQueue.main)
@@ -206,6 +210,11 @@ final class ApprovalPrompt {
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().setFrame(target, display: true)
             panel.animator().alphaValue = 1
+        } completionHandler: { [weak self] in
+            // The question can arrive while the card slides in, and the
+            // animation ends on the size it started with.
+            guard let self, self.model.card?.stage == .code else { return }
+            self.syncPanelLayout(for: .code)
         }
     }
 
@@ -225,7 +234,7 @@ final class ApprovalPrompt {
     /// top centre without an arrow when the icon is not showing.
     private func placement(for stage: ApprovalPromptTracker.Stage? = nil) -> (frame: NSRect, arrowX: CGFloat?) {
         let size = NSSize(width: ApprovalBubbleMetrics.windowWidth,
-                          height: ApprovalBubbleMetrics.windowHeight(for: stage))
+                          height: ApprovalBubbleMetrics.windowHeight(for: stage, question: model.question))
         let pad = ApprovalBubbleMetrics.sidePad
         if let button = anchor(), let window = button.window, window.isVisible,
            window.occlusionState.contains(.visible), let screen = window.screen {
@@ -289,10 +298,10 @@ final class ApprovalPrompt {
                 self?.openPanel()
             },
             onRetry: { ActionDispatcher.ui("retry-login") },
-            onSubmit: { HelperClient.shared.submitLoginChallenge($0) })
+            onSubmit: { ActionDispatcher.ui("login.answer", ["code": $0]) })
         let host = FirstClickHostingView(rootView: view)
         host.frame.size = NSSize(width: ApprovalBubbleMetrics.windowWidth,
-                                 height: ApprovalBubbleMetrics.windowHeight(for: stage))
+                                 height: ApprovalBubbleMetrics.windowHeight(for: stage, question: model.question))
         panel.contentView = host
         return panel
     }

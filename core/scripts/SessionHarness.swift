@@ -972,7 +972,7 @@ struct SessionHarness {
                   "refused code stops login")
             let terminalReason: Int? = sync { reply in session.getSessionInfo { reason, _ in reply(reason) } }
             check(terminalReason == 2, "refused code reports AuthFailure (got \(terminalReason ?? -1))")
-            check(detail().hasPrefix("验证码没有通过"), "refused code detail: \(detail())")
+            check(detail().hasPrefix("二次验证没有通过"), "refused code detail: \(detail())")
             check(disconnect(session), "cleanup after refused code")
         case "held-allow-update":
             // §30.1: held with no engine, the App's new LAN gets through.

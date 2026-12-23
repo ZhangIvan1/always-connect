@@ -1,6 +1,6 @@
 import Foundation
 
-/// The gateway's extra question after the password (DESIGN.md §126): the
+/// The gateway's extra question besides the password (DESIGN.md §126): the
 /// panel and the approval bubble read it only when the engine reports one,
 /// and hand the user's answer straight back. Nothing is kept here.
 extension HelperClient {
@@ -44,14 +44,17 @@ extension HelperClient {
 
     /// Submit the user's one-time answer once from either the panel or the
     /// floating bubble. The answer is never persisted or logged.
-    func submitLoginChallenge(_ code: String) {
-        guard !AppRole.isSettings, loginChallengePending, !loginChallengeSubmitting else { return }
+    func submitLoginChallenge(_ code: String, completion: @escaping (Bool) -> Void) {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !AppRole.isSettings, loginChallengePending, !loginChallengeSubmitting, !trimmed.isEmpty else {
+            completion(false)
+            return
+        }
         loginChallengeSubmitting = true
         loginChallengeError = nil
         let generation = loginChallengeGeneration
         answerLoginChallenge(trimmed) { [weak self] sent in
+            completion(sent)
             guard let self, self.loginChallengeGeneration == generation else { return }
             if sent {
                 self.clearLoginChallenge()
@@ -83,7 +86,7 @@ extension HelperClient {
     }
 
     /// True when the answer went to the waiting login.
-    func answerLoginChallenge(_ code: String, completion: @escaping (Bool) -> Void) {
+    private func answerLoginChallenge(_ code: String, completion: @escaping (Bool) -> Void) {
         egressRPC({ proxy, done in
             proxy.answerLoginChallenge(code) { done($0) }
         }) { (sent: Bool?) in

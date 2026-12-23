@@ -10,7 +10,8 @@ struct Fixture {
     stopped: Receiver<()>,
 }
 fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Only a failure waits this long; two reconnects take almost four seconds.
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !condition() {
         if Instant::now() >= deadline {
             return false;
