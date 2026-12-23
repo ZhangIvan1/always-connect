@@ -143,9 +143,11 @@ jobs:
 
   # Builds nothing and signs nothing: the one source archive for both
   # packages, the joint check, the upload.
+  # On an Intel runner: Apple Silicon ones can stay unavailable for an hour
+  # (v0.7.25), and package-arm64 has already started the arm64 programs.
   publish:
     needs: [checks, package-intel, package-arm64]
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     environment: release
     permissions:
