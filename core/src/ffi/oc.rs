@@ -129,6 +129,25 @@ pub extern "C" fn ac_oc_retry_now(e: *const oc_engine::Engine) -> bool {
     unsafe { e.as_ref() }.is_some_and(|engine| engine.retry_now())
 }
 
+/// The gateway's extra question waiting for the user (§126), or null.
+#[no_mangle]
+pub extern "C" fn ac_oc_login_challenge(e: *const oc_engine::Engine) -> *mut c_char {
+    unsafe { e.as_ref() }.and_then(|engine| engine.info().challenge).map(owned).unwrap_or(std::ptr::null_mut())
+}
+
+/// The user's answer to it: 1 when it went to the waiting login.
+#[no_mangle]
+pub extern "C" fn ac_oc_answer_challenge(e: *const oc_engine::Engine, code: *const c_char) -> u32 {
+    let (Some(engine), Some(mut code)) = (unsafe { e.as_ref() }, c_str(code)) else { return 0 };
+    let sent = engine.answer_challenge(&code);
+    unsafe {
+        for b in code.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    u32::from(sent)
+}
+
 #[no_mangle]
 pub extern "C" fn ac_oc_recheck_egress(e: *const oc_engine::Engine, group: u32) -> bool {
     unsafe { e.as_ref() }.is_some_and(|engine| engine.recheck_egress(group))

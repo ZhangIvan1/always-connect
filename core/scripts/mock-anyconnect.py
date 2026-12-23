@@ -117,6 +117,60 @@ BODY_OTP = """<?xml version="1.0" encoding="UTF-8"?>
 </config-auth>
 """
 
+CODE = "246810"
+
+# What a gateway may send after the password (DESIGN §126). The first is the
+# shape a user reported: a raw ">" inside the attribute that holds the text.
+QUESTIONS = {
+    "arrow": """<config-auth client="vpn" type="auth-request">
+<auth id="challenge">
+<message id="2" param1="请打开手机上的验证 App -> 工作台 -> 动态口令，输入六位验证码." param2="">%s</message>
+<form method="post" action="/auth">
+<input type="password" name="answer" label="Response:"></input>
+</form></auth>
+</config-auth>""",
+    # No config-auth around it, an id and a field name of its own, no label.
+    "other-names": """<auth id="sms"><message><![CDATA[Code sent -> check your phone]]></message>
+<form method="post" action="/auth"><input type="text" name="sms_code"/></form></auth>""",
+    "two-fields": """<config-auth client="vpn" type="auth-request"><auth id="step2">
+<form method="post" action="/auth"><input type="text" name="serial" label="Serial:"/>
+<input type="password" name="pin" label="序号后面的口令："/></form></auth></config-auth>""",
+    # A choice of ways first (RADIUS challenges of Duo and Okta): "1" sends a
+    # request to the phone, "2" a text message with a code.
+    "menu": """<config-auth client="vpn" type="auth-request"><auth id="challenge">
+<message>Choose how to verify:&#x0A;1 - Push to phone&#x0A;2 - Text message&#x0A;Enter a number or a passcode</message>
+<form method="post" action="/auth"><input type="password" name="answer" label="Response:"/></form></auth></config-auth>""",
+    "sms": """<config-auth client="vpn" type="auth-request"><auth id="challenge">
+<message>Enter the code from the text message</message>
+<form method="post" action="/auth"><input type="password" name="answer" label="Response:"/></form></auth></config-auth>""",
+    "new-password": """<config-auth client="vpn" type="auth-request"><auth id="main">
+<message>Your password has expired.</message><form method="post" action="/auth">
+<input type="password" name="new_password" label="New Password:"/><input type="password" name="verify_password" label="Verify:"/>
+</form></auth></config-auth>""",
+    # The login form again: a refusal, though nothing says "Login failed."
+    "bare-refusal": """<auth id="main"><message>Invalid credentials.</message>
+<form method="post" action="/auth"><input type="password" name="password" label="Password:"/></form></auth>""",
+}
+
+# First replies that ask for more than answers. %s: how to open the browser.
+SSO = """<?xml version="1.0" encoding="UTF-8"?>
+<config-auth client="vpn" type="auth-request" aggregate-auth-version="2"><auth id="main"><title>Login</title>
+<message>Please complete the authentication process in the AnyConnect Login window.</message>
+<sso-v2-login>https://127.0.0.1/saml/login</sso-v2-login><sso-v2-login-final>https://127.0.0.1/saml/done</sso-v2-login-final>
+<sso-v2-token-cookie-name>acSamlv2Token</sso-v2-token-cookie-name><sso-v2-error-cookie-name>acSamlv2Error</sso-v2-error-cookie-name>
+%s<form><input type="sso" name="sso-token"></input></form></auth></config-auth>"""
+FIRST = {
+    "sso": SSO % "",
+    "sso-external": SSO % "<sso-v2-browser-mode>external</sso-v2-browser-mode>",
+    "posture": """<?xml version="1.0" encoding="UTF-8"?>
+<config-auth client="vpn" type="auth-request" aggregate-auth-version="2">
+<auth id="main"><message>Login</message><form method="post" action="/auth"><input type="text" name="username" label="Username:"/>
+<input type="password" name="password" label="Password:"/></form></auth><host-scan>
+<host-scan-ticket>1234</host-scan-ticket><host-scan-token>5678</host-scan-token>
+<host-scan-base-uri>/CACHE/sdesktop/install</host-scan-base-uri><host-scan-wait-uri>/+CSCOE+/sdesktop/wait.html</host-scan-wait-uri>
+</host-scan></config-auth>""",
+}
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -141,8 +195,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _read_body(self):
         length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
+        return self.rfile.read(length).decode() if length else ""
+
+    def _check_code(self, sent):
+        """The reply to a request that must carry the right code."""
+        right = ">%s</" % CODE in sent
+        sys.stderr.write("MOCK code %s\n" % ("accepted" if right else "refused"))
+        time.sleep(MODE["code_hold"])
+        self._send_xml(BODY_DONE if right else BODY_PASS.replace("Please enter your password.", "Try again."), [
+            "webvpncontext=%s; Secure; HttpOnly" % MOCK_CONTEXT,
+        ] + (["webvpn=%s; Secure; HttpOnly" % MOCK_COOKIE] if right else []))
 
     def _send_xml(self, body, cookies):
         data = body.encode()
@@ -156,20 +218,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        self._read_body()
+        sent = self._read_body()
         if self.path == "/":
-            body = BODY_GROUPS if MODE["groups"] else (BODY_OTP if MODE["otp"] else BODY_USER)
+            body = FIRST[MODE["first"]] if MODE["first"] else BODY_GROUPS if MODE["groups"] else (BODY_OTP if MODE["otp"] else BODY_USER)
             self._send_xml(body, [
                 "webvpncontext=; expires=Thu, 01 Jan 1970 22:00:00 GMT; "
                 "path=/; Secure; HttpOnly",
             ])
         elif self.path == "/auth":
             self.auth_count += 1
-            if self.auth_count == 1:
+            if MODE["otp"]:
+                self._check_code(sent)
+            elif self.auth_count == 1:
                 self._send_xml(BODY_PASS, [
                     "webvpncontext=%s; Max-Age=120; Secure; HttpOnly"
                     % MOCK_CONTEXT,
                 ])
+            elif MODE["question"] and self.auth_count == 2:
+                self._send_xml('<?xml version="1.0" encoding="UTF-8"?>\n' + QUESTIONS[MODE["question"]], [])
+            elif MODE["question"] == "menu" and ">2</" in sent:
+                self._send_xml('<?xml version="1.0" encoding="UTF-8"?>\n' + QUESTIONS["sms"], [])
+            elif MODE["question"]:
+                self._check_code(sent.replace(">1</", ">%s</" % CODE) if MODE["question"] == "menu" else sent)
             elif MODE["reject"]:
                 self._send_xml(BODY_FAILED, [])
             elif MODE["expire"] is not None:
@@ -202,7 +272,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-MODE = {"hold": 0.0, "expire": None, "reject": False, "groups": False, "otp": False}
+MODE = {"hold": 0.0, "expire": None, "reject": False, "groups": False, "otp": False,
+        "question": None, "code_hold": 0.0, "first": None}
 
 
 
@@ -222,6 +293,12 @@ def main():
         if flag in args:
             value = float(args[args.index(flag) + 1])
             MODE["hold" if flag == "--approval-hold" else "expire"] = value
+    if "--question" in args:
+        MODE["question"] = args[args.index("--question") + 1]
+    if "--first" in args:
+        MODE["first"] = args[args.index("--first") + 1]
+    if "--code-hold" in args:
+        MODE["code_hold"] = float(args[args.index("--code-hold") + 1])
     MODE["reject"] = "--reject-password" in args
     MODE["groups"] = "--groups" in args
     MODE["otp"] = "--otp" in args

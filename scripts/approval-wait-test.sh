@@ -15,6 +15,14 @@
 #   declined  "Login failed." 4 s after the held password, before an
 #             approval could expire -> asked once more, then stops as a
 #             failed phone confirmation, never as a wrong password (§43)
+#   no-*      ways to sign in that need more than answers (§126.4): browser
+#             sign-in, a posture check, a new password, a login group that
+#             the account does not name. Each stops at once and says why.
+#   code-*    the gateway wants a one-time code as well (§126): in a form of
+#             its own of any shape, or in the password's form; the user is
+#             asked in the gateway's words, the right code goes on, a wrong
+#             one stops. A form that only asks for the password again stops
+#             at once, however it is written.
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 HELPER=${1:-$REPO/.local-build/AlwaysConnectHelper}
@@ -31,7 +39,8 @@ check() { if [ "$2" = yes ]; then echo "PASS $1"; else echo "FAIL $1"; FAILS=$((
 has() { grep -q -- "$1" "$W/$2.out" && echo yes || echo no; }
 hasnt() { grep -q -- "$1" "$W/$2.out" && echo no || echo yes; }
 
-# run <name> <attempts> <mock flags...>: engine output in $W/<name>.out
+# run <name> <attempts> <mock flags...>: engine output in $W/<name>.out.
+# $ANSWERS: lines that answer the gateway's questions, in order.
 run() {
     local name=$1 attempts=$2 port; shift 2
     # The mock keeps the OS-assigned port bound from launch through the test.
@@ -54,18 +63,20 @@ run() {
     mkdir -p "$W/$name"
     local extra=()
     [ -n "${GROUP:-}" ] && extra+=(--group "$GROUP")
-    ( printf 'testpass\n' | ALWAYSCONNECT_TEST_APPROVAL_MIN=${APPROVAL_MIN:-2} ALWAYSCONNECT_TEST_PUSH_BACKOFF=1 \
+    local started=$SECONDS
+    ( printf 'testpass\n%s' "${ANSWERS:-}" | ALWAYSCONNECT_TEST_APPROVAL_MIN=${APPROVAL_MIN:-2} ALWAYSCONNECT_TEST_PUSH_BACKOFF=1 \
         "$HELPER" run-once --server "https://127.0.0.1:$port" --user testuser "${extra[@]+"${extra[@]}"}" --cafile "$W/ca.pem" \
-        --max-attempts "$attempts" --no-routes --cookie-store "$W/$name/session.json" --support-dir "$W/$name" \
+        --max-attempts "$attempts" --no-routes --debug-child-output --cookie-store "$W/$name/session.json" --support-dir "$W/$name" \
         > "$W/$name.out" 2>&1 ) &
     local rp=$!
     ( sleep 60; kill $rp 2>/dev/null ) & local wp=$!
     wait $rp 2>/dev/null
+    echo $((SECONDS - started)) > "$W/$name.seconds"
     kill $wp $mp 2>/dev/null
     wait $mp 2>/dev/null || true
 }
 
-# The five scenarios share nothing (own port, directory and output), so
+# The scenarios share nothing (own port, directory and output), so
 # they run at once; the checks below read their outputs afterwards.
 run approved 1 --approval-hold 6 & approval_pids=("$!")
 run quick 1 & approval_pids+=("$!")
@@ -73,13 +84,29 @@ run expired 2 --approval-expire 4 & approval_pids+=("$!")
 run rejected 3 --reject-password & approval_pids+=("$!")
 APPROVAL_MIN=60 run declined 3 --approval-expire 4 & approval_pids+=("$!")
 GROUP=WrongGroup run badgroup 3 --groups & approval_pids+=("$!")
-run otp 3 --otp & approval_pids+=("$!")
+WRONG=135790
+ANSWERS=$'246810\n' run code-form 1 --question arrow & approval_pids+=("$!")
+ANSWERS=$'246810\n' run code-other-names 1 --question other-names & approval_pids+=("$!")
+ANSWERS=$'777001\n246810\n' run code-two-fields 1 --question two-fields & approval_pids+=("$!")
+ANSWERS=$'246810\n' run code-beside 1 --otp & approval_pids+=("$!")
+ANSWERS=$'246810\n' run code-slow 1 --question arrow --code-hold 5 & approval_pids+=("$!")
+ANSWERS="$WRONG"$'\n' run code-wrong 3 --question arrow & approval_pids+=("$!")
+ANSWERS="$WRONG"$'\n' run code-beside-wrong 3 --otp & approval_pids+=("$!")
+ANSWERS=$'1\n' run code-menu-push 1 --question menu --code-hold 5 & approval_pids+=("$!")
+ANSWERS=$'2\n246810\n' run code-menu-sms 1 --question menu & approval_pids+=("$!")
+run code-unanswered 3 --question arrow & approval_pids+=("$!")
+run no-sso 3 --first sso & approval_pids+=("$!")
+run no-sso-external 3 --first sso-external & approval_pids+=("$!")
+run no-posture 3 --first posture & approval_pids+=("$!")
+run no-new-password 3 --question new-password & approval_pids+=("$!")
+run no-group 3 --groups & approval_pids+=("$!")
+run code-refusal 3 --question bare-refusal & approval_pids+=("$!")
 setup_failed=0
 for pid in "${approval_pids[@]}"; do wait "$pid" || setup_failed=1; done
 [ "$setup_failed" -eq 0 ] || exit 1
 
 check "approved: the held password shows as waiting for the phone" "$(has '^STATE awaiting-approval' approved)"
-check "approved: the answer ends the wait" "$(grep -A1 '^STATE awaiting-approval' "$W/approved.out" | grep -q 'approval answered' && echo yes || echo no)"
+check "approved: the answer ends the wait" "$(grep '^STATE' "$W/approved.out" | grep -A1 '^STATE awaiting-approval' | grep -q 'approval answered' && echo yes || echo no)"
 check "approved: not taken as a rejected password" "$(hasnt 'TERMINAL auth-failure' approved)"
 
 check "quick: an instant answer never shows as an approval wait" "$(hasnt 'awaiting-approval' quick)"
@@ -105,12 +132,45 @@ check "badgroup: stops as auth-failure without retrying" "$(has 'TERMINAL auth-f
 check "badgroup: never shows as an approval wait" "$(hasnt 'awaiting-approval' badgroup)"
 check "badgroup: no second try" "$(hasnt 'attempt 2' badgroup)"
 
-check "otp: stops cleanly with extra-input message" "$(has '网关要求额外验证输入' otp)"
-check "otp: stops as auth-failure without retrying" "$(has 'TERMINAL auth-failure' otp)"
-check "otp: never shows as an approval wait" "$(hasnt 'awaiting-approval' otp)"
-check "otp: no second try" "$(hasnt 'attempt 2' otp)"
+asks() { grep -Fxq -- "QUESTION $2" "$W/$1.out" && echo yes || echo no; }
+check "code-form: asks in the gateway's own words" \
+    "$(asks code-form '请打开手机上的验证 App -> 工作台 -> 动态口令，输入六位验证码.')"
+check "code-other-names: asks whatever the form is called" "$(asks code-other-names 'Code sent -> check your phone')"
+check "code-two-fields: asks for the first field" "$(asks code-two-fields 'Serial')"
+check "code-two-fields: then for the second" "$(asks code-two-fields '序号后面的口令')"
+check "code-beside: asks for the code in the password's own form" \
+    "$(asks code-beside 'Please enter your credentials and OTP. | OTP')"
+for name in code-form code-other-names code-two-fields code-beside code-slow code-menu-push code-menu-sms; do
+    check "$name: the gateway took the code" "$(grep -q 'MOCK code accepted' "$W/$name.mock" && echo yes || echo no)"
+    check "$name: the login went on to the tunnel" "$(grep -q 'MOCK CONNECT' "$W/$name.mock" && echo yes || echo no)"
+done
+check "code-menu-push: shows the choices" \
+    "$(asks code-menu-push 'Choose how to verify: | 1 - Push to phone | 2 - Text message | Enter a number or a passcode')"
+check "code-menu-sms: the choice leads to the next question" "$(asks code-menu-sms 'Enter the code from the text message')"
+check "code-slow: checking the code is not shown as waiting for the phone" "$(hasnt 'awaiting-approval' code-slow)"
+check "code-unanswered: stopping while it asks ends the login" "$(has 'TERMINAL manual-stop' code-unanswered)"
+check "code-wrong: stops and says so" "$(has '二次验证没有通过' code-wrong)"
+check "code-beside-wrong: says it may be the password or the code" "$(has '密码或验证码没有通过' code-beside-wrong)"
+check "code-refusal: never taken for a question" "$(hasnt '^QUESTION' code-refusal)"
+check "code-refusal: stops at once" "$([ "$(cat "$W/code-refusal.seconds")" -le 8 ] && echo yes || echo no)"
+for name in code-wrong code-beside-wrong code-refusal; do
+    check "$name: stops as auth-failure" "$(has 'TERMINAL auth-failure' $name)"
+    check "$name: no second try (anti-lockout)" "$(hasnt 'attempt 2' $name)"
+done
+stops() {
+    check "$1: says why" "$(has "^STATE disconnected $2" "$1")"
+    check "$1: stops as auth-failure" "$(has 'TERMINAL auth-failure' "$1")"
+    check "$1: no second try, no question" "$(grep -qE 'attempt 2|^QUESTION' "$W/$1.out" && echo no || echo yes)"
+    check "$1: at once" "$([ "$(cat "$W/$1.seconds")" -le 8 ] && echo yes || echo no)"
+}
+stops no-sso '网关要求在浏览器里完成单点登录'
+stops no-sso-external '网关要求在浏览器里完成单点登录'
+stops no-posture '网关要求先检查这台 Mac 的安全状态'
+stops no-new-password '网关要求先修改密码'
+stops no-group '网关有多个登录组'
+grep -qE "246810|$WRONG|777001" "$W"/*.out && check "codes never in the output" no || check "codes never in the output" yes
 
 grep -q testpass "$W"/*.out && check "password never in the output" no || check "password never in the output" yes
-[ $FAILS -eq 0 ] || for f in "$W"/*.out; do echo "== $f"; grep -E '^(STATE|TERMINAL)' "$f"; done
+[ $FAILS -eq 0 ] || for f in "$W"/*.out; do echo "== $f"; grep -E '^(STATE|QUESTION|TERMINAL)' "$f"; done
 echo "approval-wait FAILS=$FAILS"
 [ $FAILS -eq 0 ]

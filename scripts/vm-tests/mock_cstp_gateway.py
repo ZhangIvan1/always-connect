@@ -135,6 +135,25 @@ def login_form(field):
 </form></auth></config-auth>"""
 
 
+# A second step at login (DESIGN §126), chosen by the word in the control file
+# "second-factor": a code after the password, a code in the password's own
+# form, or a choice of ways first. The raw ">" is what a real gateway sends.
+CODE = "246810"
+SECOND_STEPS = {
+    "code": """<message id="2" param1="请打开手机上的验证 App -> 工作台 -> 动态口令，输入六位验证码." param2="">%s</message>""",
+    "menu": "<message>Choose how to verify:&#x0A;1 - Push to phone&#x0A;2 - Text message</message>",
+    "sms": "<message>Enter the code from the text message</message>",
+}
+
+
+def second_step(kind):
+    return f"""<config-auth client="vpn" type="auth-request">
+<version who="sg">0.1(1)</version><auth id="challenge">
+{SECOND_STEPS[kind]}
+<form method="post" action="/auth"><input type="password" name="answer" label="Response:"></input></form>
+</auth></config-auth>"""
+
+
 LOGIN_COMPLETE = """<config-auth client="vpn" type="complete">
 <version who="sg">0.1(1)</version><auth id="success"><title>SSL VPN Service</title></auth>
 </config-auth>"""
@@ -199,20 +218,54 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if context == self.server.user_context and form.findtext(".//username"):
             self.server.record_login("username", form)
             self.server.record("login-password-form")
-            self.xml(login_form("password"), f"webvpncontext={self.server.context_cookie}")
+            page = login_form("password")
+            if self.server.second_factor() == "beside":
+                page = page.replace("</form>", '<input type="password" name="secondary_password" label="Second Password:" /></form>')
+            self.xml(page, f"webvpncontext={self.server.context_cookie}")
+        elif context == self.server.context_cookie and self.server.asked:
+            self.second_answer(form.findtext(".//password") or "")
         elif context == self.server.context_cookie and form.findtext(".//password"):
             self.server.record_login("password", form)
+            kind = self.server.second_factor()
+            if kind == "beside":
+                self.second_answer(form.findtext(".//secondary_password") or "")
+                return
+            if kind:
+                self.ask(kind)
+                return
             # Waiting for the phone: a real gateway keeps this answer back
             # until someone approves (DESIGN §30.9).
-            if self.server.flag("hold-approval"):
-                self.server.record("approval-pending")
-                deadline = time.monotonic() + 90
-                while self.server.flag("hold-approval") and time.monotonic() < deadline:
-                    time.sleep(0.1)
-            self.server.record("login-complete")
-            self.xml(LOGIN_COMPLETE, f"webvpn={self.server.cookie}", f"webvpncontext={self.server.context_cookie}")
+            self.complete()
         else:
             self.send_error(401)
+
+    def complete(self):
+        if self.server.flag("hold-approval"):
+            self.server.record("approval-pending")
+            deadline = time.monotonic() + 90
+            while self.server.flag("hold-approval") and time.monotonic() < deadline:
+                time.sleep(0.1)
+        self.server.record("login-complete")
+        self.xml(LOGIN_COMPLETE, f"webvpn={self.server.cookie}", f"webvpncontext={self.server.context_cookie}")
+
+    def ask(self, kind):
+        self.server.asked = kind
+        self.server.record("second-step", step=kind)
+        self.xml(second_step(kind), f"webvpncontext={self.server.context_cookie}")
+
+    def second_answer(self, answer):
+        """Records whether the answer was right, never what it was."""
+        asked, self.server.asked = self.server.asked, None
+        if asked == "menu" and answer == "2":
+            self.ask("sms")
+        elif asked == "menu" and answer == "1":
+            self.complete()
+        else:
+            self.server.record("second-answer", matches=answer == CODE)
+            if answer == CODE:
+                self.complete()
+            else:
+                self.xml(login_form("password"), f"webvpncontext={self.server.context_cookie}")
 
     def do_CONNECT(self):
         self.close_connection = True
@@ -293,6 +346,8 @@ class Gateway(http.server.ThreadingHTTPServer):
         self.cookie = secrets.token_hex(16)
         self.user_context = secrets.token_hex(16)
         self.context_cookie = secrets.token_hex(16)
+        # The second step the login in progress was asked for.
+        self.asked = None
         super().__init__(address, Handler)
 
     def https_request(self, address, first_line, body):
@@ -345,6 +400,10 @@ class Gateway(http.server.ThreadingHTTPServer):
             pass
         finally:
             raw.close()
+
+    def second_factor(self):
+        path = self.control_dir / "second-factor"
+        return path.read_text(encoding="utf-8").strip() if path.is_file() else None
 
     def flag(self, name):
         return (self.control_dir / name).is_file()

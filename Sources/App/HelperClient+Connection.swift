@@ -201,6 +201,7 @@ extension HelperClient {
         gatewayTrustFailed = false
         rejectedLoginHeld = false
         loginProtectionNotice = nil
+        clearLoginChallenge()
         sessions.invalidate(.disconnect)
         dropTracker.noteUserStop()
         let relay = takeRelay()

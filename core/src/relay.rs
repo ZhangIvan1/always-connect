@@ -321,10 +321,13 @@ impl AuthTrace {
         let Some((wait, status, body)) = self.answer.take() else { return };
         self.logged = true;
         let mut form = String::new();
-        if let Some(id) = attribute("id", "auth", &body) {
+        let id = attribute("id", "auth", &body);
+        if let Some(id) = &id {
             form += &format!(" auth={id}");
         }
-        if let Some(message) = element("message", &body).or_else(|| element("error", &body)) {
+        // Only the login form's own words. A second step (§126) can name the
+        // company's apps or part of a phone number.
+        if let Some(message) = element("message", &body).or_else(|| element("error", &body)).filter(|_| id.as_deref() == Some("main")) {
             let short: String = message.chars().take(60).collect();
             form += &format!(" message=\"{short}\"");
         }
@@ -825,6 +828,23 @@ mod tests {
         assert_eq!(lines[0], "pair 3 login: POST with the password sent, waiting for the gateway");
         assert!(lines[1].starts_with("pair 3 login: POST (password) answered after 0.0s: 200 auth=success"), "{}", lines[1]);
         assert!(!lines.iter().any(|l| l.contains("secret")));
+    }
+
+    /// The words of the login form help to tell an expired approval; those of
+    /// a second step may name the company's apps or a phone number (§126).
+    #[test]
+    fn login_trace_leaves_out_what_a_second_step_says() {
+        for (id, kept) in [("main", true), ("challenge", false), ("sms", false)] {
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let l = Arc::clone(&lines);
+            let mut t = AuthTrace::new(3, Some(Arc::new(move |s: &str| l.lock().unwrap().push(s.to_string()))));
+            t.observe(b"POST /auth HTTP/1.1\r\nContent-Length: 27\r\n\r\n<password>secret</password>", true);
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n<config-auth><auth id=\"{id}\"><message>Sent to 555</message></auth></config-auth>");
+            t.observe(reply.as_bytes(), false);
+            let lines = lines.lock().unwrap();
+            assert_eq!(lines.last().unwrap().contains("Sent to 555"), kept, "{lines:?}");
+            assert!(lines.last().unwrap().contains(&format!("auth={id}")));
+        }
     }
 
     #[test]

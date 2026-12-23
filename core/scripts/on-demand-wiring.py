@@ -241,6 +241,7 @@ final class Client {
     var cachedReplies: [(Bool?) -> Void] = []
     var holdReplies: [(Bool?) -> Void] = []
     var loginProtectionNotice: String?
+    func clearLoginChallenge() {}
     let onDemand = OnDemandController()
     let onDemandDisconnect = OnDemandDisconnect()
     let sessions = SessionTickets()

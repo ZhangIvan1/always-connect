@@ -8,6 +8,11 @@ import SwiftUI
 enum ApprovalBubbleMetrics {
     static let width: CGFloat = 320
     static let bodyHeight: CGFloat = 50
+    /// The card that asks for the gateway's extra answer (§126), around the
+    /// question: header, field, note and the space between them.
+    static func codeBodyHeight(_ question: String?) -> CGFloat {
+        118 + ChallengeForm.questionHeight(question, width: width - 22)
+    }
     static let arrowHeight: CGFloat = 7
     /// Room for the shadow inside the borderless window.
     static let sidePad: CGFloat = 20
@@ -16,12 +21,19 @@ enum ApprovalBubbleMetrics {
     /// this far over the menu bar so it is not cut flat.
     static let topPad: CGFloat = 10
     static var windowWidth: CGFloat { width + sidePad * 2 }
-    static var windowHeight: CGFloat { topPad + arrowHeight + bodyHeight + bottomPad }
+    static var windowHeight: CGFloat { windowHeight(for: nil, question: nil) }
+    static func windowHeight(for stage: ApprovalPromptTracker.Stage?, question: String?) -> CGFloat {
+        topPad + arrowHeight + (stage == .code ? codeBodyHeight(question) : bodyHeight) + bottomPad
+    }
 }
 
-/// Borderless, non-activating, never key: clicks work, focus stays
-/// where the user is typing.
+/// Borderless, non-activating: clicks work, focus stays where the user is
+/// typing. Only the code card may take the keyboard, and only when the user
+/// clicks its field (§126).
 final class ApprovalCardPanel: NSPanel {
+    /// The card shows the code field.
+    var acceptsInput = false
+
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: ApprovalBubbleMetrics.windowWidth,
                                        height: ApprovalBubbleMetrics.windowHeight),
@@ -36,9 +48,11 @@ final class ApprovalCardPanel: NSPanel {
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         animationBehavior = .none
+        // Key only for a click on a text field, never on its own.
+        becomesKeyOnlyIfNeeded = true
     }
 
-    override var canBecomeKey: Bool { false }
+    override var canBecomeKey: Bool { acceptsInput }
     override var canBecomeMain: Bool { false }
 }
 
@@ -51,6 +65,10 @@ final class ApprovalCardModel: ObservableObject {
     @Published var card: ApprovalPromptTracker.Card?
     /// Arrow position from the bubble's left edge; nil = no arrow.
     @Published var arrowX: CGFloat?
+    /// The gateway's question for the code card (§126); nil while it is read.
+    @Published var question: String?
+    @Published var submitting = false
+    @Published var codeError: String?
 }
 
 struct ApprovalCardView: View {
@@ -58,11 +76,14 @@ struct ApprovalCardView: View {
     var onHide: () -> Void
     var onOpen: () -> Void
     var onRetry: () -> Void = {}
+    var onSubmit: (String) -> Void = { _ in }
 
     var body: some View {
         Group {
             if let card = model.card {
-                ApprovalBubble(card: card, arrowX: model.arrowX, onHide: onHide, onOpen: onOpen, onRetry: onRetry)
+                ApprovalBubble(card: card, arrowX: model.arrowX, onHide: onHide, onOpen: onOpen, onRetry: onRetry,
+                               question: model.question, submitting: model.submitting, codeError: model.codeError,
+                               onSubmit: onSubmit)
             } else {
                 Color.clear.frame(width: ApprovalBubbleMetrics.width,
                                   height: ApprovalBubbleMetrics.bodyHeight + ApprovalBubbleMetrics.arrowHeight)
@@ -86,6 +107,11 @@ struct ApprovalBubble: View {
     var onOpen: () -> Void = {}
     /// 「现在重发」 on an expired request (2026-11-24).
     var onRetry: () -> Void = {}
+    /// The code card (§126): the gateway's question, sending state, error.
+    var question: String? = nil
+    var submitting = false
+    var codeError: String? = nil
+    var onSubmit: (String) -> Void = { _ in }
     /// Fixed clock for offscreen renders; nil = live.
     var now: Date?
     /// Offscreen renders: draw the glow at its brightest.
@@ -96,7 +122,7 @@ struct ApprovalBubble: View {
     /// while the phone is asked, blue while connecting, green when done.
     static func iconColor(_ stage: ApprovalPromptTracker.Stage) -> Color {
         switch stage {
-        case .waiting, .expired: return .orange
+        case .waiting, .expired, .code: return .orange
         case .gatewayReply, .configuring, .establishing: return .blue
         case .connected: return .green
         }
@@ -105,6 +131,37 @@ struct ApprovalBubble: View {
     var body: some View {
         let shape = CalloutShape(arrowX: arrowX, arrowHeight: ApprovalBubbleMetrics.arrowHeight)
         let ink: Color = scheme == .dark ? .white : .black
+        if card.stage == .code {
+            // No tap-to-open here: clicks belong to the field and the button.
+            VStack(alignment: .leading, spacing: 8) {
+                header(ink: ink)
+                ChallengeForm(question: question, submitting: submitting, error: codeError, ink: ink,
+                              width: ApprovalBubbleMetrics.width - 22, onSubmit: onSubmit)
+                    .id(card.since)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .frame(width: ApprovalBubbleMetrics.width, height: ApprovalBubbleMetrics.codeBodyHeight(question), alignment: .top)
+            .padding(.top, ApprovalBubbleMetrics.arrowHeight)
+            .background(shape.fill(.regularMaterial))
+            .background(ApprovalBubbleEdge(shape: shape, ink: ink, strength: scheme == .dark ? 1 : 0.55,
+                                           breathing: true, frozen: glowFrozen))
+            .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+        } else {
+            header(ink: ink)
+                .padding(.horizontal, 11)
+                .frame(width: ApprovalBubbleMetrics.width, height: ApprovalBubbleMetrics.bodyHeight)
+                .padding(.top, ApprovalBubbleMetrics.arrowHeight)
+                .background(shape.fill(.regularMaterial))
+                .background(ApprovalBubbleEdge(shape: shape, ink: ink, strength: scheme == .dark ? 1 : 0.55,
+                                               breathing: card.stage == .waiting, frozen: glowFrozen))
+                .contentShape(shape)
+                .onTapGesture(perform: onOpen)
+                .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+        }
+    }
+
+    private func header(ink: Color) -> some View {
         HStack(spacing: 10) {
             ApprovalCardIcon(stage: card.stage, tint: Self.iconColor(card.stage))
             VStack(alignment: .leading, spacing: 1) {
@@ -153,15 +210,82 @@ struct ApprovalBubble: View {
                 .help("先隐藏（下次请求时再出现）")
             }
         }
-        .padding(.horizontal, 11)
-        .frame(width: ApprovalBubbleMetrics.width, height: ApprovalBubbleMetrics.bodyHeight)
-        .padding(.top, ApprovalBubbleMetrics.arrowHeight)
-        .background(shape.fill(.regularMaterial))
-        .background(ApprovalBubbleEdge(shape: shape, ink: ink, strength: scheme == .dark ? 1 : 0.55,
-                                       breathing: card.stage == .waiting, frozen: glowFrozen))
-        .contentShape(shape)
-        .onTapGesture(perform: onOpen)
-        .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+    }
+}
+
+/// The gateway's question, a field for the answer and 「提交」 (§126). The
+/// answer lives only in this view until it is sent; nothing is saved.
+/// Shared by the floating bubble (autoFocus = false, never steals focus from
+/// another app) and the menu-bar panel (autoFocus = true).
+struct ChallengeForm: View {
+    var question: String?
+    var submitting: Bool
+    var error: String?
+    var ink: Color
+    /// How wide the question is laid out.
+    var width: CGFloat
+    var autoFocus = false
+    var onSubmit: (String) -> Void
+    @State private var code = ""
+    @FocusState private var fieldFocused: Bool
+
+    private static let fontSize: CGFloat = 11.5
+    private static let loading = "正在读取网关的提示…"
+
+    /// As tall as the text, so that a list of choices is seen whole; past
+    /// seven lines it scrolls.
+    static func questionHeight(_ question: String?, width: CGFloat) -> CGFloat {
+        let bounds = ((question ?? loading) as NSString).boundingRect(
+            with: NSSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: NSFont.systemFont(ofSize: fontSize)])
+        return min(ceil(bounds.height * 1.08) + 2, 110)  // SwiftUI sets the lines a little wider apart.
+    }
+
+    private var answer: String { code.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ScrollView(.vertical) {
+                Text(question ?? Self.loading)
+                    .font(.system(size: Self.fontSize))
+                    .foregroundStyle(ink.opacity(0.8))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .frame(height: Self.questionHeight(question, width: width))
+            HStack(spacing: 6) {
+                TextField("验证码或选项", text: $code)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 13, design: .monospaced))
+                    .focused($fieldFocused)
+                    .disabled(submitting)
+                    .onSubmit(send)
+                    .onChange(of: code) { _, value in
+                        if value.count > 64 { code = String(value.prefix(64)) }
+                    }
+                Button(action: send) {
+                    Text(submitting ? "提交中…" : "提交")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(minWidth: 44)
+                }
+                .disabled(submitting || answer.isEmpty)
+                .keyboardShortcut(.defaultAction)
+            }
+            Text(error ?? "按网关的提示填，回车提交。只用这一次，不会保存。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(error == nil ? ink.opacity(0.55) : Color.red)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear {
+            if autoFocus { fieldFocused = true }
+        }
+    }
+
+    private func send() {
+        guard !submitting, !answer.isEmpty else { return }
+        onSubmit(answer)
     }
 }
 
@@ -262,6 +386,9 @@ struct ApprovalCardIcon: View {
                     .font(.system(size: 14, weight: .heavy))
             case .expired:
                 Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 14, weight: .semibold))
+            case .code:
+                Image(systemName: "key.fill")
                     .font(.system(size: 14, weight: .semibold))
             }
         }

@@ -52,6 +52,7 @@ impl Shared {
             split_addresses: if c.forwarder.is_some() { c.split_addresses.len() } else { 0 },
             direct_networks: c.direct_networks(),
             tail: c.tail.clone(),
+            challenge: c.challenge.pending.clone(),
         };
         *self.info.lock().unwrap() = info;
     }
@@ -300,6 +301,8 @@ impl Shared {
         c.driver.on_drop(false);
         Self::cancel(c, Timer::ApprovalTimeout);
         Self::cancel(c, Timer::ApprovalProbe);
+        // The login being cancelled can take no answer any more (§126).
+        self.close_login_input(c);
         if let Some(child) = c.child.as_ref().filter(|_| c.child_alive()) {
             let (pid, generation) = (child.pid, child.generation);
             unsafe { libc::kill(pid, libc::SIGTERM) };
@@ -451,6 +454,7 @@ impl Shared {
         c.network.stop();
         Self::cancel(c, Timer::ApprovalTimeout);
         Self::cancel(c, Timer::ForceKill);
+        self.close_login_input(c);
         c.driver.on_manual_disconnect();
         self.publish(c);
         // Flag file first: the script's disconnect path reads it.
@@ -502,6 +506,7 @@ impl Shared {
                 }
             }
             Timer::HandBack => self.hand_back(c),
+            Timer::Challenge => self.challenge_timer(c),
             Timer::ApprovalTimeout => {
                 crate::event_history::record(crate::event_history::Code::ApprovalTimeout, None, None);
                 // openconnect still waits: the request is the gateway's to
@@ -537,8 +542,10 @@ impl Shared {
         c.credential_sent_in_attempt = true;
         c.last_credential_wait = 0.0;
         c.approval_waited = false;
-        let quiet = c.config.approval_quiet_secs;
-        self.timer(c, Timer::ApprovalProbe, quiet);
+        if !c.code_answered() {
+            let quiet = c.config.approval_quiet_secs;
+            self.timer(c, Timer::ApprovalProbe, quiet);
+        }
     }
 
     pub(super) fn credential_answered(self: &Arc<Self>, c: &mut Core) {
@@ -599,6 +606,7 @@ impl Shared {
         c.child = None;
         Self::cancel(c, Timer::ForceKill);
         Self::cancel(c, Timer::ApprovalProbe);
+        let challenge_end = self.challenge_exit(c);
         if let Some(sent) = c.credential_sent_at.take() {
             c.last_credential_wait = sent.elapsed().as_secs_f64();
         }
@@ -624,6 +632,15 @@ impl Shared {
         }
         if resume_after_exit {
             self.spawn_next(c);
+            return;
+        }
+        if let Some(e) = challenge_end {
+            // The gateway's extra question decided it (§126): a refused or
+            // unanswered code needs the user again, never an automatic retry.
+            c.driver.on_auth_outcome(AuthOutcome::Rejected);
+            c.last_error = Some(e.to_owned());
+            self.report(c, e);
+            self.finish_terminal(c, Terminal::AuthFailure, e);
             return;
         }
         if c.saw_login_failed && c.last_credential_wait >= c.config.approval_expiry_minimum {

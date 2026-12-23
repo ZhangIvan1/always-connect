@@ -209,7 +209,9 @@ struct HelperMain {
     ///       [--openconnect <path> (non-root)] [--cafile <path>] [--script <path>]
     ///       [--max-attempts <n>] [--no-routes]
     ///       [--relay-ip <ipv4> --relay-pin <pin-sha256:...>]
-    ///   Password is read as one line from stdin (piped, not prompted).
+    ///   The first line of stdin is the password (piped, not prompted), any
+    ///   further line the answer to one more question of the gateway's (§126);
+    ///   a question without an answer left stops the engine.
     /// Exit codes: 0 manual stop (SIGINT/SIGTERM), 1 auth failure,
     /// 2 usage error, 3 attempt limit reached, 4 component unavailable,
     /// 5 phone approval declined.
@@ -268,13 +270,11 @@ struct HelperMain {
             fputs("required: --server, --user\n", stderr)
             exit(2)
         }
-        // One password line from stdin. No prompt, no echo control:
-        // this is a piped test harness, not a login UI.
-        guard let passwordData = FileHandle.standardInput.availableData as Data?,
-              let password = String(data: passwordData, encoding: .utf8)?
-                .split(separator: "\n", maxSplits: 1).first.map(String.init),
-              !password.isEmpty
-        else {
+        // No prompt, no echo control: this is a piped test harness, not a
+        // login UI.
+        var answers = (String(data: FileHandle.standardInput.availableData, encoding: .utf8) ?? "")
+            .split(separator: "\n").map(String.init)
+        guard !answers.isEmpty, case let password = answers.removeFirst(), !password.isEmpty else {
             fputs("run-once: password line required on stdin\n", stderr)
             exit(2)
         }
@@ -324,9 +324,17 @@ struct HelperMain {
         let engine = CLIOrchestrator(config: config)
         let done = DispatchSemaphore(value: 0)
         var exitCode: Int32 = 0
+        let answerQueue = DispatchQueue(label: "com.alwaysconnect.runonce.answers")
         engine.onState = { state, detail in
             print("STATE \(stateName(state)) \(detail)")
             fflush(stdout)
+            // Not from inside the engine's own report.
+            answerQueue.async {
+                guard let question = engine.loginChallenge else { return }
+                print("QUESTION \(question.replacingOccurrences(of: "\n", with: " | "))")
+                fflush(stdout)
+                if answers.isEmpty { engine.stop() } else { _ = engine.answerLoginChallenge(answers.removeFirst()) }
+            }
         }
         engine.onTerminal = { reason in
             switch reason {

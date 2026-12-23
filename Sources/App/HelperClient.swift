@@ -49,6 +49,14 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         return "网络拦截尚未确认，其他应用仍可能走直连。请联系 IT 管理员。"
     }
     @Published var loginProtectionNotice: String?
+    /// The gateway asked for an extra answer besides the password (§126):
+    /// shown on demand in the panel and the bubble, never stored.
+    @Published var loginChallengePending = false
+    @Published var loginChallengeQuestion: String?
+    @Published var loginChallengeSubmitting = false
+    @Published var loginChallengeError: String?
+    @Published var loginChallengeSince: Date?
+    var loginChallengeGeneration: UInt64 = 0
     @Published var loginGatewayReadiness: LoginGatewayReadiness = .idle
     let loginPreparation = LoginGatewayPreparation()
     var loginPreparationRequest: UInt64 = 0
@@ -142,7 +150,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var ownLoginProgressText: String? {
         guard [.authenticating, .awaitingApproval, .reconnecting].contains(state) else { return nil }
         switch ApprovalPromptTracker.ownLoginSignal(detail) {
-        case .gatewayReply: return "网关已回应，等待连接结果"
+        case .challenge: return "网关要求输入验证码"
+        case .gatewayReply: return detail == ApprovalPromptTracker.challengeAnswered
+            ? "已提交，等网关确认" : "网关已回应，等待连接结果"
         case .configuring: return "隧道协商完成，正在配置 Cisco 网络"
         default: return nil
         }
@@ -499,6 +509,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { GeoUpdater.shared.checkIfDue(networkReady: true) }
         }
         self.detail = detail
+        syncLoginChallenge(state: parsed, detail: detail)
         if parsed != .connected { splitWarning = nil }
         if parsed != old || !canReadSplitActivity, dnsNotice != nil { dnsNotice = nil }
         if parsed != old {
@@ -567,7 +578,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 self.terminalReasonCode = reason
                 self.dropRetryCount = retries
                 self.applyTerminalToDrop(reason, retries: retries)
-                Notifier.shared.notifyTerminal(reasonCode: reason)
+                Notifier.shared.notifyTerminal(reasonCode: reason, detail: self.lastError ?? self.detail)
             }
         }
     }
@@ -698,6 +709,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         helperAvailable = false
         holdReadVersion &+= 1
         rejectedLoginHeld = false
+        clearLoginChallenge()
         // Pending replies from the stopped service cannot confirm that its
         // replacement is already running the standalone proxy.
         proxyOnlyStatusVersion &+= 1

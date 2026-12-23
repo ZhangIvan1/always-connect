@@ -216,6 +216,12 @@ final class CLIOrchestrator {
     func updateEgress(_ json: String) { ac_oc_update_egress(handle, json) }
     func recheckEgressFailures(_ group: UInt32) -> Bool { ac_oc_recheck_egress(handle, group) }
     func retryNow() -> Bool { ac_oc_retry_now(handle) }
+
+    /// The gateway's extra question besides the password, waiting for the
+    /// user (DESIGN.md §126); nil when nothing waits.
+    var loginChallenge: String? { NetworkGuard.take(ac_oc_login_challenge(handle)) }
+    /// The user's answer, written once to the waiting login.
+    func answerLoginChallenge(_ code: String) -> Bool { ac_oc_answer_challenge(handle, code) == 1 }
     func allowEgressCountry(_ country: String, group: UInt32, started: Double, evidence: String,
                             expected: EgressProtection) -> [String]? {
         guard let cfg = try? JSONEncoder().encode(expected),
@@ -346,6 +352,10 @@ func ac_oc_set_egress_probe_with_peer(_ e: OpaquePointer, _ ctx: UnsafeMutableRa
 private func ac_oc_recheck_egress(_ e: OpaquePointer, _ group: UInt32) -> Bool
 @_silgen_name("ac_oc_retry_now")
 private func ac_oc_retry_now(_ e: OpaquePointer) -> Bool
+@_silgen_name("ac_oc_login_challenge")
+private func ac_oc_login_challenge(_ e: OpaquePointer) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_oc_answer_challenge")
+private func ac_oc_answer_challenge(_ e: OpaquePointer, _ code: UnsafePointer<CChar>) -> UInt32
 @_silgen_name("ac_oc_allow_egress_country")
 private func ac_oc_allow_egress_country(_ e: OpaquePointer, _ cfg: UnsafePointer<CChar>, _ group: UInt32, _ started: Double,
                                         _ country: UnsafePointer<CChar>, _ evidence: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?

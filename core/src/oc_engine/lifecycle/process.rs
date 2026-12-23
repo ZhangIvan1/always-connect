@@ -164,6 +164,8 @@ impl Shared {
         c.saw_stdin_eof = false;
         c.auth_error = None;
         c.credential_sent_in_attempt = false;
+        self.close_login_input(c);
+        c.challenge = Default::default();
         c.transport_error = None;
         c.gateway_answered = false;
         c.gave_back_in_login = false;
@@ -249,6 +251,9 @@ impl Shared {
             args.push(format!("--script={}", shell_quoted(&c.config.script_path)));
         }
         args.push("--dump-http-traffic".into());
+        // Never a browser started by root; a gateway that wants one is told
+        // from its form (§126.4).
+        args.push("--external-browser=/usr/bin/false".into());
 
         let support = c.support();
         let mut cmd = Command::new(&executable);
@@ -308,15 +313,19 @@ impl Shared {
         *self.child_pid.lock().unwrap() = Some((pid, Arc::clone(&alive)));
         c.out_buffer.clear();
         c.err_buffer.clear();
-        // Feed the credential once, then close stdin at once: a second
+        // Feed the credential once. A cookie closes stdin at once: a second
         // read (a re-prompt) sees EOF and the child exits instead of
-        // hanging (measured 2026-10-31).
+        // hanging (measured 2026-10-31). A password keeps it until the
+        // gateway's reply shows whether it asks one more question (§126).
         if let Some(mut stdin) = child.stdin.take() {
             // macOS only: elsewhere the Rust runtime already ignores SIGPIPE.
             #[cfg(target_os = "macos")]
             unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
             credential.push('\n');
-            let _ = stdin.write_all(credential.as_bytes());
+            let fed = stdin.write_all(credential.as_bytes()).is_ok();
+            if fed && c.fed == Credential::Password {
+                self.begin_login_input(c, stdin);
+            }
         }
         wipe(&mut credential);
         let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -375,6 +384,9 @@ impl Shared {
         for line in lines {
             self.handle_line(c, &line, stdout);
         }
+        if !stdout {
+            self.observe_prompt(c);
+        }
     }
 
     pub(in crate::oc_engine) fn handle_line(self: &Arc<Self>, c: &mut Core, line: &str, stdout: bool) {
@@ -400,10 +412,17 @@ impl Shared {
             }
             if line.starts_with("Auth choice \"") && line.ends_with("\" not available") {
                 c.auth_error = Some(LOGIN_BAD_GROUP);
+                self.close_login_input(c);
             } else if c.config.relay.is_none()
                 && (line.contains("A TLS fatal alert has been received") || line.contains("certificate required"))
             {
                 c.transport_error = Some(LOGIN_CLIENT_CERT_REQUIRED);
+            } else if line.starts_with("No SSO handler") {
+                c.auth_error = Some(LOGIN_SSO);
+            } else if line.contains("asked us to run CSD hostscan") {
+                c.auth_error = Some(LOGIN_POSTURE);
+            } else if line.starts_with("Multiple-certificate authentication requires a second certificate") {
+                c.auth_error = Some(LOGIN_SECOND_CERT);
             } else if line.contains("fgets (stdin):") {
                 c.saw_stdin_eof = true;
             }
@@ -413,6 +432,7 @@ impl Shared {
         if !stdout && c.config.relay.is_none()
             && line.starts_with("Certificate from VPN server \"") && line.ends_with("\" failed verification.") {
             crate::event_history::record(crate::event_history::Code::CertificateRejected, None, None);
+            self.close_login_input(c);
             self.reject_certificate(c, 0, true);
             return;
         }
@@ -434,6 +454,7 @@ impl Shared {
             c.tail.drain(..extra);
         }
         if let Some(payload) = line.strip_prefix("AC_HOOK ") {
+            self.close_login_input(c);
             self.handle_hook(c, payload);
             return;
         }
@@ -473,15 +494,22 @@ impl Shared {
             cookie_save(&c.config.cookie_store_path, &cookie, &c.config.server);
             return;
         }
-        if line.starts_with("> ") && line.contains("<password>") {
+        if Self::carries_login_input(c, line) {
+            self.login_input_sent(c);
             self.credential_sent(c);
-        } else if line.starts_with("Got HTTP response:") && c.credential_sent_at.is_some() {
-            self.credential_answered(c);
+        } else if line.starts_with("Got HTTP response:") {
+            self.gateway_reply_began(c);
+            if c.credential_sent_at.is_some() {
+                self.credential_answered(c);
+            }
+        }
+        if stdout {
+            self.observe_auth_reply(c, line);
         }
         if !stdout && line.contains("Login failed.") {
-            // The child re-prompts after this line; stdin is closed, so
-            // it exits; a terminate 3 s later is the backstop.
+            // The child re-prompts after this line; stdin closes, so it exits; a terminate 3 s later is the backstop.
             c.saw_login_failed = true;
+            self.close_login_input(c);
             self.timer(c, Timer::ForceKill, 3.0);
         }
     }

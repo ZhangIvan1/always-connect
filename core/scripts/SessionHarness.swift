@@ -930,6 +930,50 @@ struct SessionHarness {
             check(r == true, "switch-off replied")
             check(!NetworkGuard.shared.isHolding, "the adopted set is gone")
             assertReleased("protection-off-adopted", adoptedReferences: 1)
+        case "own-login-challenge":
+            // §126: gateway asks for a one-time code after the password;
+            // HelperSession exposes the question and forwards the answer once,
+            // and stops without auto-retry if the code is refused.
+            func challenge() -> (Bool, String)? {
+                sync { reply in session.getLoginChallenge { pending, question in reply((pending, question)) } }
+            }
+            func answer(_ code: String) -> Bool? {
+                sync { reply in session.answerLoginChallenge(code, withReply: reply) }
+            }
+            func detail() -> String {
+                sync { reply in session.getStatus { _, d in reply(d) } } ?? ""
+            }
+            check(challenge()?.0 == false, "no challenge before login")
+            check(answer("123456") == false, "answer refused before login")
+            setenv("FAKE_CHALLENGE", "123456", 1)
+            defer { unsetenv("FAKE_CHALLENGE") }
+            check(connect(session) == true, "challenge login accepted")
+            check(waitFor(8) { challenge()?.0 == true }, "service surfaces pending gateway challenge")
+            check(challenge()?.1 == "Open token app -> enter 6-digit code.",
+                  "gateway prompt decoded: \(challenge()?.1 ?? "")")
+            check(detail() == "网关要求输入验证码", "status detail reports pending challenge (\(detail()))")
+            check(answer("   ") == false && answer("12\n34") == false, "blank or multi-line answer refused")
+            check(challenge()?.0 == true, "challenge stays pending after rejected input")
+            check(answer(" 123456 ") == true, "valid code accepted once")
+            check(challenge()?.0 == false && answer("123456") == false, "one answer per challenge")
+            check(waitFor(10) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "tunnel connects after challenge answer")
+            check(disconnect(session), "disconnect replied")
+            _ = waitFor(15) {
+                (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
+            }
+            assertReleased("own-login-challenge")
+            // Wrong code: stops with AuthFailure (2), never auto-retried.
+            setenv("FAKE_CHALLENGE", "654321", 1)
+            check(connect(session) == true, "second challenge login accepted")
+            check(waitFor(8) { challenge()?.0 == true }, "second challenge pending")
+            check(answer("000000") == true, "wrong code forwarded")
+            check(waitFor(10) { status(session) == SessionDriverClient.State.disconnected.rawValue },
+                  "refused code stops login")
+            let terminalReason: Int? = sync { reply in session.getSessionInfo { reason, _ in reply(reason) } }
+            check(terminalReason == 2, "refused code reports AuthFailure (got \(terminalReason ?? -1))")
+            check(detail().hasPrefix("二次验证没有通过"), "refused code detail: \(detail())")
+            check(disconnect(session), "cleanup after refused code")
         case "held-allow-update":
             // §30.1: held with no engine, the App's new LAN gets through.
             writeOwnRecord(connected: false)

@@ -155,6 +155,7 @@ final class ControlServer {
                 let message: String
                 switch waiting {
                 case "phone": message = "等手机确认登录超时"
+                case "code": message = "等输入验证码超时"
                 case "admin": message = "等管理员授权超时"
                 case "keychain": message = "等钥匙串授权超时"
                 default: message = "等候指定状态超时"

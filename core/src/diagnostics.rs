@@ -808,6 +808,9 @@ fn engine(value: &Value) -> &'static str {
 pub(crate) fn detail(value: &Value) -> Cow<'static, str> {
     match value.as_str() {
         Some("等待网络恢复") => "等待网络恢复".into(),
+        Some(crate::oc_engine::challenge::CHALLENGE_DETAIL) => {
+            crate::oc_engine::challenge::CHALLENGE_DETAIL.into()
+        }
         other => {
             let text = other.unwrap_or("");
             crate::oc_engine::login_failure_detail(text).map(Cow::Borrowed)

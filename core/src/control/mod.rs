@@ -427,6 +427,7 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
         };
         let waiting = match status["waiting"].as_str() {
             Some("phone") if state != "等手机确认" => " · 等手机确认",
+            Some("code") => " · 等输入验证码",
             Some("admin") => " · 等管理员授权",
             Some("keychain") => " · 等钥匙串授权",
             _ => "",
@@ -790,6 +791,18 @@ mod tests {
                 false
             ),
             "Cisco · 正在重连 · 网络已拦截"
+        );
+        assert_eq!(
+            render(
+                "status",
+                &json!({"result": {
+                    "connection": {"engine": "own", "state": "connecting", "pause_reason": null},
+                    "drop_protection": {"holding": true},
+                    "waiting": "code"
+                }}),
+                false
+            ),
+            "Cisco · 连接中 · 网络已拦截 · 等输入验证码"
         );
         let req = argv(&["traffic", "--via", "proxy", "--query", "example"]).unwrap();
         assert_eq!(req.action, "traffic");
