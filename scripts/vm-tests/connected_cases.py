@@ -215,6 +215,7 @@ class Questions:
             # The panel puts the cursor in the field itself. The bubble must
             # not take the keyboard from another program, so click it there.
             self.ui.point(field["x"], field["y"])
+            time.sleep(0.5)  # A key sent before the field has the cursor is lost.
         self.ui.keys(text if button else f"{text}<enter>")
         if button:
             time.sleep(0.5)
