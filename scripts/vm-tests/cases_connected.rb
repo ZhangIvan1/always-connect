@@ -716,7 +716,9 @@ def case_own_tun_21(scratch)
     wait_until(15, 'The gateway never got the choice of the phone') { own_tun_events(session.directory, 'approval-pending').any? }
     # Longer than it takes to call an unanswered password a request on the phone.
     sleep 5
-    check(connected_state == 'authenticating', 'Waiting for the gateway after an answer was reported as something else')
+    status = cli_json('status')
+    check(%w[connecting authenticating].include?(status.dig('connection', 'state')) && status['waiting'].nil?,
+          'Waiting for the gateway after an answer was reported as something else')
     lifecycle_mark(id, 'phone-chosen')
     lifecycle_wait(id, 'phone-bubble', 40)
     File.unlink(hold)
