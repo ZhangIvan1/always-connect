@@ -7293,5 +7293,5 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
 
 - Rust：`core/src/oc_engine/challenge_tests.rs`，走真的队列、管道和替身 openconnect。
 - 整环模拟（`OWN-13`）：`scripts/approval-wait-test.sh`，真 openconnect 9.21 加模拟网关，验证码 10 种场景、做不到的方式 5 种；同一脚本放回 PR 原来的引擎有 15 项失败。`scripts/session-test.sh own-login-challenge` 走后台服务会话。
-- 来宾：`OWN-TUN-20`（气泡输错、面板输对）、`OWN-TUN-21`（选短信再输码、选推送、同一张表单），签名 App 加模拟网关，在屏幕上点击和输入。
+- 来宾：`OWN-TUN-20`（气泡输错、面板输对）、`OWN-TUN-21`（选短信再输码、选推送、同一张表单），签名 App 加模拟网关，在屏幕上点击和输入，2026-12-24 通过；故意弄坏引擎后两条都失败。
 - 真实网关：没测过，见实测清单 I52。

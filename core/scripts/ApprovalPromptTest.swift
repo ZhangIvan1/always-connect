@@ -187,9 +187,9 @@ struct ApprovalPromptTest {
         // 7 gateway extra challenge after password (§126): shown strictly on demand
         check(T.ownLoginSignal("网关要求输入验证码") == .challenge, "challenge detail maps to .challenge")
         check(T.ownLoginSignal("challenge answered") == .gatewayReply, "challenge answered maps to .gatewayReply")
-        check(T.ownLoginSignal("二次验证没有通过，已停止登录。点「重新连接」重试") == .other, "rejected code closes wait")
-        check(T.ownLoginSignal("密码或验证码没有通过，已停止登录。核对密码后点「重新连接」") == .other, "refused password or code closes wait")
-        check(T.ownLoginSignal("没有及时输入验证码，已停止登录。点「重新连接」重试") == .other, "timed-out code closes wait")
+        check(T.ownLoginSignal("二次验证没有通过，已停止登录。请重新连接再验证一次") == .other, "rejected code closes wait")
+        check(T.ownLoginSignal("密码或验证码没有通过，已停止登录。请核对密码后重新连接") == .other, "refused password or code closes wait")
+        check(T.ownLoginSignal("没有及时输入验证码，已停止登录。请重新连接") == .other, "timed-out code closes wait")
         var ch = T()
         check(ch.handle(.ownLogin, now: at(0)) == .none, "normal login before challenge shows nothing")
         guard case .show(let codeCard) = ch.handle(.challenge, now: at(5)) else {
@@ -230,7 +230,7 @@ struct ApprovalPromptTest {
         var chFail = T()
         _ = chFail.handle(.challenge, now: at(30))
         _ = chFail.handle(.gatewayReply, now: at(35))
-        check(chFail.handle(T.ownLoginSignal("二次验证没有通过，已停止登录。点「重新连接」重试"), now: at(37)) == .hide
+        check(chFail.handle(T.ownLoginSignal("二次验证没有通过，已停止登录。请重新连接再验证一次"), now: at(37)) == .hide
               && !chFail.isVisible, "rejected code hides card")
         _ = chFail.handle(.challenge, now: at(40))
         check(chFail.handle(.ended, now: at(45)) == .hide && !chFail.isVisible, "disconnect hides pending code card")

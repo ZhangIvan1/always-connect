@@ -185,11 +185,11 @@ const LOGIN_NEW_PASSWORD: &str = "网关要求先修改密码。改好后在设�
 const LOGIN_REJECTED_OR_EXTRA: &str = "登录未通过（可能是账号密码错误，或网关要求额外验证）";
 /// The answer to the gateway's extra question was refused (§126): stop, the
 /// next code needs the user anyway.
-const LOGIN_CHALLENGE_REJECTED: &str = "二次验证没有通过，已停止登录。点「重新连接」重试";
+const LOGIN_CHALLENGE_REJECTED: &str = "二次验证没有通过，已停止登录。请重新连接再验证一次";
 /// The code went out together with the password: the gateway does not say
 /// which of the two it refused.
-const LOGIN_PASSWORD_OR_CODE_REJECTED: &str = "密码或验证码没有通过，已停止登录。核对密码后点「重新连接」";
-const LOGIN_CHALLENGE_TIMEOUT: &str = "没有及时输入验证码，已停止登录。点「重新连接」重试";
+const LOGIN_PASSWORD_OR_CODE_REJECTED: &str = "密码或验证码没有通过，已停止登录。请核对密码后重新连接";
+const LOGIN_CHALLENGE_TIMEOUT: &str = "没有及时输入验证码，已停止登录。请重新连接";
 
 /// Whom to connect to after an attempt that never reached the tunnel, and
 /// whether that is the gateway. With no gateway address known, connecting to
