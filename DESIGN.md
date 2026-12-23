@@ -5382,6 +5382,7 @@ Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、
 - **发版两份包并行打（release.yml）。**
   - 新增 `package-arm64` job，与 `package-intel` 同时打包、签名并各自核对。两者都设 `ALWAYSCONNECT_SOURCES_ELSEWHERE=1`，源码包留到最后统一做。
   - `publish` 不再编译、不再签名：取回两份包，用新的 `scripts/package-sources.sh` 按两份 SOURCES 清单做一个源码包，再对两份包和源码包一起核对，然后上传。
+  - `publish` 从 2026-12-23 起用 Intel runner（维护者同意：「改」）。发 v0.7.25 时它等 Apple Silicon runner 等了约一小时，Intel 的几分钟就有。这一步在 Intel 上启动不了 arm64 的 openconnect 和代理程序，这项检查由 `package-arm64` 在 Apple Silicon 上做，其余核对不变。`package-arm64` 仍要等 Apple Silicon。验证级别：在 Intel runner 上用 v0.7.25 的两份包跑过做源码包和核对两步，2 分 20 秒通过；上传要到下次发版才走到。
   - package-release.sh 本机打包时也调用同一个 package-sources.sh，源码包的做法只保留一份实现。
 
 ### 82.3 验证级别与效果
