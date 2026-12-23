@@ -1,5 +1,7 @@
 """Host side of the cases where the VPN is already up when something goes wrong."""
 
+import time
+
 import service_cases
 from console import Console
 from lifecycle_cases import HELPER, _file_absent, _guest_result, _host, _job_pid, _launch, _open_panel, _require
@@ -207,13 +209,19 @@ class Questions:
             self.ui.panel()
         self.says("需要输入验证码", *words)
         self.ui.shot(f"question-{number}")
+        field = self.ui.expect("The field for the code was not visible", lambda rows: next(
+            (row for row in rows if "验证码或选项" in _normalize(row["text"])), None))
         if not panel:
             # The panel puts the cursor in the field itself. The bubble must
             # not take the keyboard from another program, so click it there.
-            self.ui.click("验证码或选项", contains=True)
+            self.ui.point(field["x"], field["y"])
         self.ui.keys(text if button else f"{text}<enter>")
         if button:
-            self.ui.click("提交", contains=False)
+            time.sleep(0.5)
+            self.ui.shot(f"typed-{number}")
+            # Vision misses the white label on the button. It ends the field's
+            # row: 218 points right of the placeholder's middle, on a 2x screen.
+            self.ui.point(field["x"] + 436 / 2048, field["y"])
         (self.output / f"answered-{number}").touch()
 
 
