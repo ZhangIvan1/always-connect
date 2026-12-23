@@ -2,21 +2,27 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// The approval reminder (DESIGN.md §29, UI-DESIGN.md "等批准"): while
+/// The approval reminder (DESIGN.md §29, §126, UI-DESIGN.md "等批准"): while
 /// a login waits on the phone, a small bubble drops out of the menu-bar
 /// icon, says what to do and how long it has waited, and goes back
 /// into the icon by itself once connected. A reminder, not a blocker
 /// (user, 2026-11-06): small, no sound, nothing to click away first.
+/// When a gateway asks for a one-time code after the password (§126), the
+/// same bubble expands on demand with the gateway's prompt and an input
+/// field (even if the phone-approval reminder setting is off), stepping aside
+/// whenever the menu-bar panel is open.
 ///
 /// - Never takes keyboard focus (non-activating panel): typing in
-///   another app goes on undisturbed.
+///   another app goes on undisturbed. Only the code card may become key,
+///   and only when the user clicks its field (§126).
 /// - On every Space and over full-screen apps; when the icon is not on
 ///   screen (full-screen menu bar hidden, crowded notch) it sits at the
 ///   top centre of the screen instead, without the arrow.
 /// - Click it to open the panel; × hides it for this wait, it comes
 ///   back on the next request.
 /// - Off in Settings (通用 → 等手机批准时在菜单栏下提醒): only the
-///   system notification, as before.
+///   system notification, as before (except a gateway code challenge, which
+///   needs input to proceed).
 final class ApprovalPrompt {
     static let shared = ApprovalPrompt()
 
@@ -33,8 +39,12 @@ final class ApprovalPrompt {
     private var tracker = ApprovalPromptTracker()
     private let model = ApprovalCardModel()
     private var panel: ApprovalCardPanel?
-    private var cancellable: AnyCancellable?
+    private var cancellables: Set<AnyCancellable> = []
     private var lingerItem: DispatchWorkItem?
+    /// True when a still-pending code card stepped aside only because the
+    /// menu-bar panel was open (so switching to an authenticator app brings
+    /// the bubble back right away, §126).
+    private var hiddenForPanel = false
 
     private init() {}
 
@@ -45,17 +55,32 @@ final class ApprovalPrompt {
         ProfileStore.loadAppSettings().isApprovalCardOn && !Self.screenIsLocked
     }
 
-    /// The panel opened from the icon: it says the same, so the bubble
-    /// steps aside for this wait.
+    /// The panel opened from the icon: it says the same (and hosts the inline
+    /// challenge box), so the bubble steps aside for this wait.
     func panelOpened() {
         guard tracker.isVisible else { return }
-        userHid()
+        hiddenForPanel = (tracker.card?.stage == .code)
+        tracker.hide()
+        dismiss(animated: true)
+    }
+
+    /// The menu-bar panel closed (for instance when the user clicked an
+    /// authenticator app to copy the code): bring the code bubble back if the
+    /// gateway is still waiting for the answer (§126).
+    func panelClosed() {
+        guard hiddenForPanel, HelperClient.shared.loginChallengePending,
+              tracker.card?.stage == .code, !Self.screenIsLocked, !isPanelOpen(),
+              let card = tracker.reopen() else { return }
+        hiddenForPanel = false
+        lingerItem?.cancel()
+        model.card = card
+        present()
     }
 
     func start() {
-        guard cancellable == nil else { return }
+        guard cancellables.isEmpty else { return }
         let client = HelperClient.shared
-        cancellable = client.$state
+        client.$state
             .combineLatest(client.$detail.map(ApprovalPromptTracker.ownLoginSignal).removeDuplicates(),
                            client.$gatewayTrustFailed)
             .map { state, progress, failed in
@@ -64,12 +89,28 @@ final class ApprovalPrompt {
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.stateChanged($0) }
+            .store(in: &cancellables)
+        client.$loginChallengeQuestion
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.model.question = $0 }
+            .store(in: &cancellables)
+        client.$loginChallengeSubmitting
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.model.submitting = $0 }
+            .store(in: &cancellables)
+        client.$loginChallengeError
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.model.codeError = $0 }
+            .store(in: &cancellables)
     }
 
-    /// Settings switched the card off: take it down now.
+    /// Settings switched the card off: take down a phone-approval card now,
+    /// leaving an active gateway code prompt alone (login needs its answer).
     func settingsChanged() {
         if AppRole.isSettings { SettingsLink.shared.send("approvalCard"); return }
         if !ProfileStore.loadAppSettings().isApprovalCardOn {
+            guard tracker.card?.kind != .challenge else { return }
+            hiddenForPanel = false
             tracker = ApprovalPromptTracker()
             dismiss(animated: true)
         } else {
@@ -83,6 +124,7 @@ final class ApprovalPrompt {
     private static func signal(_ state: HelperClient.State, progress: ApprovalPromptTracker.Signal,
                                failed: Bool) -> ApprovalPromptTracker.Signal {
         if failed { return .ended }
+        if progress == .challenge && state != .connected && state != .disconnected { return .challenge }
         // Between an expired request and the next one.
         if case .expired = progress, state != .connected, state != .disconnected { return progress }
         switch state {
@@ -91,12 +133,14 @@ final class ApprovalPrompt {
         case .connecting: return .establishing
         case .connected: return .connected
         case .disconnected: return .ended
-        case .reconnecting: return .other
+        case .reconnecting: return (progress == .gatewayReply || progress == .configuring) ? progress : .other
         }
     }
 
     private func stateChanged(_ signal: ApprovalPromptTracker.Signal) {
-        guard ProfileStore.loadAppSettings().isApprovalCardOn else { return }
+        let cardOn = ProfileStore.loadAppSettings().isApprovalCardOn
+        let forChallenge = signal == .challenge || tracker.card?.kind == .challenge
+        guard cardOn || forChallenge else { return }
         apply(signal)
     }
 
@@ -106,25 +150,33 @@ final class ApprovalPrompt {
             break
         case .show(let card):
             if isPanelOpen() {
+                hiddenForPanel = (card.stage == .code)
                 tracker.hide()
                 return
             }
+            hiddenForPanel = false
             lingerItem?.cancel()
             model.card = card
             present()
         case .update(let card):
+            hiddenForPanel = false
             model.card = card
+            syncPanelLayout(for: card.stage)
         case .finish(let card):
+            hiddenForPanel = false
             model.card = card
+            syncPanelLayout(for: card.stage)
             let item = DispatchWorkItem { [weak self] in self?.dismiss(animated: true) }
             lingerItem = item
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.successLinger, execute: item)
         case .hide:
+            hiddenForPanel = false
             dismiss(animated: true)
         }
     }
 
     private func userHid() {
+        hiddenForPanel = false
         tracker.hide()
         dismiss(animated: true)
     }
@@ -132,10 +184,14 @@ final class ApprovalPrompt {
     // MARK: - Window
 
     private func present() {
-        let panel = self.panel ?? makePanel()
+        let stage = model.card?.stage
+        let panel = self.panel ?? makePanel(for: stage)
         self.panel = panel
-        let place = placement()
+        panel.acceptsInput = (stage == .code)
+        if stage != .code, panel.isKeyWindow { panel.resignKey() }
+        let place = placement(for: stage)
         model.arrowX = place.arrowX
+        panel.contentView?.frame.size = place.frame.size
         let target = place.frame
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if panel.isVisible, panel.alphaValue > 0.9 {
@@ -153,11 +209,23 @@ final class ApprovalPrompt {
         }
     }
 
+    private func syncPanelLayout(for stage: ApprovalPromptTracker.Stage) {
+        guard let panel else { return }
+        panel.acceptsInput = (stage == .code)
+        if stage != .code, panel.isKeyWindow { panel.resignKey() }
+        let place = placement(for: stage)
+        model.arrowX = place.arrowX
+        panel.contentView?.frame.size = place.frame.size
+        if panel.isVisible {
+            panel.setFrame(place.frame, display: true)
+        }
+    }
+
     /// Under the menu-bar icon with the arrow on it, kept on screen;
     /// top centre without an arrow when the icon is not showing.
-    private func placement() -> (frame: NSRect, arrowX: CGFloat?) {
+    private func placement(for stage: ApprovalPromptTracker.Stage? = nil) -> (frame: NSRect, arrowX: CGFloat?) {
         let size = NSSize(width: ApprovalBubbleMetrics.windowWidth,
-                          height: ApprovalBubbleMetrics.windowHeight)
+                          height: ApprovalBubbleMetrics.windowHeight(for: stage))
         let pad = ApprovalBubbleMetrics.sidePad
         if let button = anchor(), let window = button.window, window.isVisible,
            window.occlusionState.contains(.visible), let screen = window.screen {
@@ -181,6 +249,8 @@ final class ApprovalPrompt {
         lingerItem?.cancel()
         lingerItem = nil
         guard let panel, panel.isVisible else { return }
+        panel.acceptsInput = false
+        if panel.isKeyWindow { panel.resignKey() }
         guard animated else { release(panel); return }
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let frame = panel.frame
@@ -202,13 +272,14 @@ final class ApprovalPrompt {
     /// after a wait the user had hidden). The window and its SwiftUI
     /// tree go with the card; the next request builds them again.
     private func release(_ panel: ApprovalCardPanel) {
+        panel.acceptsInput = false
         panel.orderOut(nil)
         panel.contentView = nil
         if self.panel === panel { self.panel = nil }
         model.card = nil
     }
 
-    private func makePanel() -> ApprovalCardPanel {
+    private func makePanel(for stage: ApprovalPromptTracker.Stage?) -> ApprovalCardPanel {
         let panel = ApprovalCardPanel()
         let view = ApprovalCardView(
             model: model,
@@ -217,10 +288,11 @@ final class ApprovalPrompt {
                 self?.userHid()
                 self?.openPanel()
             },
-            onRetry: { ActionDispatcher.ui("retry-login") })
+            onRetry: { ActionDispatcher.ui("retry-login") },
+            onSubmit: { HelperClient.shared.submitLoginChallenge($0) })
         let host = FirstClickHostingView(rootView: view)
         host.frame.size = NSSize(width: ApprovalBubbleMetrics.windowWidth,
-                                 height: ApprovalBubbleMetrics.windowHeight)
+                                 height: ApprovalBubbleMetrics.windowHeight(for: stage))
         panel.contentView = host
         return panel
     }

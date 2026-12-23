@@ -179,6 +179,47 @@ struct ApprovalPromptTest {
         hiddenExpiry.hide()
         if case .show = hiddenExpiry.handle(.expired(30), now: at(100)) {} else { check(false, "expiry ends a hidden wait and shows") }
 
+        // 7 gateway extra challenge after password (§126): shown strictly on demand
+        check(T.ownLoginSignal("网关要求输入验证码") == .challenge, "challenge detail maps to .challenge")
+        check(T.ownLoginSignal("challenge answered") == .gatewayReply, "challenge answered maps to .gatewayReply")
+        check(T.ownLoginSignal("验证码没有通过，已停止登录。点「重新连接」后输入新的验证码") == .other, "rejected code closes wait")
+        check(T.ownLoginSignal("没有及时输入验证码，已停止登录。点「重新连接」重试") == .other, "timed-out code closes wait")
+        var ch = T()
+        check(ch.handle(.ownLogin, now: at(0)) == .none, "normal login before challenge shows nothing")
+        guard case .show(let codeCard) = ch.handle(.challenge, now: at(5)) else {
+            check(false, "challenge opens the code card"); exit(1)
+        }
+        check(codeCard.kind == .challenge && codeCard.stage == .code && codeCard.title == "需要输入验证码",
+              "code card fields: \(codeCard.title)")
+        check(codeCard.subtitle(now: at(17)) == "密码已通过，网关要求二次验证 · 0:12",
+              "code card subtitle: \(codeCard.subtitle(now: at(17)))")
+        check(ch.handle(.challenge, now: at(10)) == .none, "duplicate challenge keeps clock")
+        check(ch.handle(.ownLogin, now: at(11)) == .none, "unrelated status keeps code card")
+        ch.hide()
+        check(!ch.isVisible, "code card hidden while menu-bar panel is open")
+        if let restored = ch.reopen() {
+            check(restored == codeCard && ch.isVisible, "reopen restores the same pending code card")
+        } else { check(false, "reopen returns pending code card") }
+        if case .update(let sent) = ch.handle(.gatewayReply, now: at(20)) {
+            check(sent.kind == .challenge && sent.stage == .gatewayReply && sent.title == "验证码已提交",
+                  "submitted code updates title: \(sent.title)")
+        } else { check(false, "challenge answered updates code card") }
+        if case .update(let conf) = ch.handle(.configuring, now: at(22)) {
+            check(conf.stage == .configuring && conf.title == "正在配置 Cisco 网络", "challenge configuring stage")
+        } else { check(false, "configuring updates challenge card") }
+        if case .finish(let done) = ch.handle(.connected, now: at(24)) {
+            check(done.stage == .connected && done.title == "已连接", "connected finishes challenge card")
+        } else { check(false, "connected finishes challenge card") }
+
+        // A rejected or timed-out code hides cleanly without a success flash.
+        var chFail = T()
+        _ = chFail.handle(.challenge, now: at(30))
+        _ = chFail.handle(.gatewayReply, now: at(35))
+        check(chFail.handle(T.ownLoginSignal("验证码没有通过，已停止登录。点「重新连接」后输入新的验证码"), now: at(37)) == .hide
+              && !chFail.isVisible, "rejected code hides card")
+        _ = chFail.handle(.challenge, now: at(40))
+        check(chFail.handle(.ended, now: at(45)) == .hide && !chFail.isVisible, "disconnect hides pending code card")
+
         print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
         exit(failures == 0 ? 0 : 1)
     }

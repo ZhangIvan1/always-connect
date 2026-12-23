@@ -2080,6 +2080,32 @@ expect = [
 refs = ["DESIGN §124"]
 notes = "原生链路删除后，本机仍可能有 Cisco Secure Client 自己拨上的会话，两条隧道会抢默认路由"
 
+[[case]]
+id = "OWN-13"
+feature = "own-connection"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test challenge && scripts/approval-prompt-test.sh && scripts/session-test.sh own-login-challenge"
+timeout_sec = 600
+title = "密码后网关发起二次验证码挑战按需输入，普通登录不显示且不破坏防锁号"
+run = [
+  "cd core && cargo test challenge",
+  "scripts/approval-prompt-test.sh",
+  "scripts/session-test.sh own-login-challenge",
+]
+expect = [
+  "单行与多行 XML 的 <auth id=\"challenge\"> 表单均解析引导文案并保持 stdin 等待输入，提交正确验证码后建立连接且日志与诊断不泄露明文",
+  "无需挑战的普通登录或错密码立即关闭 stdin，按防锁号停在认证失败且不出现验证码输入框",
+  "验证码错误或等待超时均以认证失败停止且不自动重试，菜单栏气泡与面板状态交接一致",
+]
+refs = ["DESIGN §126", "I52"]
+notes = "外部贡献：覆盖需要密码后追加动态口令/短信验证码的企业网关"
+
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
 [[case]]

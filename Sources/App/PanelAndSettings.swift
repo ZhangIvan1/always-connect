@@ -167,6 +167,15 @@ struct PanelView: View {
     /// Everything between the switches and the toolbar.
     private var details: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if manager.loginChallengePending, preview == nil {
+                PanelChallengeCard(
+                    question: manager.loginChallengeQuestion,
+                    since: manager.loginChallengeSince ?? Date(),
+                    submitting: manager.loginChallengeSubmitting,
+                    error: manager.loginChallengeError,
+                    onSubmit: { manager.submitLoginChallenge($0) }
+                )
+            }
             if !manager.gatewayTrustFailed, manager.state != .disconnected, let notice = manager.loginProtectionNotice {
                 Label(notice, systemImage: "lock.shield").font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
@@ -772,6 +781,7 @@ struct PanelView: View {
             guard let since = manager.connectedSince else { return server }
             return "\(server) · 已连接 \(Self.duration(Date().timeIntervalSince(since)))"
         }
+        if let progress = manager.ownLoginProgressText { return progress }
         return manager.detail.isEmpty ? manager.stateLine : manager.detail
     }
 
@@ -994,6 +1004,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in
             closing.contentView = nil
             if self?.panel === closing { self?.panel = nil }
+            ApprovalPrompt.shared.panelClosed()
             MemoryRelief.soon()  // what the panel used goes back (§45.5)
         }
     }
@@ -1086,6 +1097,48 @@ struct ProxyMark: View {
                 .foregroundStyle(Color.primary.opacity(on ? 0.9 : 0.45))
         }
         .frame(width: 28, height: 28)
+    }
+}
+
+/// Inline challenge card shown inside the menu-bar panel strictly on demand
+/// when the gateway asks for a one-time code after the password (§126).
+private struct PanelChallengeCard: View {
+    var question: String?
+    var since: Date
+    var submitting: Bool
+    var error: String?
+    var onSubmit: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                ApprovalCardIcon(stage: .code, tint: .orange)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("需要输入验证码")
+                        .font(.system(size: 13, weight: .semibold))
+                    TimelineView(.periodic(from: since, by: 1)) { context in
+                        Text("密码已通过，网关要求二次验证 · " + ApprovalPromptTracker.Card.clock(context.date.timeIntervalSince(since)))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                }
+            }
+            ChallengeForm(
+                question: question,
+                submitting: submitting,
+                error: error,
+                ink: .primary,
+                autoFocus: true,
+                onSubmit: onSubmit
+            )
+            .id(since)
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.orange.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.orange.opacity(0.32), lineWidth: 1))
     }
 }
 

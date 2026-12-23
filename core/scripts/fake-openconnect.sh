@@ -15,6 +15,27 @@ for arg in "$@"; do
   case "$arg" in --script=*) script=${arg#--script=} ;; esac
 done
 read -r credential || true
+if [ -n "${FAKE_CHALLENGE:-}" ]; then
+  printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$credential"
+  printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+  printf '< <?xml version="1.0" encoding="UTF-8"?><config-auth client="vpn" type="auth-request" aggregate-auth-version="2"><auth id="challenge"><message id="2" param1="Open token app -&#x3E; enter 6-digit code.">%%s</message><form><input type="password" name="answer" label="Response:"></input></form></auth></config-auth>\n'
+  printf 'Response:' >&2
+  if ! read -r answer; then
+    printf '\nfgets (stdin): Inappropriate ioctl for device\n' >&2
+    exit 1
+  fi
+  printf '> <config-auth client="vpn" type="auth-reply"><auth><password>%s</password></auth></config-auth>\n' "$answer"
+  printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+  if [ "$answer" != "$FAKE_CHALLENGE" ]; then
+    printf '< <config-auth client="vpn" type="auth-request" aggregate-auth-version="2"><auth id="main"><error>Login failed.</error></auth></config-auth>\n'
+    printf 'Login failed.\n' >&2
+    printf 'Password:' >&2
+    read -r _ || true
+    printf '\nfgets (stdin): Inappropriate ioctl for device\n' >&2
+    exit 1
+  fi
+  printf '< <config-auth client="vpn" type="complete" aggregate-auth-version="2"></config-auth>\n'
+fi
 case "${FAKE_PRECONNECT:-}" in
   refused)
     echo "Failed to connect to vpn.example.test: Connection refused" >&2

@@ -60,12 +60,18 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// Action-required like approval: always posted, regardless of
     /// aggregation. Manual stops (1) and ongoing sessions (0) never
     /// notify; an old Helper (timeout) never reaches this method.
-    func notifyTerminal(reasonCode: Int) {
+    func notifyTerminal(reasonCode: Int, detail: String? = nil) {
         switch reasonCode {
         case 2:
-            post(title: "AlwaysConnect：登录被拒，已停止重连",
-                 body: "可能是密码错误，或没有在手机上点批准。网络如仍暂停，点「恢复直连」恢复。",
-                 held: true)
+            if let detail, detail.hasPrefix("验证码没有通过") || detail.hasPrefix("没有及时输入验证码") {
+                post(title: "AlwaysConnect：需要重新输入验证码",
+                     body: detail + "。网络如仍暂停，点「恢复直连」恢复。",
+                     held: true)
+            } else {
+                post(title: "AlwaysConnect：登录被拒，已停止重连",
+                     body: "可能是密码错误，或没有在手机上点批准。网络如仍暂停，点「恢复直连」恢复。",
+                     held: true)
+            }
         case 5:
             post(title: "AlwaysConnect：手机上的登录确认没有通过，已停止重连",
                  body: "确认手机能上网后点「重新连接」。网络如仍暂停，点「恢复直连」恢复。",
@@ -123,6 +129,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     func notifyGatewayCertificateFailure() {
         post(title: "Cisco 网关证书校验失败", body: "打开 AlwaysConnect 查看网络拦截状态，或联系 IT 管理员。")
+    }
+
+    /// The gateway asked for an extra verification code while the screen is
+    /// locked (nobody can see the menu-bar bubble or panel there, §126).
+    func notifyChallengeRequired() {
+        post(title: "AlwaysConnect：需要输入验证码",
+             body: "密码已通过，请解锁后在菜单栏输入网关要求的验证码。")
     }
 
     /// A rule started blocking connections.

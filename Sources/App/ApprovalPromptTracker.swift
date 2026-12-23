@@ -13,6 +13,9 @@ import Foundation
 ///   visible post-approval/expired card on unrelated status readbacks.
 /// - establishing: the login went through, the tunnel is being set up.
 /// - connected / ended / other: the wait is over one way or another.
+/// - challenge: the gateway took the password and asks one more question
+///   (a one-time code, §126). Opens the input card whatever the setting:
+///   the login cannot go on without the answer. Never shown otherwise.
 ///
 /// Every new wait counts as one request in the series that runs until
 /// connected or disconnected; a hidden card stays hidden for that wait
@@ -20,13 +23,17 @@ import Foundation
 struct ApprovalPromptTracker {
     enum Signal: Equatable {
         case approval, ownLogin, newAttempt, gatewayReply, configuring, establishing, connected, ended, other
+        /// The gateway asked one more question after the password, e.g. a
+        /// one-time code (§126). Only this opens the input card.
+        case challenge
         /// Nobody approved in time; the engine asks again in this many
         /// seconds (-1: not stated).
         case expired(Int)
     }
 
-    enum Kind: Equatable { case approval, ownLogin }
-    enum Stage: Equatable { case waiting, gatewayReply, configuring, establishing, connected, expired }
+    enum Kind: Equatable { case approval, ownLogin, challenge }
+    /// `code`: the card asks for the answer to the gateway's question.
+    enum Stage: Equatable { case waiting, gatewayReply, configuring, establishing, connected, expired, code }
 
     struct Card: Equatable {
         var kind: Kind
@@ -49,12 +56,17 @@ struct ApprovalPromptTracker {
         case hide
     }
 
+    /// The engine's details for the gateway's extra question (§126).
+    static let challengeDetail = "网关要求输入验证码"
+    static let challengeAnswered = "challenge answered"
+
     /// The engine saw the HTTP reply to the credential request. A reply may also reject the login.
     static func ownLoginSignal(_ detail: String) -> Signal {
         if detail.hasPrefix("spawning openconnect (attempt ") { return .newAttempt }
         if detail.hasPrefix(expiredPrefix) { return .expired(retryDelay(detail) ?? -1) }
         switch detail {
-        case "approval answered": return .gatewayReply
+        case challengeDetail: return .challenge
+        case "approval answered", challengeAnswered: return .gatewayReply
         case "tunnel negotiation accepted": return .configuring
         case "openconnect exited",
              "连接在隧道建立前中断",
@@ -68,7 +80,9 @@ struct ApprovalPromptTracker {
                 || detail.hasPrefix("网关没有这个登录组")
                 || detail.hasPrefix("VPN 网关需要客户端证书")
                 || detail.hasPrefix("网关要求额外验证输入")
-                || detail.hasPrefix("登录未通过") {
+                || detail.hasPrefix("登录未通过")
+                || detail.hasPrefix("验证码没有通过")
+                || detail.hasPrefix("没有及时输入验证码") {
                 return .other
             }
             return .ownLogin
@@ -106,10 +120,19 @@ struct ApprovalPromptTracker {
             // expiry card on unrelated status readbacks; if a waiting card was
             // up and the state left awaitingApproval without a reply, close it.
             guard let current = card else { return .none }
-            if current.stage == .gatewayReply || current.stage == .configuring || current.stage == .expired {
+            if current.stage == .gatewayReply || current.stage == .configuring || current.stage == .expired
+                || current.stage == .code {
                 return .none
             }
             return close(success: false)
+        case .challenge:
+            // Shown whenever the gateway asks, whatever came before: the
+            // login cannot go on without the answer (§126).
+            if card?.stage == .code { return .none }
+            let next = Card(kind: .challenge, request: 1, since: now, stage: .code)
+            card = next
+            hidden = false
+            return .show(next)
         case .approval:
             if let card, card.kind == .approval, card.stage == .waiting {
                 return .none  // the same state pushed again
@@ -161,6 +184,14 @@ struct ApprovalPromptTracker {
         hidden = true
     }
 
+    /// Bring back a still-pending card that stepped aside while the menu-bar
+    /// panel was open (§126).
+    mutating func reopen() -> Card? {
+        guard let current = card, hidden else { return nil }
+        hidden = false
+        return current
+    }
+
     private mutating func close(success: Bool) -> Effect {
         defer { card = nil; hidden = false }
         guard var current = card else { return .none }
@@ -176,14 +207,16 @@ struct ApprovalPromptTracker {
 extension ApprovalPromptTracker.Card {
     var title: String {
         switch (stage, kind) {
+        case (.code, _): return "需要输入验证码"
         case (.expired, _): return "手机批准已超时"
+        case (.gatewayReply, .challenge): return "验证码已提交"
         case (.gatewayReply, _): return "网关已回应"
         case (.configuring, _): return "正在配置 Cisco 网络"
         case (.connected, _): return "已连接"
         case (.establishing, .approval): return "已批准，正在连接…"
-        case (.establishing, .ownLogin): return "正在建立连接…"
+        case (.establishing, .ownLogin), (.establishing, .challenge): return "正在建立连接…"
         case (.waiting, .approval): return "请在手机上批准 Cisco 登录"
-        case (.waiting, .ownLogin): return "正在登录 Cisco"
+        case (.waiting, .ownLogin), (.waiting, .challenge): return "正在登录 Cisco"
         }
     }
 
@@ -191,6 +224,7 @@ extension ApprovalPromptTracker.Card {
     func subtitle(now: Date) -> String {
         switch stage {
         case .connected: return "可以继续工作了"
+        case .code: return "密码已通过，网关要求二次验证 · " + Self.clock(now.timeIntervalSince(since))
         case .expired:
             // Short enough for the bubble's one line.
             let count = request > 1 ? "第 \(request) 次 · " : ""
@@ -206,7 +240,7 @@ extension ApprovalPromptTracker.Card {
             switch kind {
             case .approval:
                 return request > 1 ? "第 \(request) 次请求 · \(waited)" : "登录请求已发到手机 · \(waited)"
-            case .ownLogin:
+            case .ownLogin, .challenge:
                 // No phone yet: the password has not reached the gateway
                 // (the real wait is .approval, §30.9, §116).
                 return "正在连 VPN 网关 · " + Self.clock(now.timeIntervalSince(since))
