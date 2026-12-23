@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import zlib
 
-from console import run_ocr
+from console import menu_button, run_ocr
 
 
 def case_dns_21(guest, output):
@@ -112,11 +112,7 @@ class _ShareImportConsole:
         return self.host.await_condition(seconds, f"Guest did not display {label}", lambda: self.visible(label))
 
     def open_preview(self, filename, *, downloads=False):
-        try:
-            button = self.guest.graphical_call(f"{self.guest.inputs}/system-check", "menu-button").stdout.split()
-            x, y = map(float, button)
-        except (subprocess.CalledProcessError, ValueError):
-            x, y = 0.767, 0.018  # Baseline position used by host.ui_test.
+        x, y = menu_button(self.guest)
         menu = {"x": x, "y": y}
         footer_label = "分流直连和断线保护"
         if not self.visible(footer_label):

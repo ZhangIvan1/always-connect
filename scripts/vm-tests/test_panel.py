@@ -6,8 +6,32 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
+from console import menu_bar_icon
 from lifecycle_cases import _open_panel
 from protection_cases import _panel_caption
+
+
+class MenuBarIconTests(unittest.TestCase):
+    """At ten o'clock the clock grows by a digit and moves the icon."""
+
+    def bar(self, items, *, shade=60):
+        width = 2048
+        pixels = bytearray([230]) * (width * 60 * 3)
+        for left, right in items:
+            for y in range(16, 42):
+                pixels[(y * width + left) * 3:(y * width + right) * 3] = bytes([shade]) * ((right - left) * 3)
+        return bytes(pixels), width, 60
+
+    def test_the_icon_is_found_wherever_the_clock_puts_it(self):
+        for shift in (0, 17, 40):
+            others = [(left - shift, right - shift) for left, right in ((1526, 1557), (1600, 1625), (1674, 1701), (1746, 1990))]
+            x, y = menu_bar_icon(*self.bar([(107, 763), *others]))
+            self.assertAlmostEqual(x * 2048, 1541 - shift, delta=2)
+            self.assertLess(y, 1)
+
+    def test_a_bar_without_the_icon_or_not_drawn_yet_gives_nothing(self):
+        self.assertIsNone(menu_bar_icon(*self.bar([(1300, 1990)])))
+        self.assertIsNone(menu_bar_icon(*self.bar([])))
 
 
 class PanelTests(unittest.TestCase):

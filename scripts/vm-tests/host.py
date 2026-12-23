@@ -36,7 +36,7 @@ import candidate_pool
 import regression_cli
 import regression_guest
 import scheduled
-from console import Console, endpoint
+from console import Console, endpoint, menu_button
 import lifecycle_cases
 import startup_cases
 import protection_cases
@@ -2104,13 +2104,7 @@ def ui_test(guest, output, *, diagnostics_only=False):
             screen_connection, secret = guest.console()
             console_sessions.enter_context(screen_connection)
             screen = Console(screen_connection, secret)
-            try:
-                button = guest.graphical_call(f"{guest.inputs}/system-check", "menu-button").stdout.split()
-                x, y = map(float, button)
-            except (subprocess.CalledProcessError, ValueError):
-                # The base VM's menu bar position, used if WindowServer
-                # hides the menu item's bounds from a separate process.
-                x, y = 0.767, 0.018
+            x, y = menu_button(guest)
 
             def panel():
                 def footer():

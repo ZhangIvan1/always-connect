@@ -5,6 +5,7 @@ import subprocess
 import time
 from contextlib import suppress
 
+from console import menu_button
 from lifecycle_cases import _await_file, _guest_result, _host, _observe_detached_case, _require
 
 
@@ -32,10 +33,7 @@ def _editor(guest, case_id, *, valid_link=None):
         screen_action(lambda screen: screen.click(round(row["x"] * screen.width),
                                                    round(row["y"] * screen.height) + below))
 
-    try:
-        x, y = map(float, guest.graphical_call(f"{guest.inputs}/system-check", "menu-button").stdout.split())
-    except (subprocess.CalledProcessError, ValueError):
-        x, y = 0.767, 0.018
+    x, y = menu_button(guest)
 
     footer = "分流直连和断线保护"
     if not find(footer, contains=True):
