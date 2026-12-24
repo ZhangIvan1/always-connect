@@ -584,6 +584,8 @@ def _parse_rate(text):
 # LanesDiagram on a 1024x768 point screen: the lanes are 35 points apart, a
 # speed is on the line of its lane's name and ends 131 points right of it.
 LANE, SPEED_END = 35 / 768, 133 / 1024
+# A healthy lane says 空闲, one that is down only what is wrong with it.
+NO_SPEED = {"空闲", "不通", "连不上", "到不了"}
 
 
 def _download_start(frame, label):
@@ -602,7 +604,7 @@ def _download_start(frame, label):
 
 
 def _speed_regions(rows, frame):
-    """Where the card shows each lane's download; None for one that says 空闲."""
+    """Where the card shows each lane's download; None for a lane without one."""
     # Vision may read the icon in front of a name as up to two characters.
     found = [(match[1], r) for r in rows if r["y"] > 0.2 and r["x"] > 0.5
              and (match := re.fullmatch(r"(?!分流).{0,2}(代理|直连)", _normalize(r["text"])))]
@@ -611,11 +613,11 @@ def _speed_regions(rows, frame):
                   and abs(direct["x"] - proxy["x"]) < 0.02), None)
     regions = {}
     for label, r in (lanes or {}).items():
-        if any(_normalize(row["text"]) == "空闲" and abs(row["y"] - r["y"] - 0.0085) < 0.012 for row in rows):
-            regions[label] = None
-        elif (start := _download_start(frame, r)) is not None:
+        if (start := _download_start(frame, r)) is not None:
             # Without the arrow, and without the upload under the value.
             regions[label] = (start, r["y"] - 0.012, r["x"] + SPEED_END - start, 0.023)
+        elif any(_normalize(row["text"]) in NO_SPEED and -0.004 < row["y"] - r["y"] < 0.025 for row in rows):
+            regions[label] = None
     return regions
 
 

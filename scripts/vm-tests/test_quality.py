@@ -42,6 +42,9 @@ class QualityObservations(unittest.TestCase):
         # Icons read as characters.
         icons = [row({"代理": "Q 代理", "直连": "入 直连"}.get(r["text"], r["text"]), r["x"], r["y"]) for r in screen]
         self.assertEqual(set(_speed_regions(icons, frame)), {"代理", "直连"})
+        # A direct way that is down shows no speed at all.
+        down = [row("不通", 0.652, direct + 0.018) if r["text"] in ("空闲", "50 ms") else r for r in screen]
+        self.assertEqual(_speed_regions(down, frame), regions)
         # A lane without a speed or the word for none has not been read yet.
         unread = [r for r in screen if r["text"] != "空闲"]
         self.assertEqual(set(_speed_regions(unread, frame)), {"代理"})

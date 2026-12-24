@@ -141,6 +141,22 @@ fn nothing_behind_a_dead_hop_is_judged() {
     assert_eq!(levels(&v), [("ok", "3 ms"), ("down", "不通"), ("unreached", "到不了"), ("unreached", "到不了")]);
 }
 
+/// 2026-12-24, a guest downloading through its proxy under "外网不通".
+#[test]
+fn a_working_proxy_is_not_called_a_dead_network() {
+    let w = window(&all(&[1.0; 3]), &[None, None, None], &[]);
+    let mut req = vpn_wifi();
+    req.vpn = false;
+    let v = evaluate(&w, &req, true);
+    assert_eq!((v.level, v.root, v.headline.as_str()), ("down", Some("exit"), "直连不通"));
+    assert_eq!(v.advice.as_deref(), Some("Wi-Fi 正常，走代理的网站也打得开，只有直连的网站连不上。换个网络（比如手机热点）试试。"));
+    assert_eq!(levels(&v), [("ok", "1 ms"), ("down", "不通"), ("ok", "109 ms")]);
+    req.proxy = Some(ProxyIn { level: "fail".into(), millis: None, text: "连接超时".into() });
+    let v = evaluate(&w, &req, true);
+    assert_eq!(v.headline, "外网不通");
+    assert_eq!(v.proxy.unwrap().level, "unreached");
+}
+
 #[test]
 fn a_slow_tunnel_is_blamed_on_the_tunnel() {
     let w = window(&all(&[4.0, 3.0, 5.0]), &all(&[40.0, 42.0, 38.0]), &all(&[900.0, 950.0, 880.0]));

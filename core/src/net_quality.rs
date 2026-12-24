@@ -413,9 +413,13 @@ fn evaluate(w: &Window, req: &Request, router_found: bool) -> Verdict {
         let blame = if req.vpn { "，不是 VPN 的问题" } else { "" };
         let extra = ms(es.median.unwrap_or(0.0) - ls.median.filter(|_| local == Own::Slow).unwrap_or(0.0));
         let down = exit == Own::Down;
+        // The proxy gets out the same way: only the direct sites are cut off.
+        let direct_only = down && !req.vpn && proxy == Some(Own::Ok);
         faults.push(Fault { id: "exit", down, slow_name: (!down).then_some("外网"),
-            words: if down { "外网不通" } else { "外网慢" }.into(),
-            first: if down {
+            words: if direct_only { "直连不通" } else if down { "外网不通" } else { "外网慢" }.into(),
+            first: if direct_only {
+                format!("{lead}走代理的网站也打得开，只有直连的网站连不上。换个网络（比如手机热点）试试。")
+            } else if down {
                 format!("{lead}但出不去外网{blame}。换个网络（比如手机热点）试试；只有这里不通的话，找网络管理员。")
             } else {
                 format!("{lead}出了路由器要 {extra} ms{blame}。换个网络（比如手机热点）会好。")
