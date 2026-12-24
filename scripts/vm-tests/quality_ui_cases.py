@@ -581,15 +581,19 @@ def _parse_rate(text):
     return None
 
 
+# LanesDiagram on a 1024x768 point screen: the lanes are 35 points apart, a
+# speed is on the line of its lane's name and ends 131 points right of it.
+LANE, SPEED_END = 35 / 768, 133 / 1024
+# A healthy lane says 空闲, one that is down only what is wrong with it.
+NO_SPEED = {"空闲", "不通", "连不上", "到不了"}
+
+
 def _download_start(frame, label):
-    # Vision sometimes merges the colored dot into the label's box, which moves
-    # its center about 12 pixels left. That exceeds the gap between the "↓"
-    # and the value, so find the drawn arrow under the label instead. The
-    # first dark glyph on the download line is that arrow; the value starts
-    # one space to its right.
+    # Vision reads the "↓" as a digit now and then. The first dark glyph right
+    # of the lane's name is that arrow; the value starts one space after it.
     pixels, width, height = frame
-    top, bottom = (min(height, max(0, round((label["y"] + offset) * height))) for offset in (0.016, 0.032))
-    left, right = (min(width, max(0, round((label["x"] + offset) * width))) for offset in (-0.025, 0.005))
+    top, bottom = (min(height, max(0, round((label["y"] + offset) * height))) for offset in (-0.0065, 0.0065))
+    left, right = (min(width, max(0, round((label["x"] + offset) * width))) for offset in (0.03, SPEED_END))
     arrow = None
     for x in range(left, right):
         if any(sum(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]) < 300 for y in range(top, bottom)):
@@ -600,29 +604,39 @@ def _download_start(frame, label):
 
 
 def _speed_regions(rows, frame):
-    # Vision may read the icon in front of a label as up to two characters.
-    # The network card has its own 代理 label, so take the pair on one line.
+    """Where the card shows each lane's download; None for a lane without one."""
+    # Vision may read the icon in front of a name as up to two characters.
     found = [(match[1], r) for r in rows if r["y"] > 0.2 and r["x"] > 0.5
              and (match := re.fullmatch(r"(?!分流).{0,2}(代理|直连)", _normalize(r["text"])))]
-    columns = next(({"代理": proxy, "直连": direct} for name, proxy in found if name == "代理"
-                    for other, direct in found if other == "直连" and abs(proxy["y"] - direct["y"]) < 0.01), None)
-    if columns is None:
-        return {}
-    # The labels anchor the download line. Crop out the arrows and the
-    # upload line so Vision cannot read an arrow as a leading digit.
-    starts = {label: _download_start(frame, r) for label, r in columns.items()}
-    return {label: (starts[label], r["y"] + 0.01, 0.085, 0.026)
-            for label, r in columns.items() if starts[label] is not None}
+    lanes = next(({"代理": proxy, "直连": direct} for name, proxy in found if name == "代理"
+                  for other, direct in found if other == "直连" and abs(direct["y"] - proxy["y"] - LANE) < 0.01
+                  and abs(direct["x"] - proxy["x"]) < 0.02), None)
+    regions = {}
+    for label, r in (lanes or {}).items():
+        if (start := _download_start(frame, r)) is not None:
+            # Without the arrow, and without the upload under the value.
+            regions[label] = (start, r["y"] - 0.012, r["x"] + SPEED_END - start, 0.023)
+        elif any(_normalize(row["text"]) in NO_SPEED and -0.004 < row["y"] - r["y"] < 0.025 for row in rows):
+            regions[label] = None
+    return regions
 
 
 def _read_speed(ui):
+    # One window is read at twice the size; in the whole screen Vision now and
+    # then leaves out a lane's name.
+    area = ui.window("menu-panel")
+    if area is None:
+        return None
     with ui.screen() as screen:
         pixels = screen.frame_pixels()
         image = png(screen.width, screen.height, pixels)
         ocr = str(_host().OCR)
-        labels = screen.text(ocr, image=image)
+        labels = screen.text(ocr, region=area, image=image)
         values = {}
         for label, region in _speed_regions(labels, (pixels, screen.width, screen.height)).items():
+            if region is None:
+                values[label] = 0
+                continue
             rates = [_parse_rate(row["text"]) for row in screen.text(ocr, region=region, image=image)]
             valid = [rate for rate in rates if rate is not None]
             if len(valid) == 1:
@@ -632,8 +646,8 @@ def _read_speed(ui):
 
 def _scroll_to_speeds(ui):
     """The panel stops at the edge of a screen this small and scrolls (§125.9).
-    The speeds are at the end of the part that scrolls, and go out of sight
-    again when the network card above them has more to say."""
+    The network card is at the end of the part that scrolls, and its lanes
+    go out of sight again when it has more to say above them."""
     area = ui.window("menu-panel")
     if area is None:
         return

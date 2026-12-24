@@ -126,7 +126,7 @@ def _switch_is_on(pixels, width, x, y):
 
 
 def _value_below(label):
-    """PathDiagram draws a segment's value 14 points under its name."""
+    """LanesDiagram draws the local network's value 13 points under its name."""
     return label["x"] - 0.036, label["y"] + 0.009, 0.072, 0.02
 
 
@@ -463,7 +463,7 @@ MENU_BAR, DOCK = 24, 710
 
 
 # The card may never name another segment while only the local one is slow.
-BLAMES_ANOTHER = ("外网出口慢", "外网不通", "代理连不上", "代理有网站打不开", "代理没接通")
+BLAMES_ANOTHER = ("外网慢", "都慢", "外网不通", "代理连不上", "代理有网站打不开", "代理没接通")
 
 
 def _healthy_card(card):
@@ -471,7 +471,7 @@ def _healthy_card(card):
 
 
 def _slow_local_card(card):
-    return (card and all(text in card["words"] for text in ("本机网络慢", "问题在本机网络", "代理本身正常"))
+    return (card and all(text in card["words"] for text in ("本机网络慢", "到路由器", "检查网线和交换机"))
             and card["wired_ms"] is not None and card["wired_ms"] >= 300 and card)
 
 

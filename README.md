@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/panel.png" width="360" alt="菜单栏面板：一张卡里上面是 Cisco 与服务器、下面是分流代理，各一个开关；下面是分流直连、出口保护、断线保护">
+  <img src="docs/images/panel.png" width="360" alt="菜单栏面板：一张卡里上面是 Cisco 与服务器、下面是分流代理，各一个开关；下面是出口保护、分流直连、断线保护，最下面一张图画出 Wi-Fi 分到 Cisco、代理、直连三条路的好坏、延迟和网速">
 </p>
 
 ---

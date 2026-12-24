@@ -216,13 +216,13 @@ struct PanelView: View {
             }
             egressFollowUps
             if manager.showsConnected || manager.proxyOnlyRunning {
-                // The network's path and health, always drawn (§一百一十二;
-                // the DNS line is its quiet note), then the speeds.
-                PanelPathCard(verdict: quality.verdict, vpn: manager.showsConnected, proxy: proxyColumnShown,
+                // Health and speed of every way out in one picture
+                // (§一百二十七; the DNS line is its quiet note).
+                PanelPathCard(verdict: quality.verdict, totals: speed.totals,
+                              vpn: manager.showsConnected, proxy: proxyColumnShown,
                               openDetails: { onOpenSettings("diagnostics") },
+                              openTraffic: { onOpenSettings("traffic") },
                               openProxySettings: { onOpenSettings("proxy") })
-                PanelSpeedCard(totals: speed.totals, showCisco: manager.showsConnected,
-                               showProxy: proxyColumnShown) { onOpenSettings("traffic") }
             }
             ForEach(neighbors.filter { $0.level == .warning || manager.state == .disconnected }, id: \.text) { notice in
                 Label(notice.text, systemImage: notice.level == .warning ? "exclamationmark.triangle.fill" : "info.circle")

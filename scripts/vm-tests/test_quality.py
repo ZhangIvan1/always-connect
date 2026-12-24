@@ -11,47 +11,49 @@ def row(text, x, y):
 
 
 class QualityObservations(unittest.TestCase):
-    def test_speed_uses_download_from_each_column(self):
+    def test_speed_uses_the_download_on_each_lane(self):
         width, height = 2048, 1536
         pixels = bytearray([155]) * (width * height * 3)
 
-        def ink(left, right, top=0.551, bottom=0.565):
-            for y in range(round(top * height), round(bottom * height)):
+        def ink(left, right, center, half=0.005):
+            for y in range(round((center - half) * height), round((center + half) * height)):
                 for x in range(round(left * width), round(right * width)):
                     pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] = b"\x30\x30\x30"
 
-        # "↓ 2.1 MB/s" and "↓ 0 B/s": an arrow, a space, then the value.
-        for arrow, value in ((0.625, 0.6377), (0.7651, 0.7783)):
-            ink(arrow, arrow + 0.0073)
-            ink(value, value + 0.04)
+        # "↓ 2.1 MB/s" over "↑ 6 KB/s": an arrow, a space, then the value.
+        proxy, direct = 0.55, 0.55 + 35 / 768
+        ink(0.713, 0.7203, proxy)
+        ink(0.7257, 0.78, proxy)
+        ink(0.728, 0.78, proxy + 0.018, 0.004)
         frame = (bytes(pixels), width, height)
         screen = [
-            row("分流代理", 0.66, 0.23),
-            row("• 代理", 0.6374, 0.5349), row("直连", 0.7849, 0.5349),
-            row("小 2.1 MB/s", 0.658, 0.558), row("$ 0 B/s", 0.795, 0.558),
-            row("↑ 6 KB/s", 0.643, 0.578), row("↑ 0 B/s", 0.785, 0.578),
+            row("分流代理", 0.66, 0.23), row("分流直连", 0.66, 0.4),
+            row("代理", 0.651, proxy), row("85 ms", 0.653, proxy + 0.017),
+            row("直连", 0.651, direct), row("50 ms", 0.653, direct + 0.017),
+            row("↓ 2.1 MB/s", 0.748, proxy), row("↑ 6 KB/s", 0.755, proxy + 0.018),
+            row("空闲", 0.77, direct + 0.0085),
         ]
         regions = _speed_regions(screen, frame)
         self.assertEqual(set(regions), {"代理", "直连"})
-        self.assertGreater(regions["代理"][1], 0.5349)
-        self.assertLess(regions["代理"][1] + regions["代理"][3], 0.572)
-        for label, arrow_end, value in (("代理", 0.6323, 0.6377), ("直连", 0.7724, 0.7783)):
-            self.assertTrue(arrow_end < regions[label][0] < value)
-        # Vision may or may not merge the colored dot into a label's box.
-        # The crop follows the drawn arrow, not the label's center.
-        for shift in (-0.006, 0.006):
-            moved = [row(r["text"], r["x"] + shift, r["y"]) if r["y"] == 0.5349 else r for r in screen]
-            self.assertEqual(_speed_regions(moved, frame), regions)
-        # Icons read as characters, and the network card's own 代理 label.
-        icons = [row({"• 代理": "Q 代理", "直连": "入 直连"}.get(r["text"], r["text"]), r["x"], r["y"]) for r in screen]
-        self.assertEqual(_speed_regions([row("代理", 0.803, 0.478), *icons], frame), regions)
-        self.assertEqual(_speed_regions(screen, (bytes([155]) * (width * height * 3), width, height)), {})
+        self.assertIsNone(regions["直连"])
+        x, y, wide, high = regions["代理"]
+        self.assertTrue(0.7203 < x < 0.7257 and x + wide > 0.78)
+        self.assertTrue(y < proxy - 0.005 and proxy + 0.005 < y + high < proxy + 0.014)
+        # Icons read as characters.
+        icons = [row({"代理": "Q 代理", "直连": "入 直连"}.get(r["text"], r["text"]), r["x"], r["y"]) for r in screen]
+        self.assertEqual(set(_speed_regions(icons, frame)), {"代理", "直连"})
+        # A direct way that is down shows no speed at all.
+        down = [row("不通", 0.652, direct + 0.018) if r["text"] in ("空闲", "50 ms") else r for r in screen]
+        self.assertEqual(_speed_regions(down, frame), regions)
+        # A lane without a speed or the word for none has not been read yet.
+        unread = [r for r in screen if r["text"] != "空闲"]
+        self.assertEqual(set(_speed_regions(unread, frame)), {"代理"})
+        self.assertEqual(_speed_regions([r for r in screen if r["text"] != "直连"], frame), {})
         self.assertEqual(_parse_rate("2.1 MB/s"), 2_100_000)
         self.assertEqual(_parse_rate("0 B/S"), 0)
         self.assertIsNone(_parse_rate("↑ 6 KB/s"))
         self.assertIsNone(_parse_rate("• O B/s"))
         self.assertEqual(_parse_rate("O B/s"), 0)
-        self.assertEqual(_speed_regions([r for r in screen if r["text"] != "直连"], frame), {})
 
     def test_panel_survives_the_local_network_question(self):
         asked = [row("Allow “AlwaysConnect” to find", 0.5, 0.29), row("devices on local networks?", 0.5, 0.31)]
