@@ -242,6 +242,42 @@ def png(width, height, pixels):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
+def menu_bar_icon(pixels, width, height):
+    """The middle of the leftmost item on the right side of a 2x menu bar.
+
+    The App has the only third-party icon in the guest, and new items go to the
+    left. The clock is the rightmost: it grows by a digit at ten o'clock and
+    pushes everything left of it along, so no fixed place is right all day.
+    """
+    top, bottom = 12, min(46, height)
+    brightness = lambda x, y: sum(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
+    start = None
+    for x in range(int(width * 0.55), width):
+        column = [brightness(x, y) for y in range(top, bottom)]
+        if max(column) - min(column) > 120:
+            start = x if start is None else start
+            last = x
+        elif start is not None and x - last > 16:
+            if 20 <= last - start <= 80:
+                return (start + last) / 2 / width, (top + bottom) / 2 / height
+            return None
+    return None
+
+
+def menu_button(guest):
+    """Where to click for the App's panel, as fractions of the screen."""
+    try:
+        x, y = map(float, guest.graphical_call(f"{guest.inputs}/system-check", "menu-button").stdout.split())
+        return x, y
+    except (subprocess.CalledProcessError, ValueError):
+        # macOS 27 does not tell another process where a menu-bar icon is.
+        connection, secret = guest.console()
+        with connection:
+            connection.settimeout(4)
+            screen = Console(connection, secret)
+            return menu_bar_icon(screen.frame_pixels(), screen.width, screen.height) or (0.75, 0.018)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tart_log", type=Path)

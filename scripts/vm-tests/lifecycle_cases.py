@@ -10,6 +10,8 @@ import sys
 import time
 from uuid import UUID
 
+from console import menu_button
+
 
 APP = "/Applications/AlwaysConnect.app"
 APP_EXEC = f"{APP}/Contents/MacOS/AlwaysConnect"
@@ -445,14 +447,7 @@ def _panel_frame(guest):
 
 def _open_panel(guest):
     host = _host()
-    x, y = 0.767, 0.018  # Baseline menu bar position.
-    try:
-        menu = guest.graphical_call(f"{guest.inputs}/system-check", "menu-button").stdout.split()
-        menu_x, menu_y = map(float, menu)
-        if 0.45 <= menu_x <= 0.95 and 0 <= menu_y < 0.04:
-            x, y = menu_x, menu_y
-    except (subprocess.CalledProcessError, ValueError):
-        pass
+    x, y = menu_button(guest)
 
     def read(*, click=False):
         connection, secret = guest.console()
