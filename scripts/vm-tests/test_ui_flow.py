@@ -76,14 +76,14 @@ class UIFlowReadings(unittest.TestCase):
         self.assertEqual([call.args[0] for call in screen.macro.call_args_list], ["vm-a.example:443", "b"])
 
     def test_card_needs_both_the_words_and_the_number(self):
-        slow = "本机网络慢问题在本机网络，代理本身正常"
-        self.assertTrue(_healthy_card({"words": "网络良好详情", "wired_ms": 1}))
+        slow = "本机网络慢到路由器要304ms，正常在10ms内。检查网线和交换机。"
+        self.assertTrue(_healthy_card({"words": "网络良好", "wired_ms": 1}))
         self.assertTrue(_slow_local_card({"words": slow, "wired_ms": 304}))
         for card in (None, {"words": "网络良好", "wired_ms": None}, {"words": "网络良好", "wired_ms": 304},
                      {"words": slow, "wired_ms": 1}):
             self.assertFalse(_healthy_card(card))
         for card in (None, {"words": slow, "wired_ms": 2}, {"words": "网络良好", "wired_ms": 304},
-                     {"words": "外网出口慢", "wired_ms": 304}):
+                     {"words": "外网慢", "wired_ms": 304}):
             self.assertFalse(_slow_local_card(card))
         self.assertFalse(any(text in slow for text in BLAMES_ANOTHER))
 

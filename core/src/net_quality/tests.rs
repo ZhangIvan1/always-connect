@@ -23,84 +23,132 @@ fn vpn_wifi() -> Request {
     }
 }
 
+fn levels(v: &Verdict) -> Vec<(&'static str, &str)> {
+    [Some(&v.local), Some(&v.exit), v.tunnel.as_ref(), v.proxy.as_ref()].into_iter().flatten()
+        .map(|seg| (seg.level, seg.text.as_str())).collect()
+}
+
 #[test]
 fn office_wifi_of_2026_12_14_blames_the_wifi_only() {
     // The first hop as measured that afternoon; the gateway and the
-    // tunnel only carry the Wi-Fi's delay.
+    // tunnel only carry the Wi-Fi's delay, so they stay healthy (§一百二十七).
     let w = window(
         &all(&[120.0, 95.0, 639.0, 13.0, 115.0]),
         &all(&[210.0, 150.0, 700.0, 60.0, 200.0]),
         &all(&[380.0, 170.0, 720.0, 80.0, 230.0]),
     );
     let v = evaluate(&w, &vpn_wifi(), true);
-    assert_eq!(v.level, "slow");
-    assert_eq!(v.root, Some("local"));
-    assert_eq!(v.headline, "Wi-Fi 慢");
-    assert_eq!(v.subtitle.as_deref(), Some("问题在本机网络，VPN 和代理本身正常"));
-    assert_eq!(v.advice.as_deref(), Some("到路由器要 115 ms，正常应在 10 ms 内。信号不差，多半是这里人多、路由器忙；插网线或换个 Wi-Fi 会好。"));
+    assert_eq!((v.level, v.root, v.headline.as_str()), ("slow", Some("local"), "Wi-Fi 慢"));
+    assert_eq!(v.advice.as_deref(), Some("到路由器要 115 ms，正常在 10 ms 内。信号不差，多半是这里人多；插网线或换个 Wi-Fi 会好。"));
     assert_eq!(v.action, Some(Action { kind: "wifi", title: "打开 Wi-Fi 设置".into() }));
-    assert_eq!(v.local.level, "slow");
-    assert_eq!((v.local.name.as_str(), v.local.text.as_str()), ("Wi-Fi", "115 ms"));
-    assert_eq!(v.exit.level, "dragged");
-    assert_eq!(v.tunnel.as_ref().unwrap().level, "dragged");
-    assert_eq!(v.proxy.as_ref().unwrap().level, "dragged");
-    assert!(v.tunnel.unwrap().help.contains("被 Wi-Fi 拖慢"));
+    assert_eq!(levels(&v), [("slow", "115 ms"), ("ok", "200 ms"), ("ok", "230 ms"), ("ok", "109 ms")]);
+    assert_eq!((v.local.name.as_str(), v.exit.name.as_str()), ("Wi-Fi", "直连"));
+    for seg in [&v.exit, v.tunnel.as_ref().unwrap(), v.proxy.as_ref().unwrap()] {
+        assert!(seg.help.contains("被 Wi-Fi 拖慢"), "{}", seg.help);
+    }
+}
+
+/// The maintainer's screenshot of 2026-12-24: Cisco was orange under
+/// "VPN 和代理本身正常", and the two healthy segments were grey.
+#[test]
+fn two_slow_segments_are_both_named_and_the_healthy_ones_stay_healthy() {
+    let w = window(&all(&[93.0; 5]), &all(&[66.0; 5]), &all(&[534.0; 5]));
+    let mut req = vpn_wifi();
+    req.proxy = Some(ProxyIn { level: "ok".into(), millis: Some(189), text: String::new() });
+    let v = evaluate(&w, &req, true);
+    assert_eq!((v.level, v.root, v.headline.as_str()), ("slow", Some("local"), "Wi-Fi 和 Cisco 都慢"));
+    assert_eq!(v.advice.as_deref(), Some("先换个 Wi-Fi 或插网线。Cisco 自己还多花 468 ms，之后还慢就断开重连。"));
+    assert_eq!(v.action.as_ref().map(|a| a.kind), Some("wifi"));
+    assert_eq!(levels(&v), [("slow", "93 ms"), ("ok", "66 ms"), ("slow", "534 ms"), ("ok", "189 ms")]);
+}
+
+#[test]
+fn several_faults_of_different_kinds_are_listed() {
+    let w = window(&all(&[93.0; 5]), &all(&[450.0; 5]), &all(&[900.0; 5]));
+    let mut req = vpn_wifi();
+    assert_eq!(evaluate(&w, &req, true).headline, "Wi-Fi、外网和 Cisco 都慢");
+    let w = window(&all(&[4.0; 5]), &all(&[40.0; 5]), &[Some(70.0), None, None]);
+    req.proxy = Some(ProxyIn { level: "fail".into(), millis: None, text: "连接超时".into() });
+    let v = evaluate(&w, &req, true);
+    assert_eq!((v.level, v.root, v.headline.as_str()), ("down", Some("tunnel"), "Cisco 隧道不通，代理连不上"));
+    assert_eq!(v.advice.as_deref(), Some("隧道里连不上网站，直连不受影响。可以断开再连一次 Cisco。代理服务器也没有回应。"));
+    assert_eq!(v.action.map(|a| a.kind), Some("proxy"));
+    // Slow first, down behind it: the worst one gives the level.
+    let w = window(&all(&[93.0; 5]), &all(&[120.0; 5]), &all(&[150.0; 5]));
+    let v = evaluate(&w, &req, true);
+    assert_eq!((v.level, v.root, v.headline.as_str()), ("down", Some("local"), "Wi-Fi 慢，代理连不上"));
 }
 
 #[test]
 fn a_healthy_network_says_so() {
     let w = window(&all(&[4.0, 3.0, 5.0]), &all(&[38.0, 40.0, 36.0]), &all(&[72.0, 70.0, 75.0]));
     let v = evaluate(&w, &vpn_wifi(), true);
-    assert_eq!((v.level, v.root, v.headline.as_str(), v.advice, v.action), ("ok", None, "网络良好", None, None));
-    assert_eq!(v.subtitle, None);
-    assert_eq!(v.local.text, "4 ms");
-    assert_eq!(v.exit.name, "外网出口");
-    assert_eq!(v.exit.text, "38 ms");
-    assert_eq!(v.tunnel.unwrap().text, "72 ms");
-    assert_eq!(v.proxy.unwrap().text, "109 ms");
+    assert_eq!((v.level, v.root, v.headline.as_str(), v.advice.as_deref(), &v.action), ("ok", None, "网络良好", None, &None));
+    assert_eq!(levels(&v), [("ok", "4 ms"), ("ok", "38 ms"), ("ok", "72 ms"), ("ok", "109 ms")]);
 }
 
 #[test]
-fn a_router_that_never_answers_pings_is_not_an_alarm() {
+fn a_router_that_never_answers_pings_is_healthy_while_traffic_flows() {
     let w = window(&[None, None, None, None], &all(&[38.0, 40.0, 36.0, 37.0]), &all(&[72.0, 70.0, 75.0, 71.0]));
     let v = evaluate(&w, &vpn_wifi(), true);
     assert_eq!(v.level, "ok");
-    assert_eq!(v.local.level, "unknown");
-    assert_eq!((v.local.name.as_str(), v.local.text.as_str()), ("Wi-Fi", "测不到"));
+    assert_eq!((v.local.level, v.local.text.as_str()), ("ok", "通"));
     assert!(v.local.help.contains("不回应 ping"));
+    // Nothing else answered either: only then is it unknown.
+    let mut req = vpn_wifi();
+    (req.vpn, req.proxy) = (false, None);
+    let v = evaluate(&window(&[None], &[None], &[]), &req, true);
+    assert_eq!((v.level, v.local.level, v.local.text.as_str()), ("pending", "unknown", "测不到"));
 }
 
 #[test]
 fn a_router_that_stops_answering_while_traffic_flows_is_not_down() {
     let w = window(&[Some(3.0), None, None, None], &all(&[38.0, 40.0, 36.0, 37.0]), &all(&[72.0, 70.0, 75.0, 71.0]));
     let v = evaluate(&w, &vpn_wifi(), true);
-    assert_eq!(v.local.level, "unknown");
-    assert_eq!(v.level, "ok");
+    assert_eq!((v.level, v.local.level, v.local.text.as_str()), ("ok", "ok", "通"));
+}
+
+/// Many routers answer pings last. Sites that answer at once through it
+/// prove the link quick, whatever the ping took.
+#[test]
+fn a_slow_ping_with_quick_sites_does_not_blame_the_wifi() {
+    let w = window(&all(&[93.0, 240.0, 80.0, 310.0, 95.0]), &all(&[18.0, 22.0, 19.0, 20.0, 21.0]), &all(&[45.0; 5]));
+    let v = evaluate(&w, &vpn_wifi(), true);
+    assert_eq!((v.level, v.headline.as_str()), ("ok", "网络良好"));
+    assert_eq!((v.local.level, v.local.text.as_str()), ("ok", "通"));
+    assert!(v.local.help.contains("回应 ping 慢"), "{}", v.local.help);
+    // One quick answer, or a lost one, is no proof.
+    for exit in [vec![Some(18.0)], vec![Some(18.0), None, Some(19.0)], all(&[18.0, 90.0, 19.0])] {
+        let w = window(&all(&[93.0, 240.0, 80.0]), &exit, &all(&[45.0; 3]));
+        assert_eq!(evaluate(&w, &vpn_wifi(), true).root, Some("local"));
+    }
 }
 
 #[test]
-fn a_lost_wifi_drags_everything_behind_it() {
+fn nothing_behind_a_dead_hop_is_judged() {
     let w = window(&[Some(3.0), None, None, None], &[Some(38.0), None, None, None], &[Some(70.0), None, None, None]);
     let mut req = vpn_wifi();
     req.proxy = Some(ProxyIn { level: "fail".into(), millis: None, text: "连接超时".into() });
     let v = evaluate(&w, &req, true);
     assert_eq!((v.level, v.root, v.headline.as_str()), ("down", Some("local"), "本机网络不通"));
-    assert_eq!(v.action.map(|a| a.kind), Some("wifi"));
-    assert_eq!(v.exit.level, "dragged");
-    assert_eq!(v.tunnel.unwrap().level, "dragged");
-    assert_eq!(v.proxy.unwrap().level, "dragged");
+    assert_eq!(v.advice.as_deref(), Some("路由器没有回应，检查 Wi-Fi 是否连着。"));
+    assert_eq!(v.action.as_ref().map(|a| a.kind), Some("wifi"));
+    assert_eq!(levels(&v), [("down", "不通"), ("unreached", "到不了"), ("unreached", "到不了"), ("unreached", "到不了")]);
+    // The way out is dead behind a router that answers.
+    let w = window(&all(&[3.0; 4]), &[Some(38.0), None, None, None], &[Some(70.0), None, None, None]);
+    let v = evaluate(&w, &req, true);
+    assert_eq!((v.level, v.root, v.headline.as_str()), ("down", Some("exit"), "外网不通"));
+    assert_eq!(levels(&v), [("ok", "3 ms"), ("down", "不通"), ("unreached", "到不了"), ("unreached", "到不了")]);
 }
 
 #[test]
 fn a_slow_tunnel_is_blamed_on_the_tunnel() {
     let w = window(&all(&[4.0, 3.0, 5.0]), &all(&[40.0, 42.0, 38.0]), &all(&[900.0, 950.0, 880.0]));
     let v = evaluate(&w, &vpn_wifi(), true);
-    assert_eq!((v.level, v.root, v.headline.as_str()), ("slow", Some("tunnel"), "Cisco 隧道慢"));
-    assert_eq!(v.subtitle.as_deref(), Some("问题在 VPN，Wi-Fi 和外网正常"));
-    assert_eq!(v.advice.as_deref(), Some("隧道比外网多花 860 ms，可能是 VPN 服务器忙。直连和代理的网站不受影响；一直这样可以断开重连 Cisco。"));
+    assert_eq!((v.level, v.root, v.headline.as_str()), ("slow", Some("tunnel"), "Cisco 慢"));
+    assert_eq!(v.advice.as_deref(), Some("隧道比直连多花 860 ms，可能是 VPN 服务器忙，直连和代理不受影响。一直这样可以断开重连。"));
     assert_eq!(v.action, None);
-    assert_eq!(v.exit.level, "ok");
-    assert_eq!(v.local.level, "ok");
+    assert_eq!(levels(&v), [("ok", "4 ms"), ("ok", "40 ms"), ("slow", "900 ms"), ("ok", "109 ms")]);
 }
 
 #[test]
@@ -112,23 +160,22 @@ fn a_dead_tunnel_with_a_reachable_gateway() {
 }
 
 #[test]
-fn a_gateway_refusing_side_connections_is_unknown_while_the_tunnel_works() {
+fn a_gateway_refusing_side_connections_works_while_the_tunnel_does() {
     // Cisco's own filter may drop connections outside its tunnel.
     let w = window(&all(&[4.0, 3.0, 5.0]), &[None, None, None], &all(&[72.0, 70.0, 75.0]));
     let v = evaluate(&w, &vpn_wifi(), true);
-    assert_eq!(v.level, "ok");
-    assert_eq!(v.exit.level, "unknown");
-    assert_eq!(v.exit.text, "测不到");
+    assert_eq!((v.level, v.exit.level, v.exit.text.as_str()), ("ok", "ok", "通"));
 }
 
 #[test]
 fn a_slow_exit_is_blamed_on_the_exit() {
     let w = window(&all(&[4.0, 3.0, 5.0]), &all(&[450.0, 470.0, 430.0]), &all(&[480.0, 500.0, 470.0]));
     let v = evaluate(&w, &vpn_wifi(), true);
-    assert_eq!((v.level, v.root, v.headline.as_str()), ("slow", Some("exit"), "外网出口慢"));
-    assert_eq!(v.subtitle.as_deref(), Some("问题在办公室出口或运营商，不是 VPN"));
-    assert_eq!(v.advice.as_deref(), Some("Wi-Fi 正常，出了路由器到 VPN 网关要 450 ms，VPN、代理和直连的网站都会跟着慢；换个网络（比如手机热点）会好。"));
-    assert_eq!(v.tunnel.unwrap().level, "dragged");
+    assert_eq!((v.level, v.root, v.headline.as_str()), ("slow", Some("exit"), "外网慢"));
+    assert_eq!(v.advice.as_deref(), Some("Wi-Fi 正常，出了路由器要 450 ms，不是 VPN 的问题。换个网络（比如手机热点）会好。"));
+    let tunnel = v.tunnel.unwrap();
+    assert_eq!(tunnel.level, "ok");
+    assert!(tunnel.help.contains("被外网拖慢"), "{}", tunnel.help);
 }
 
 #[test]
@@ -138,10 +185,21 @@ fn a_dead_proxy_leaves_the_rest_alone() {
     req.proxy = Some(ProxyIn { level: "fail".into(), millis: None, text: "连接超时".into() });
     let v = evaluate(&w, &req, true);
     assert_eq!((v.level, v.root, v.headline.as_str()), ("down", Some("proxy"), "代理连不上"));
-    assert_eq!(v.advice.as_deref(), Some("代理服务器没有回应。Cisco 和直连的网站正常；到 设置 → 分流代理 检查这个代理。"));
+    assert_eq!(v.advice.as_deref(), Some("代理服务器没有回应，只影响走代理的网站。"));
     assert_eq!(v.action, Some(Action { kind: "proxy", title: "代理设置".into() }));
-    assert_eq!(v.proxy.unwrap().text, "连不上");
-    assert_eq!(v.tunnel.unwrap().level, "ok");
+    assert_eq!(levels(&v)[2..], [("ok", "72 ms"), ("down", "连不上")]);
+}
+
+/// After a round, a segment no probe went through is not "being measured":
+/// it is healthy when other traffic proves it, otherwise it says so.
+#[test]
+fn a_segment_no_probe_went_through_does_not_wait_forever() {
+    let mut req = vpn_wifi();
+    let v = evaluate(&window(&all(&[4.0; 3]), &all(&[38.0; 3]), &[]), &req, true);
+    assert_eq!((v.level, v.tunnel.as_ref().map(|t| (t.level, t.text.as_str()))), ("ok", Some(("unknown", "测不到"))));
+    req.vpn = false;
+    let v = evaluate(&window(&all(&[4.0; 3]), &[], &[]), &req, true);
+    assert_eq!((v.level, v.exit.level, v.exit.text.as_str()), ("ok", "ok", "通"));
 }
 
 #[test]
@@ -168,12 +226,12 @@ fn wired_and_weak_signal_wording() {
     let v = evaluate(&w, &req, true);
     assert_eq!(v.headline, "本机网络慢");
     assert_eq!((v.local.name.as_str(), v.local.text.as_str()), ("有线", "85 ms"));
-    assert_eq!(v.advice.as_deref(), Some("到路由器要 85 ms，正常应在 10 ms 内。检查网线和交换机。"));
+    assert_eq!(v.advice.as_deref(), Some("到路由器要 85 ms，正常在 10 ms 内。检查网线和交换机。"));
     assert_eq!(v.action, Some(Action { kind: "network", title: "打开网络设置".into() }));
     req.wired = false;
     req.rssi = Some(-75);
     let v = evaluate(&w, &req, true);
-    assert_eq!(v.advice.as_deref(), Some("到路由器要 85 ms，正常应在 10 ms 内。Wi-Fi 信号弱（-75 dBm），靠近路由器或插网线会好。"));
+    assert_eq!(v.advice.as_deref(), Some("到路由器要 85 ms，正常在 10 ms 内。Wi-Fi 信号弱（-75 dBm），靠近路由器或插网线会好。"));
 }
 
 /// 2026-12-23, a guest on a busy Mac: "到路由器要 4 ms，正常应在 10 ms 内。检查网线和交换机。"
@@ -200,7 +258,8 @@ fn proxy_only_uses_direct_sites_for_the_exit() {
 #[test]
 fn nothing_measured_yet_is_pending() {
     let v = evaluate(&Window::default(), &vpn_wifi(), true);
-    assert_eq!(v.headline, "网络良好"); // the proxy's own check already answered
+    // Not "网络良好" because the proxy's own check answered first.
+    assert_eq!((v.level, v.headline.as_str()), ("pending", "检测中…"));
     let mut req = vpn_wifi();
     req.proxy = None;
     let v = evaluate(&Window::default(), &req, true);
@@ -275,7 +334,7 @@ fn checkup_row_wording() {
     let row = checkup_row(&evaluate(&w, &vpn_wifi(), true));
     assert_eq!(row["passed"], false);
     assert_eq!(row["warning"], true);
-    assert_eq!(row["detail"], "Wi-Fi 慢：Wi-Fi 115 ms · 外网出口 200 ms · Cisco 230 ms · 代理 109 ms。问题在本机网络，VPN 和代理本身正常。到路由器要 115 ms，正常应在 10 ms 内。信号不差，多半是这里人多、路由器忙；插网线或换个 Wi-Fi 会好。");
+    assert_eq!(row["detail"], "Wi-Fi 慢：Wi-Fi 115 ms · 直连 200 ms · Cisco 230 ms · 代理 109 ms。到路由器要 115 ms，正常在 10 ms 内。信号不差，多半是这里人多；插网线或换个 Wi-Fi 会好。");
     let w = window(&all(&[4.0]), &all(&[38.0]), &all(&[72.0]));
     let row = checkup_row(&evaluate(&w, &vpn_wifi(), true));
     assert_eq!((row["passed"].as_bool(), row["warning"].as_bool()), (Some(true), Some(false)));

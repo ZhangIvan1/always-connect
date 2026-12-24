@@ -166,8 +166,9 @@ struct ConnectionsUITest {
         checkActionDispatch()
         checkPanelWords(HelperClient.shared)
         checkPanelLayout()
+        NetworkCardTest.run()
         checkWizard()
-        if let output = ProcessInfo.processInfo.environment["AC_EGRESS_RENDER_DIR"] { renderEgress(to: output) }
+        if let output = ProcessInfo.processInfo.environment["AC_EGRESS_RENDER_DIR"] { renderEgress(to: output); NetworkCardTest.render(to: output) }
         // Use the real settings process' snapshot entry. A late engine state
         // can still say connected while the menu App reports a trust failure.
         let manager = HelperClient.shared
@@ -803,28 +804,51 @@ struct ConnectionsUITest {
             manager: previewClient, profile: previewProfile, onStart: {}, onStop: {},
             preview: PanelPreview(speed: totals, connectionMoved: true))))
         UserDefaults.standard.removeObject(forKey: ProfileStore.connectionMovedNoteKey)
-        // The speed card's network health (§一百一十二): connected, the Wi-Fi
-        // at fault, the tunnel and the gateway only carrying its delay.
+        // The network card in the panel (§一百二十七): the Wi-Fi at fault,
+        // everything behind it only carrying its delay.
         previewClient.applyRemoteSnapshot(#"{"state":4,"egressLine":"正常","egressLevel":"ok"}"#)
         let seg = { (level: String, name: String, text: String) in NetVerdict.Seg(level: level, name: name, text: text, help: "") }
         let wifiSlow = NetVerdict(level: "slow", root: "local", headline: "Wi-Fi 慢",
-            subtitle: "问题在本机网络，VPN 和代理本身正常",
-            advice: "到路由器要 115 ms，正常应在 10 ms 内。信号不差，多半是这里人多、路由器忙；插网线或换个 Wi-Fi 会好。",
+            advice: "到路由器要 115 ms，正常在 10 ms 内。信号不差，多半是这里人多；插网线或换个 Wi-Fi 会好。",
             action: NetVerdict.Action(kind: "wifi", title: "打开 Wi-Fi 设置"), note: nil,
-            local: seg("slow", "Wi-Fi", "115 ms"), exit: seg("dragged", "外网出口", "200 ms"),
-            tunnel: seg("dragged", "Cisco", "230 ms"), proxy: seg("dragged", "代理", "260 ms"))
+            local: seg("slow", "Wi-Fi", "115 ms"), exit: seg("ok", "直连", "200 ms"),
+            tunnel: seg("ok", "Cisco", "230 ms"), proxy: seg("ok", "代理", "260 ms"))
         let connectedTotals = PanelSpeed.Totals(ready: true, total: [51_000, 24_000], vpn: [29_000, 22_000],
                                                 direct: [22_000, 2_000], proxy: [0, 0])
         render("panel-network-quality", 340, 700, AnyView(PanelView(
             manager: previewClient, profile: previewProfile, onStart: {}, onStop: {},
             preview: PanelPreview(speed: connectedTotals, quality: wifiSlow))))
-        let healthy = NetVerdict(level: "ok", root: nil, headline: "网络良好", subtitle: nil, advice: nil, action: nil,
+        let healthy = NetVerdict(level: "ok", root: nil, headline: "网络良好", advice: nil, action: nil,
             note: "刚才 example.com 查询失败：自定义 DNS 未返回有效应答",
-            local: seg("ok", "Wi-Fi", "4 ms"), exit: seg("ok", "外网出口", "38 ms"),
+            local: seg("ok", "Wi-Fi", "4 ms"), exit: seg("ok", "直连", "38 ms"),
             tunnel: seg("ok", "Cisco", "72 ms"), proxy: seg("ok", "代理", "109 ms"))
         render("panel-network-healthy", 340, 660, AnyView(PanelView(
             manager: previewClient, profile: previewProfile, onStart: {}, onStop: {},
             preview: PanelPreview(speed: connectedTotals, quality: healthy))))
+        // docs/images/panel.png
+        var readmeProfile = Profile()
+        readmeProfile.servers = [ServerEntry(name: "VPN-A", address: "vpn-a.example.com")]
+        readmeProfile.server = "vpn-a.example.com"
+        HelperClient.previewCredentials = true
+        previewClient.markHelperReachable()
+        let storedProfile = ProfileStore.loadProfile()
+        ProfileStore.saveProfile(readmeProfile)
+        panelSettings.directSites = [DirectSite(name: "example.org", domains: ["example.org"])]
+        ProfileStore.saveAppSettings(panelSettings, updatingEgress: true)
+        ProxyHealth.shared.preview(Dictionary(uniqueKeysWithValues: proxyRoutes.map {
+            ($0.id, ProxyCheck(level: .ok, text: "正常", millis: 85, at: Date()))
+        }))
+        let readmeQuality = NetVerdict(level: "ok", root: nil, headline: "网络良好", advice: nil, action: nil, note: nil,
+            local: seg("ok", "Wi-Fi", "4 ms"), exit: seg("ok", "直连", "38 ms"),
+            tunnel: seg("ok", "Cisco", "72 ms"), proxy: seg("ok", "代理", "85 ms"))
+        NetworkCardTest.renderPanel(to: output, AnyView(PanelView(
+            manager: previewClient, profile: readmeProfile, onStart: {}, onStop: {},
+            preview: PanelPreview(speed: PanelSpeed.Totals(ready: true, total: [0, 0], vpn: [520_000, 31_000],
+                                                           direct: [84_000, 12_000], proxy: [6_200_000, 64_000]),
+                                  quality: readmeQuality))))
+        ProxyHealth.shared.preview([:])
+        HelperClient.previewCredentials = nil
+        ProfileStore.saveProfile(storedProfile)
         ProfileStore.saveAppSettings(oldSettings, updatingEgress: true)
         previewClient.applyRemoteSnapshot(#"{"state":0}"#)
         print("PASS offscreen add, detail, page, proxy editor, split direct, expanded exceptions and panel views")

@@ -11,14 +11,15 @@ private func ac_net_quality_checkup(_ request: UnsafePointer<CChar>) -> UnsafeMu
 private func net_quality_string_free(_ s: UnsafeMutablePointer<CChar>?)
 
 /// The panel's network health (spec/panel-network-quality.md, DESIGN
-/// §一百一十二): which segment is at fault and what to do, judged and
+/// §一百一十二, §一百二十七): how each segment does and what to do, judged and
 /// worded in Rust; drawn by PanelPathCard.
 struct NetVerdict: Codable, Equatable {
     struct Seg: Codable, Equatable {
-        /// pending, ok, slow, down, dragged or unknown.
+        /// ok, slow or down for the segment itself; pending, unknown or
+        /// unreached (the hop before it is down) without an answer.
         var level: String
         var name: String
-        /// The value only: "4 ms", "不通", "测不到", "…".
+        /// The value only: "4 ms", "通", "不通", "到不了", "测不到", "…".
         var text: String
         var help: String
     }
@@ -29,26 +30,26 @@ struct NetVerdict: Codable, Equatable {
     }
     /// pending, ok, slow or down.
     var level: String
-    /// local, exit, tunnel or proxy.
+    /// local, exit, tunnel or proxy: the first one at fault.
     var root: String?
     var headline: String
-    var subtitle: String?
     var advice: String?
     var action: Action?
     var note: String?
     var local: Seg
+    /// 直连, and the way the other two take out.
     var exit: Seg
     var tunnel: Seg?
     var proxy: Seg?
 
     /// The Cisco row's own words: only a tunnel that is itself down.
-    var tunnelDown: Bool { root == "tunnel" && tunnel?.level == "down" }
+    var tunnelDown: Bool { tunnel?.level == "down" }
 
     /// Before the first answer: the path's shape, nothing measured yet.
     static func pending(vpn: Bool, proxy: Bool) -> NetVerdict {
         let seg = { (name: String) in Seg(level: "pending", name: name, text: "…", help: "检测中") }
-        return NetVerdict(level: "pending", root: nil, headline: "检测中…", subtitle: nil, advice: nil, action: nil, note: nil,
-                          local: seg("Wi-Fi"), exit: seg("外网出口"), tunnel: vpn ? seg("Cisco") : nil,
+        return NetVerdict(level: "pending", root: nil, headline: "检测中…", advice: nil, action: nil, note: nil,
+                          local: seg("Wi-Fi"), exit: seg("直连"), tunnel: vpn ? seg("Cisco") : nil,
                           proxy: proxy ? seg("代理") : nil)
     }
 }

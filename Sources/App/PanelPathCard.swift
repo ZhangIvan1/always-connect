@@ -1,26 +1,35 @@
 import AppKit
 import SwiftUI
 
-/// The panel's network card (DESIGN §一百一十二, maintainer 2026-12-14:
-/// "链路图常驻"): the path Wi-Fi → 外网出口 → Cisco / 代理 always drawn,
-/// the segment at fault coloured, the ones it drags greyed, and when
-/// something is wrong one line of where and one box of what to do, with a
-/// button when there is something to press. The words come from Rust.
+/// The panel's one network card (DESIGN §一百二十七, maintainer 2026-12-24:
+/// "一图三路"): the Wi-Fi fans out into the ways traffic takes, Cisco, 代理
+/// and 直连, each with its round trip and its speed. A colour only ever says
+/// how a segment itself is doing, a line's thickness only how much runs
+/// through it; grey is for what has no answer. When something is wrong, one
+/// sentence of why and what to do. The words and levels come from Rust.
 struct PanelPathCard: View {
     var verdict: NetVerdict?
+    var totals: PanelSpeed.Totals?
     var vpn: Bool
     var proxy: Bool
     var openDetails: () -> Void
+    var openTraffic: () -> Void
     var openProxySettings: () -> Void
 
     var body: some View {
         let v = verdict ?? NetVerdict.pending(vpn: vpn, proxy: proxy)
-        VStack(alignment: .leading, spacing: 11) {
-            Button(action: openDetails) { header(v).contentShape(Rectangle()) }
-                .buttonStyle(.plain)
-                .help("打开 设置 → 诊断：一键体检和掉线记录")
-            PathDiagram(verdict: v)
-            if let advice = v.advice { adviceBox(advice, v) }
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Button(action: openDetails) { header(v).contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+                    .help("打开 设置 → 诊断：一键体检和掉线记录")
+                if let advice = v.advice { sentence(advice, v.action) }
+            }
+            Button(action: openTraffic) {
+                LanesDiagram(verdict: v, totals: totals).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("点开看每条连接")
             if let note = v.note {
                 HStack(alignment: .top, spacing: 5) {
                     Image(systemName: "info.circle").font(.system(size: 10.5)).padding(.top, 1)
@@ -34,59 +43,40 @@ struct PanelPathCard: View {
     }
 
     private func header(_ v: NetVerdict) -> some View {
-        HStack(alignment: .top, spacing: 7) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: Self.symbol(v.level))
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Self.tint(v.level))
-                .padding(.top, 0.5)
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text(v.headline)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(v.level == "slow" || v.level == "down" ? Self.tint(v.level) : Color.primary)
-                    .lineLimit(1)
-                if let subtitle = v.subtitle {
-                    Text(subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            Text(v.headline)
+                .font(.system(size: 13, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 6)
-            HStack(spacing: 2) {
-                Text("详情")
-                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
-            }
-            .font(.system(size: 11))
-            .foregroundStyle(.tertiary)
-            .padding(.top, 1)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.tertiary)
         }
     }
 
-    private func adviceBox(_ advice: String, _ v: NetVerdict) -> some View {
-        let tint = Self.tint(v.level)
-        return HStack(alignment: .top, spacing: 6) {
-            Image(systemName: "lightbulb.fill")
-                .font(.system(size: 10.5))
-                .foregroundStyle(tint)
-                .padding(.top, 1.5)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(advice)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Color.primary.opacity(0.85))
-                    .fixedSize(horizontal: false, vertical: true)
-                if let action = v.action {
-                    Button { perform(action) } label: {
-                        Text(action.title)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 9).padding(.vertical, 3)
-                            .background(Capsule().fill(Color.accentColor.opacity(0.16)))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
+    /// Why and what to do, with what can be pressed at its end.
+    private func sentence(_ advice: String, _ action: NetVerdict.Action?) -> some View {
+        var text = AttributedString(advice)
+        text.foregroundColor = .secondary
+        if let action {
+            // The link stays in one piece when the line breaks.
+            let title = action.title.map(String.init).joined(separator: "\u{2060}")
+                .replacingOccurrences(of: " ", with: "\u{00A0}")
+            var link = AttributedString(title + "\u{2060}\u{00A0}›")
+            link.link = URL(string: "panel-action:" + action.kind)
+            text += AttributedString(" ") + link
         }
-        .padding(.horizontal, 9).padding(.vertical, 7)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(tint.opacity(0.13)))
+        return Text(text)
+            .font(.system(size: 11.5))
+            .lineSpacing(1.5)
+            .fixedSize(horizontal: false, vertical: true)
+            .environment(\.openURL, OpenURLAction { _ in
+                if let action { perform(action) }
+                return .handled
+            })
     }
 
     private func perform(_ action: NetVerdict.Action) {
@@ -119,178 +109,122 @@ struct PanelPathCard: View {
     }
 }
 
-/// Wi-Fi → 外网出口, then Cisco on the same line and the proxy branching
-/// below it (either alone on the line when only one is on).
-private struct PathDiagram: View {
+/// The local network on the left, one line to each way out on the right.
+private struct LanesDiagram: View {
     var verdict: NetVerdict
-    private let width: CGFloat = 284, height: CGFloat = 64
-    private let big: CGFloat = 28, small: CGFloat = 22
-    private let local = CGPoint(x: 28, y: 17), exit = CGPoint(x: 106, y: 17)
-    private let top = CGPoint(x: 168, y: 17), bottom = CGPoint(x: 168, y: 49)
+    var totals: PanelSpeed.Totals?
+    private let width: CGFloat = 284, row: CGFloat = 35
+    private let big: CGFloat = 34, small: CGFloat = 22
+    private let localX: CGFloat = 24, laneX: CGFloat = 123
 
-    private var branches: [(symbol: String, seg: NetVerdict.Seg)] {
-        [verdict.tunnel.map { ("lock.fill", $0) }, verdict.proxy.map { ("arrow.triangle.swap", $0) }].compactMap { $0 }
+    private struct Lane {
+        var symbol: String
+        var seg: NetVerdict.Seg
+        var rate: [Int]?
+    }
+
+    private var lanes: [Lane] {
+        var out: [Lane] = []
+        if let seg = verdict.tunnel { out.append(Lane(symbol: "lock.fill", seg: seg, rate: totals?.vpn)) }
+        if let seg = verdict.proxy {
+            out.append(Lane(symbol: "arrow.triangle.swap", seg: seg, rate: totals.map { $0.proxy ?? [0, 0] }))
+        }
+        out.append(Lane(symbol: "arrow.up.right", seg: verdict.exit, rate: totals?.direct))
+        return out
     }
 
     var body: some View {
-        let ends = branches
+        let lanes = lanes
+        let height = CGFloat(lanes.count) * row
         ZStack(alignment: .topLeading) {
-            line(from: CGPoint(x: local.x + big / 2 + 3, y: local.y), to: CGPoint(x: exit.x - big / 2 - 3, y: exit.y),
-                 into: verdict.exit)
-            if let first = ends.first {
-                line(from: CGPoint(x: exit.x + big / 2 + 3, y: exit.y), to: CGPoint(x: top.x - small / 2 - 3, y: top.y),
-                     into: first.seg)
+            ForEach(Array(lanes.enumerated()), id: \.offset) { index, lane in
+                let y = (CGFloat(index) + 0.5) * row
+                line(lane, from: height / 2 + (CGFloat(index) - CGFloat(lanes.count - 1) / 2) * 6, to: y)
+                node(lane.symbol, lane.seg, small, at: CGPoint(x: laneX, y: y))
+                words(lane).position(x: (laneX + small / 2 + 7 + width) / 2, y: y)
             }
-            if ends.count > 1 { fork(into: ends[1].seg) }
-            node(localSymbol, verdict.local, big, at: local)
-            node("globe", verdict.exit, big, at: exit)
-            under(verdict.local, at: local)
-            under(verdict.exit, at: exit)
-            ForEach(Array(ends.enumerated()), id: \.offset) { index, end in
-                let at = index == 0 ? top : bottom
-                node(end.symbol, end.seg, small, at: at)
-                beside(end.seg, at: at)
+            node(verdict.local.name == "有线" ? "cable.connector" : "wifi", verdict.local, big,
+                 at: CGPoint(x: localX, y: height / 2))
+            VStack(spacing: 0) {
+                Text(verdict.local.name).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                value(verdict.local)
             }
+            .fixedSize()
+            .help(verdict.local.help)
+            .position(x: localX, y: height / 2 + big / 2 + 15)
         }
-        .frame(width: width, height: height, alignment: .topLeading)
+        .frame(width: width, height: max(height, height / 2 + big / 2 + 29), alignment: .topLeading)
     }
 
-    private var localSymbol: String { verdict.local.name == "有线" ? "cable.connector" : "wifi" }
-
-    private func stroke(_ seg: NetVerdict.Seg) -> (Color, [CGFloat]) {
-        switch seg.level {
-        case "ok": return (Color.primary.opacity(0.28), [])
-        case "slow": return (.orange, [])
-        case "down": return (.red, [3, 3])
-        default: return (Color.primary.opacity(0.22), [3, 3])
-        }
-    }
-
-    private func line(from a: CGPoint, to b: CGPoint, into seg: NetVerdict.Seg) -> some View {
-        let (color, dash) = stroke(seg)
-        return Path { p in p.move(to: a); p.addLine(to: b) }
-            .stroke(color, style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: dash))
-    }
-
-    private func fork(into seg: NetVerdict.Seg) -> some View {
-        let (color, dash) = stroke(seg)
-        let start = CGPoint(x: 138, y: exit.y)
-        let end = CGPoint(x: bottom.x - small / 2 - 3, y: bottom.y)
+    /// How a lane's line is drawn: slow all the way out when the way out is.
+    private func line(_ lane: Lane, from start: CGFloat, to end: CGFloat) -> some View {
+        let level = lane.seg.level == "ok" && verdict.exit.level == "slow" ? "slow" : lane.seg.level
+        let thick = PanelSpeed.lineWidth(lane.rate)
+        let judged = level == "ok" || level == "slow"
+        let tint = judged || level == "down" ? PanelPathCard.tint(level) : Color.primary
+        let shades: [Double] = level == "down" ? [1, 1] : !judged ? [0.22, 0.22] : thick > PanelSpeed.idleLine ? [0.4, 0.95] : [0.35, 0.5]
         return Path { p in
-            p.move(to: start)
-            p.addLine(to: CGPoint(x: start.x, y: end.y - 8))
-            p.addQuadCurve(to: CGPoint(x: start.x + 8, y: end.y), control: CGPoint(x: start.x, y: end.y))
-            p.addLine(to: end)
+            p.move(to: CGPoint(x: localX + big / 2 - 1, y: start))
+            p.addCurve(to: CGPoint(x: laneX - small / 2, y: end),
+                       control1: CGPoint(x: 78, y: start), control2: CGPoint(x: 76, y: end))
         }
-        .stroke(color, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round, dash: dash))
+        .stroke(LinearGradient(colors: shades.map { tint.opacity($0) }, startPoint: .leading, endPoint: .trailing),
+                style: StrokeStyle(lineWidth: judged ? thick : level == "down" ? 2 : 1.5,
+                                   lineCap: judged ? .butt : .round,
+                                   dash: judged ? [] : level == "down" ? [3, 5] : [0.5, 5]))
     }
 
     private func node(_ symbol: String, _ seg: NetVerdict.Seg, _ size: CGFloat, at p: CGPoint) -> some View {
-        let (fill, glyph): (Color, Color) = {
-            switch seg.level {
-            case "ok": return (Color.green.opacity(0.20), .green)
-            case "slow": return (.orange, .white)
-            case "down": return (.red, .white)
-            default: return (Color.primary.opacity(0.08), Color.secondary.opacity(0.7))
-            }
-        }()
+        let fault = seg.level == "slow" || seg.level == "down"
+        let tint = PanelPathCard.tint(seg.level)
         return ZStack {
-            Circle().fill(fill)
-            Image(systemName: symbol).font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(glyph)
+            Circle().fill(fault ? tint : seg.level == "ok" ? tint.opacity(0.2) : Color.primary.opacity(0.07))
+            Image(systemName: symbol)
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundStyle(fault ? Color.white : tint)
         }
         .frame(width: size, height: size)
         .help(seg.help)
         .position(p)
     }
 
-    private func valueColor(_ seg: NetVerdict.Seg) -> Color {
-        switch seg.level {
-        case "ok": return .primary
-        case "slow": return .orange
-        case "down": return .red
-        default: return .secondary
-        }
+    private func value(_ seg: NetVerdict.Seg) -> some View {
+        let fault = seg.level == "slow" || seg.level == "down"
+        return Text(seg.text)
+            .font(.system(size: 10.5, weight: fault ? .semibold : .regular).monospacedDigit())
+            .foregroundStyle(fault ? PanelPathCard.tint(seg.level) : Color.secondary)
+            .lineLimit(1)
     }
 
-    private func under(_ seg: NetVerdict.Seg, at p: CGPoint) -> some View {
-        VStack(spacing: 0) {
-            Text(seg.name).font(.system(size: 10.5)).foregroundStyle(.secondary)
-            Text(seg.text).font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundStyle(valueColor(seg))
+    private func words(_ lane: Lane) -> some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(lane.seg.name).font(.system(size: 12, weight: .medium))
+                value(lane.seg)
+            }
+            .help(lane.seg.help)
+            Spacer(minLength: 0)
+            speed(lane)
         }
         .lineLimit(1)
-        .frame(width: 76)
-        .help(seg.help)
-        .position(x: p.x, y: p.y + 32)
+        .frame(width: width - laneX - small / 2 - 7, height: row)
     }
 
-    private func beside(_ seg: NetVerdict.Seg, at p: CGPoint) -> some View {
-        let room = width - p.x - small / 2 - 6
-        return HStack(spacing: 4) {
-            Text(seg.name).font(.system(size: 12, weight: .medium))
-                .foregroundStyle(seg.level == "ok" || seg.level == "slow" || seg.level == "down" ? Color.primary : Color.secondary)
-                .lineLimit(1).fixedSize()
-            Spacer(minLength: 4)
-            Text(seg.text).font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundStyle(valueColor(seg))
-                .lineLimit(1).fixedSize()
-        }
-        .frame(width: room)
-        .help(seg.help)
-        .position(x: p.x + small / 2 + 6 + room / 2, y: p.y)
-    }
-}
-
-/// 网速 (DESIGN.md §45.4): Cisco, the proxies and direct side by side.
-/// The columns carry small marks, not coloured dots, so nothing on the
-/// card reads like a health light but the path card's.
-struct PanelSpeedCard: View {
-    var totals: PanelSpeed.Totals?
-    var showCisco: Bool
-    var showProxy: Bool
-    var open: () -> Void
-
-    var body: some View {
-        Button(action: open) {
-            HStack(spacing: 10) {
-                if showCisco {
-                    column("lock.fill", "Cisco", totals?.vpn)
-                    Divider().frame(height: 36)
+    /// Download over upload. A lane with nothing in it says so in a word,
+    /// or nothing at all when it could not carry anything anyway.
+    @ViewBuilder private func speed(_ lane: Lane) -> some View {
+        if let rate = lane.rate {
+            if PanelSpeed.isIdle(rate) {
+                if lane.seg.level == "ok" || lane.seg.level == "slow" {
+                    Text("空闲").font(.system(size: 11)).foregroundStyle(.tertiary)
                 }
-                // §69.17, §69.18: the columns are known when the panel
-                // opens, from the settings, not from the first numbers.
-                if showProxy {
-                    column("arrow.triangle.swap", "代理", totals.map { $0.proxy ?? [0, 0] })
-                    Divider().frame(height: 36)
+            } else {
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text("↓ " + PanelSpeed.text(rate[0])).font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    Text("↑ " + PanelSpeed.text(rate[1])).font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
-                column("arrow.up.right", "直连", totals?.direct)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .help("网速；点开看每条连接")
-        .padding(.horizontal, 12).padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.06)))
-    }
-
-    private func column(_ symbol: String, _ title: String, _ rate: [Int]?) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 9, weight: .semibold))
-                Text(title).font(.caption)
-            }
-            .foregroundStyle(.secondary)
-            // Down above up: three columns fit without cutting a number.
-            Text("↓ " + (rate.map { PanelSpeed.text($0[0]) } ?? "…"))
-                .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            Text("↑ " + (rate.map { PanelSpeed.text($0[1]) } ?? "…"))
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

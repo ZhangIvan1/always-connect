@@ -7,7 +7,7 @@ private func ac_speed_totals_stop()
 @_silgen_name("ac_string_free")
 private func speed_string_free(_ s: UnsafeMutablePointer<CChar>?)
 
-/// The panel's 网速 card (DESIGN.md §45.4; user, 2026-11-12: not in the
+/// The speeds in the panel's network card (DESIGN.md §45.4, §一百二十七; user, 2026-11-12: not in the
 /// menu bar all the time, only when the panel is opened). Lives with the
 /// panel's SwiftUI tree: `start` on appear, `stop` on disappear (the
 /// panel is released when it closes, §32.1). While open, every 2 s with
@@ -79,6 +79,19 @@ final class PanelSpeed: ObservableObject {
         let decoded = try? JSONDecoder().decode(Totals.self, from: Data(String(cString: raw).utf8))
         let next = decoded?.ready == true ? decoded : nil
         if next != totals { totals = next }
+    }
+
+    /// Less than 1 KB/s both ways together: keep-alives, nobody's download.
+    static func isIdle(_ rate: [Int]) -> Bool { rate.reduce(0, +) < 1000 }
+
+    static let idleLine: CGFloat = 1.5
+
+    /// The card's line for a speed: thin when idle, then thicker with every
+    /// tenfold, 3 KB/s to 13 MB/s and more.
+    static func lineWidth(_ rate: [Int]?) -> CGFloat {
+        guard let rate, !isIdle(rate) else { return idleLine }
+        let decades = log10(Double(rate.reduce(0, +)) / 1000)
+        return CGFloat(min(6.5, 2 + max(0, decades - 0.5) * 1.25))
     }
 
     /// "2.4 MB/s", "180 KB/s", "980 B/s".
