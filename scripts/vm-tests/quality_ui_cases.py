@@ -622,11 +622,16 @@ def _speed_regions(rows, frame):
 
 
 def _read_speed(ui):
+    # One window is read at twice the size; in the whole screen Vision now and
+    # then leaves out a lane's name.
+    area = ui.window("menu-panel")
+    if area is None:
+        return None
     with ui.screen() as screen:
         pixels = screen.frame_pixels()
         image = png(screen.width, screen.height, pixels)
         ocr = str(_host().OCR)
-        labels = screen.text(ocr, image=image)
+        labels = screen.text(ocr, region=area, image=image)
         values = {}
         for label, region in _speed_regions(labels, (pixels, screen.width, screen.height)).items():
             if region is None:
